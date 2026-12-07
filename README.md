@@ -1,6 +1,6 @@
 # SeriousShot · 严肃截图
 
-最后更新：2026-12-07 12:41:38 CST
+最后更新：2026-12-07 15:55:14 CST
 
 [For the English README, please click here.](README.en.md)
 
@@ -27,7 +27,7 @@ SeriousShot 是面向 macOS 与 Windows 的截图工具。关心 **HDR 能否正
 - **比 Game Bar 的捕获流程多一步就地标注**：在桌面选区内直接添加形状、直线、画笔笔迹、箭头和文字，把截图、标注、输出合在一起。
 
 HDR 呈现仍取决于查看器、系统和屏幕的支持；PNG 的 HDR 呈现需要查看器支持 PQ，Ultra HDR 的 HDR 呈现需要支持增益图。选择 JPEG 的优势是：不支持 HDR 的接收端仍有普通 SDR 图可看。
-Windows x64 ZIP 见 [0.2.3 发布页](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.3)，macOS arm64 DMG 见 [0.2.4 发布页](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.4)。
+Windows x64 ZIP 见 [0.2.3 发布页](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.3)，macOS arm64 DMG 见 [0.2.5 发布页](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.5)。
 
 ## 截图、标注、分享，一次完成
 
@@ -37,7 +37,7 @@ Windows x64 ZIP 见 [0.2.3 发布页](https://github.com/OverDriveHuang/SeriousS
 
 ## 录屏（macOS 0.2.5 起）
 
-1. 按录屏快捷键，或从菜单栏的 SeriousShot 图标菜单选择 **打开录屏面板**。拖动框选屏幕区域，或将指针移到窗口上，待边框贴合窗口后单击确认。开始后，录制范围固定在屏幕上。
+1. 按录屏快捷键（默认为 **⌘⇧9**），或从菜单栏的 SeriousShot 图标菜单选择 **打开录屏面板**。拖动框选屏幕区域，或将指针移到窗口上，待边框贴合窗口后单击确认。开始后，录制范围固定在屏幕上。
 2. 在工具栏选择 **HDR · BT.2020-PQ** 或 **SDR（裁切）**。在 **设置 → 录屏** 中可选择 Display P3（**P3-sRGB**）或 BT.709（**BT.709-sRGB**）作为 SDR 色域。开录前还可选择无声、系统声音、麦克风或双源。双源录制保存混音、系统声音和麦克风三条音轨，默认播放混音轨。使用麦克风时，按系统提示授权。
 3. 点击 **开始录制** 或再按一次录屏快捷键。用工具栏暂停或继续，点击 **停止并保存** 或再按录屏快捷键结束。视频以 H.265 硬件编码保存为 MP4，位于默认保存文件夹下的 `Recordings` 子目录。实际路径可在 **设置 → 录屏** 中查看。
 
@@ -112,7 +112,7 @@ HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查
 
 ### macOS 安装与首次使用
 
-下载 [0.2.4 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.4)。
+下载 [0.2.5 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.5)。
 
 1. 打开下载的 **DMG**，把 **SeriousShot.app** 图标拖到 **Applications（应用程序）** 文件夹。
 2. 从“应用程序”启动 SeriousShot，设置截图快捷键与默认输出格式。不要直接从 DMG 中运行。
@@ -159,7 +159,7 @@ macOS 可直接运行应用包内的程序：
 
 | 系统 | 最低版本 | 支持与限制 |
 |---|---|---|
-| macOS | **15.5** | 截图、标注与分析器；已测试的显示器组合与已知问题见下表 |
+| macOS | **15.5** | 截图、标注、分析器和录屏。已测试的显示器组合与已知问题见下表 |
 | Windows | **Windows 11；有限兼容 Windows 10 21H2** | 截图、标注、分析器与文件输出；Windows 10 的兼容设置与实测范围见下表 |
 
 ### 用户实测范围与已知问题

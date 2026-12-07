@@ -1,6 +1,6 @@
 # SeriousShot
 
-最后更新：2026-12-07 12:41:38 CST
+Last updated: 2026-12-07 15:55:14 CST
 
 [简体中文](README.md) · English
 
@@ -21,7 +21,7 @@ For SDR, SeriousShot converts pixels to standard Display P3 and embeds the match
 
 HDR rendering depends on your display, system, and viewer. HDR PNG requires PQ support. Ultra HDR JPEG requires a gain-map-aware viewer for HDR playback, and ordinary JPEG viewers can display the SDR base image.
 
-Download the Windows x64 ZIP from the [0.2.3 release](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.3). The macOS arm64 DMG is on the [0.2.4 release page](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.4).
+Download the Windows x64 ZIP from the [0.2.3 release](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.3). The macOS arm64 DMG is on the [0.2.5 release page](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.5).
 
 ## Capture, annotate, and share
 
@@ -31,7 +31,7 @@ Start a capture and drag to select an area, or hover over a window and click to 
 
 ## Screen recording (macOS 0.2.5 and later)
 
-1. Press the recording shortcut or choose **Open recording panel** from the SeriousShot menu bar icon. Drag to select an area, or hover over a window until the selection snaps to it, then click to confirm. The recording area stays fixed on the screen once recording starts.
+1. Press the recording shortcut (**⌘⇧9** by default) or choose **Open recording panel** from the SeriousShot menu bar icon. Drag to select an area, or hover over a window until the selection snaps to it, then click to confirm. The recording area stays fixed on the screen once recording starts.
 2. In the toolbar, choose **HDR · BT.2020-PQ** or **SDR (clipped)**. In **Settings → Recording**, choose Display P3 (**P3-sRGB**) or BT.709 (**BT.709-sRGB**) for SDR. Before recording, choose **No Audio**, **System Audio**, **Microphone**, or both. With both sources, the video saves three separate audio tracks for the mix, system audio, and microphone. The mix is the default playback track. Allow microphone access if macOS asks.
 3. Click **Start recording** or press the recording shortcut again. Use the toolbar to pause or resume. Click **Stop and save** or press the recording shortcut to finish. Video is saved as a hardware-encoded H.265 MP4 in the `Recordings` subfolder of the default save folder. See **Settings → Recording** for the full path.
 
@@ -43,7 +43,7 @@ If no new valid screen frame arrives for two seconds, SeriousShot reports a capt
 
 ## SDR and HDR output
 
-On macOS 0.2.4, the editor and Analyzer use the same SDR or HDR classification when you save a captured selection as PNG or JPEG. A display confirmed to be in SDR mode at capture time produces SDR output. An SDR selection on an HDR display can also produce SDR output because SeriousShot checks the source pixels in that selection.
+Starting with macOS app version 0.2.4, the editor and Analyzer use the same SDR or HDR classification when you save a captured selection as PNG or JPEG. A display confirmed to be in SDR mode at capture time produces SDR output. An SDR selection on an HDR display can also produce SDR output because SeriousShot checks the source pixels in that selection.
 
 ### PNG
 
@@ -94,7 +94,7 @@ Download the [Windows x64 ZIP for 0.2.3](https://github.com/OverDriveHuang/Serio
 
 ### macOS
 
-Download the [macOS arm64 DMG for 0.2.4](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.4).
+Download the [macOS arm64 DMG for 0.2.5](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.5).
 
 1. Open the DMG and drag **SeriousShot.app** into **Applications**.
 2. Launch SeriousShot from Applications and set the capture shortcut and output format.
@@ -139,7 +139,7 @@ The output uses the captured physical resolution and the app's saved export sett
 
 | System | Minimum | Scope |
 | --- | --- | --- |
-| macOS | **15.5** | Capture, annotations, and Analyzer. See tested displays below. |
+| macOS | **15.5** | Capture, annotations, Analyzer, and screen recording. See tested displays below. |
 | Windows | **Windows 11**, with limited compatibility for **Windows 10 21H2** | Capture, annotations, Analyzer, and export. See tested configurations below. |
 
 The maintainer observed the following capture results on specific devices.
