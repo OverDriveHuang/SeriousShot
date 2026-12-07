@@ -53,7 +53,15 @@ void SaveSuccessFeedback::completed(const Result<ExportReceipt, Error> &result,
   if (!result) return;
   const auto *file = std::get_if<FileReceipt>(&result.value().destination);
   if (!file) return; // Cancellation is also a successful Result variant.
-  queue_.push_back({QString::fromStdString(file->exact_path), std::move(anchor)});
+  enqueue({QString::fromStdString(file->exact_path), std::move(anchor)});
+}
+
+void SaveSuccessFeedback::completed_video(std::string path, SaveFeedbackAnchor anchor, bool chroma_fell_back) {
+  enqueue({QString::fromStdString(path), std::move(anchor), true, chroma_fell_back});
+}
+
+void SaveSuccessFeedback::enqueue(Message message) {
+  queue_.push_back(std::move(message));
   if ((label_ && label_->isVisible()) || scheduled_) return;
   scheduled_ = true;
   // Let capture completion hide/destroy its overlays before showing feedback.
@@ -97,8 +105,22 @@ void SaveSuccessFeedback::show_next() {
   label_->setPalette(current_.anchor.palette);
   label_->setFont(current_.anchor.font);
   label_->setStyleSheet(status_message_style(current_.anchor.palette, false));
-  //% "Saved to:\n%1"
+  label_->window()->setWindowFlag(Qt::WindowTransparentForInput, current_.video);
+  label_->setTextInteractionFlags(current_.video ? Qt::NoTextInteraction : Qt::TextSelectableByMouse);
+  if (current_.video) {
+    label_->setToolTip({});
+    //% "Video saved\n%1"
+    auto text = qtTrId("recording.saved").arg(current_.path);
+    if (current_.chroma_fell_back) {
+      //% "Recorded in 4:2:0 because 4:4:4 was unavailable."
+      text += QStringLiteral("\n") + qtTrId("recording.chroma_fallback_saved");
+    }
+    label_->setText(text);
+  } else {
+    label_->setToolTip(qtTrId("capture.saved.path_tooltip"));
+    //% "Saved to:\n%1"
   label_->setText(qtTrId("capture.saved.path").arg(current_.path));
+  }
   place_current();
   if (configure_window_) configure_window_(*label_->window());
   label_->window()->show();
@@ -147,7 +169,7 @@ void SaveSuccessFeedback::place_current() {
 }
 
 bool SaveSuccessFeedback::eventFilter(QObject *object, QEvent *event) {
-  if (object == label_ && event->type() == QEvent::ContextMenu) {
+  if (object == label_ && !current_.video && event->type() == QEvent::ContextMenu) {
     timer_.stop();
     const auto path = current_.path;
     QMenu menu;

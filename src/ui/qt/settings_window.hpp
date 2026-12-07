@@ -14,6 +14,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 class QEvent;
 class QObject;
@@ -32,6 +33,14 @@ namespace hdrshot {
 class QtUiLanguageRuntime;
 enum class UiRestartOutcome { accepted, busy, cancelled };
 
+struct RecordingHotkeyDefaults {
+  std::string combined;
+  std::string legacy_toggle;
+};
+
+[[nodiscard]] std::vector<std::string> recording_hotkey_candidates(
+    const SettingsSnapshot&, const QtInputPlatformAdapter&, const RecordingHotkeyDefaults&);
+
 class SettingsWindow final : public QWidget {
  public:
   using Applied = std::function<void(const SettingsSnapshot&)>;
@@ -46,6 +55,8 @@ class SettingsWindow final : public QWidget {
       QWidget* parent = nullptr);
 
   void reload_and_show();
+  void set_recording_hotkey(GlobalHotkeyPort&, RecordingHotkeyDefaults defaults, std::string active,
+      std::function<void(const std::string&)> binding_changed = {});
   void set_language_runtime(QtUiLanguageRuntime& runtime);
   void set_restart_requester(std::function<UiRestartOutcome(UiLanguage)> callback);
   void set_login_startup_port(LoginStartupPort* port);
@@ -54,6 +65,7 @@ class SettingsWindow final : public QWidget {
   QtWindowActivationPort* window_activation_port() const {return activation_;}
   void set_update_view(const update::View&, bool manual);
   void set_applied(Applied callback);
+  void set_hidden_handler(std::function<void()> callback);
   void set_window_activation_port(QtWindowActivationPort* port) { activation_ = port; }
 
  protected:
@@ -68,6 +80,10 @@ class SettingsWindow final : public QWidget {
   void persist_login_startup(bool enabled);
   void render_login_startup();
   void show_login_startup_result();
+  void build_recording_tab(QWidget*);
+  void persist_recording_hotkey(const std::string& canonical);
+  void finish_recording_editor(bool save);
+  void persist_recording_preference(int field);
   void build_analysis_tab(QWidget*);
   void build_pinned_screenshot_tab(QWidget*);
   void persist_pinned_screenshot_defaults();
@@ -111,6 +127,7 @@ class SettingsWindow final : public QWidget {
   QPointer<QMessageBox> restart_dialog_;
   bool restart_pending_{};
   Applied applied_;
+  std::function<void()> hidden_handler_;
   LoginStartupPort* login_startup_port_{};
   LoginStartupSnapshot login_startup_snapshot_;
   std::optional<Error> login_startup_error_;
@@ -132,6 +149,17 @@ class SettingsWindow final : public QWidget {
   QComboBox* hdr_pq_precision_combo_{};
   QComboBox* ultra_hdr_jpeg_quality_combo_{};
   QFormLayout* general_form_{};
+  QFormLayout* screenshot_form_{};
+  GlobalHotkeyPort* recording_port_{};
+  RecordingHotkeyDefaults recording_defaults_;
+  std::string active_recording_hotkey_;
+  std::function<void(const std::string&)> recording_binding_changed_;
+  QKeySequenceEdit* recording_edit_{};
+  QPushButton* recording_customize_{};
+  QPushButton* recording_reset_{};
+  std::array<QComboBox*, 4> recording_combos_{};
+  QLabel* recording_folder_{};
+  bool recording_editor_active_{};
   QCheckBox* detailed_logging_check_{};
   QLabel* status_label_{};
   QPushButton* update_entry_{};

@@ -3,6 +3,99 @@
 <TS version="2.1" language="en" sourcelanguage="zh_CN">
     <context>
         <name></name>
+        <message id="settings.tab.screenshot">
+            <source>Screenshot</source>
+            <translation>Screenshot</translation>
+        </message>
+        <message id="settings.tab.recording">
+            <source>Recording</source>
+            <translation>Recording</translation>
+        </message>
+        <message id="settings.recording.shortcuts">
+            <source>Recording shortcut</source>
+            <translation>Recording shortcut</translation>
+        </message>
+        <message id="settings.recording.hotkey">
+            <source>Open / start / stop</source>
+            <translation>Open / start / stop</translation>
+        </message>
+        <message id="settings.recording.options">
+            <source>Recording options</source>
+            <translation>Recording options</translation>
+        </message>
+        <message id="settings.recording.prefer444">
+            <source>Prefer 4:4:4</source>
+            <translation>Prefer 4:4:4</translation>
+        </message>
+        <message id="settings.recording.fps_value">
+            <source>Up to %1 fps</source>
+            <translation>Up to %1 fps</translation>
+        </message>
+        <message id="settings.recording.quality_low">
+            <source>Low</source>
+            <translation>Low</translation>
+        </message>
+        <message id="settings.recording.quality_medium">
+            <source>Medium (default)</source>
+            <translation>Medium (default)</translation>
+        </message>
+        <message id="settings.recording.quality_high">
+            <source>High</source>
+            <translation>High</translation>
+        </message>
+        <message id="settings.recording.chroma">
+            <source>Chroma preference</source>
+            <translation>Chroma preference</translation>
+        </message>
+        <message id="settings.recording.fps">
+            <source>Frame rate limit</source>
+            <translation>Frame rate limit</translation>
+        </message>
+        <message id="settings.recording.quality">
+            <source>Recording quality</source>
+            <translation>Recording quality</translation>
+        </message>
+        <message id="settings.recording.sdr_gamut">
+            <source>SDR gamut</source>
+            <translation>SDR gamut</translation>
+        </message>
+        <message id="settings.recording.hdr_gamut">
+            <source>HDR gamut</source>
+            <translation>HDR gamut</translation>
+        </message>
+        <message id="settings.recording.file_type">
+            <source>File type</source>
+            <translation>File type</translation>
+        </message>
+        <message id="settings.recording.folder">
+            <source>Recording folder</source>
+            <translation>Recording folder</translation>
+        </message>
+        <message id="settings.recording.press_shortcut">
+            <source>Press the new shortcut.</source>
+            <translation>Press the new shortcut.</translation>
+        </message>
+        <message id="settings.recording.shortcut_conflict">
+            <source>This shortcut is already assigned to another action.</source>
+            <translation>This shortcut is already assigned to another action.</translation>
+        </message>
+        <message id="settings.recording.shortcut_failed">
+            <source>Could not change the recording shortcut: %1</source>
+            <translation>Could not change the recording shortcut: %1</translation>
+        </message>
+        <message id="settings.recording.shortcut_saved">
+            <source>Recording shortcut updated.</source>
+            <translation>Recording shortcut updated.</translation>
+        </message>
+        <message id="settings.recording.save_failed">
+            <source>Could not save recording preference: %1</source>
+            <translation>Could not save recording preference: %1</translation>
+        </message>
+        <message id="settings.recording.saved">
+            <source>Recording preference saved.</source>
+            <translation>Recording preference saved.</translation>
+        </message>
+
         <message id="settings.login.macos.native_fallback">
             <source>Launch at login could not be changed. Check System Settings.</source>
             <translation>Launch at login could not be changed. Check System Settings.</translation>
@@ -1557,5 +1650,257 @@ Details: %1</translation>
         <source>SeriousShot could not finish starting. Close this message and reopen the app. Your language choice is saved.</source>
         <translation>SeriousShot could not finish starting. Close this message and reopen the app. Your language choice is saved.</translation>
     </message>
+        <message id="recording.sdr_p3">
+            <source>SDR (clipped) · P3-sRGB</source>
+            <translation>SDR (clipped) · P3-sRGB</translation>
+        </message>
+        <message id="recording.sdr_709">
+            <source>SDR (clipped) · BT.709-sRGB</source>
+            <translation>SDR (clipped) · BT.709-sRGB</translation>
+        </message>
+        <message id="recording.permission">
+            <source>Allow screen recording in System Settings and try again.</source>
+            <translation>Allow screen recording in System Settings and try again.</translation>
+        </message>
+        <message id="recording.display_changed">
+            <source>The display changed. Select a recording area again.</source>
+            <translation>The display changed. Select a recording area again.</translation>
+        </message>
+        <message id="recording.no_hardware">
+            <source>No H.265 hardware encoder is available on this computer.</source>
+            <translation>No H.265 hardware encoder is available on this computer.</translation>
+        </message>
+        <message id="recording.format_unavailable">
+            <source>The selected recording format is unavailable.</source>
+            <translation>The selected recording format is unavailable.</translation>
+        </message>
+        <message id="recording.recovery">
+            <source>Recording could not be published. The video is available at:
+%1</source>
+            <translation>Recording could not be published. The video is available at:
+%1</translation>
+        </message>
+        <message id="recording.write_failed">
+            <source>Could not save the recording. Check the recording folder and available disk space.</source>
+            <translation>Could not save the recording. Check the recording folder and available disk space.</translation>
+        </message>
+        <message id="recording.border_lost">
+            <source>Recording stopped because the recording border disappeared.</source>
+            <translation>Recording stopped because the recording border disappeared.</translation>
+        </message>
+        <message id="recording.capture_failed">
+            <source>The recording could not be completed. Try recording again.</source>
+            <translation>The recording could not be completed. Try recording again.</translation>
+        </message>
+        <message id="recording.hdr">
+            <source>HDR · BT.2020-PQ</source>
+            <translation>HDR · BT.2020-PQ</translation>
+        </message>
+        <message id="recording.cancel">
+            <source>Cancel recording (Esc)</source>
+            <translation>Cancel recording (Esc)</translation>
+        </message>
+        <message id="recording.saving">
+            <source>Saving recording…</source>
+            <translation>Saving recording…</translation>
+        </message>
+        <message id="recording.quality_low">
+            <source>Low</source>
+            <translation>Low</translation>
+        </message>
+        <message id="recording.quality_medium">
+            <source>Medium</source>
+            <translation>Medium</translation>
+        </message>
+        <message id="recording.quality_high">
+            <source>High</source>
+            <translation>High</translation>
+        </message>
+        <message id="recording.starting">
+            <source>Waiting for the first frame…</source>
+            <translation>Waiting for the first frame…</translation>
+        </message>
+        <message id="recording.chroma_fallback">
+            <source>4:4:4 unavailable for this recording</source>
+            <translation>4:4:4 unavailable for this recording</translation>
+        </message>
+        <message id="recording.audio.system">
+            <source>System Audio</source>
+            <translation>System Audio</translation>
+        </message>
+        <message id="recording.audio.microphone">
+            <source>Microphone</source>
+            <translation>Microphone</translation>
+        </message>
+        <message id="recording.audio.both">
+            <source>%1 + %2</source>
+            <translation>%1 + %2</translation>
+        </message>
+        <message id="recording.audio.none">
+            <source>No Audio</source>
+            <translation>No Audio</translation>
+        </message>
+        <message id="recording.audio.label">
+            <source>Audio</source>
+            <translation>Audio</translation>
+        </message>
+        <message id="recording.audio.permission_required">
+            <source>Allow microphone access to record this source.</source>
+            <translation>Allow microphone access to record this source.</translation>
+        </message>
+        <message id="recording.audio.permission_denied">
+            <source>Allow SeriousShot to use the microphone in System Settings, then check access again.</source>
+            <translation>Allow SeriousShot to use the microphone in System Settings, then check access again.</translation>
+        </message>
+        <message id="recording.audio.unsupported">
+            <source>This computer cannot record the selected audio source.</source>
+            <translation>This computer cannot record the selected audio source.</translation>
+        </message>
+        <message id="recording.audio.microphone_unavailable">
+            <source>Microphone input is unavailable. Check your input device.</source>
+            <translation>Microphone input is unavailable. Check your input device.</translation>
+        </message>
+        <message id="recording.audio.system_unavailable">
+            <source>System audio is unavailable. Check your output device.</source>
+            <translation>System audio is unavailable. Check your output device.</translation>
+        </message>
+        <message id="recording.audio.input_failed">
+            <source>Audio could not be recorded. Check your audio sources and try again.</source>
+            <translation>Audio could not be recorded. Check your audio sources and try again.</translation>
+        </message>
+        <message id="recording.audio.allow_microphone">
+            <source>Allow microphone access</source>
+            <translation>Allow microphone access</translation>
+        </message>
+        <message id="recording.audio.check_microphone">
+            <source>Check microphone access again</source>
+            <translation>Check microphone access again</translation>
+        </message>
+        <message id="recording.audio.waiting_permission">
+            <source>Waiting for microphone permission…</source>
+            <translation>Waiting for microphone permission…</translation>
+        </message>
+        <message id="recording.audio.meter_permission">
+            <source>Permission needed</source>
+            <translation>Permission needed</translation>
+        </message>
+        <message id="recording.audio.meter_unavailable">
+            <source>Source unavailable</source>
+            <translation>Source unavailable</translation>
+        </message>
+        <message id="recording.audio.meter_level">
+            <source>Audio level %1 of 5</source>
+            <translation>Audio level %1 of 5</translation>
+        </message>
+        <message id="recording.audio.write_stalled_saved">
+            <source>Writing %1 timed out. The recorded portion was saved.</source>
+            <translation>Writing %1 timed out. The recorded portion was saved.</translation>
+        </message>
+        <message id="recording.audio.source_interrupted">
+            <source>Recording stopped because %1 was interrupted. The recorded portion was saved.</source>
+            <translation>Recording stopped because %1 was interrupted. The recorded portion was saved.</translation>
+        </message>
+        <message id="recording.interrupted_saved">
+            <source>Recording was interrupted. The recorded portion was saved.</source>
+            <translation>Recording was interrupted. The recorded portion was saved.</translation>
+        </message>
+        <message id="recording.hint.resume">
+            <source>Resume</source>
+            <translation>Resume</translation>
+        </message>
+        <message id="recording.hint.pause">
+            <source>Pause</source>
+            <translation>Pause</translation>
+        </message>
+        <message id="recording.hint.resuming">
+            <source>Resuming</source>
+            <translation>Resuming</translation>
+        </message>
+        <message id="recording.hint.resume_failed">
+            <source>Resume failed</source>
+            <translation>Resume failed</translation>
+        </message>
+        <message id="recording.hint.stop">
+            <source>Stop and save</source>
+            <translation>Stop and save</translation>
+        </message>
+        <message id="recording.pause.pause">
+            <source>Pause recording</source>
+            <translation>Pause recording</translation>
+        </message>
+        <message id="recording.pause.resume">
+            <source>Resume recording</source>
+            <translation>Resume recording</translation>
+        </message>
+        <message id="recording.pause.pausing">
+            <source>Waiting for the recording to pause</source>
+            <translation>Waiting for the recording to pause</translation>
+        </message>
+        <message id="recording.pause.resuming">
+            <source>Waiting for the recording to resume</source>
+            <translation>Waiting for the recording to resume</translation>
+        </message>
+        <message id="recording.pause.recording">
+            <source>Recording</source>
+            <translation>Recording</translation>
+        </message>
+        <message id="recording.pause.paused">
+            <source>Paused</source>
+            <translation>Paused</translation>
+        </message>
+        <message id="recording.pause.failed">
+            <source>Could not change the pause state. Try again.</source>
+            <translation>Could not change the pause state. Try again.</translation>
+        </message>
+        <message id="recording.pause.resume_frame">
+            <source>Could not get a current frame. Try resuming again.</source>
+            <translation>Could not get a current frame. Try resuming again.</translation>
+        </message>
+        <message id="recording.window_protection">
+            <source>Could not protect the recording controls. Try recording again.</source>
+            <translation>Could not protect the recording controls. Try recording again.</translation>
+        </message>
+        <message id="recording.stop_save">
+            <source>Stop and save</source>
+            <translation>Stop and save</translation>
+        </message>
+        <message id="recording.start">
+            <source>Start recording</source>
+            <translation>Start recording</translation>
+        </message>
+        <message id="recording.saved">
+            <source>Video saved
+%1</source>
+            <translation>Video saved
+%1</translation>
+        </message>
+        <message id="tray.recording_with_shortcut">
+            <source>Open recording panel (%1)</source>
+            <translation>Open recording panel (%1)</translation>
+        </message>
+        <message id="tray.recording">
+            <source>Open recording panel</source>
+            <translation>Open recording panel</translation>
+        </message>
+        <message id="recording.shortcut_unavailable">
+            <source>Could not register the recording shortcut. Change it in Settings.</source>
+            <translation>Could not register the recording shortcut. Change it in Settings.</translation>
+        </message>
+        <message id="recording.first_frame_timeout">
+            <source>Timed out waiting for the first frame. Try recording again.</source>
+            <translation>Timed out waiting for the first frame. Try recording again.</translation>
+        </message>
+        <message id="recording.chroma_fallback_actual">
+            <source>4:4:4 unavailable. Recording in 4:2:0.</source>
+            <translation>4:4:4 unavailable. Recording in 4:2:0.</translation>
+        </message>
+        <message id="recording.chroma_fallback_saved">
+            <source>Recorded in 4:2:0 because 4:4:4 was unavailable.</source>
+            <translation>Recorded in 4:2:0 because 4:4:4 was unavailable.</translation>
+        </message>
+        <message id="settings.recording.file_type_value">
+            <source>MP4 (H.265 hardware encoding)</source>
+            <translation>MP4 (H.265 hardware encoding)</translation>
+        </message>
 </context>
 </TS>

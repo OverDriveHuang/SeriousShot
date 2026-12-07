@@ -91,6 +91,11 @@ MacWindowRole classify_mac_window(const std::string_view bundle,
       identity("com.apple.screencaptureui",
           "/System/Library/CoreServices/screencaptureui.app/Contents/MacOS/screencaptureui"))
     return MacWindowRole::ignored;
+  // Quartz reports the Notification Center carrier at layer 23 on the
+  // verified recording desktop. Projection checks its exact desktop frame.
+  if (layer == 23 && identity("com.apple.notificationcenterui",
+          "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter"))
+    return MacWindowRole::notification_center_surface;
   const bool visible_system_ui =
       layer == CGWindowLevelForKey(kCGDockWindowLevelKey) ||
       layer == CGWindowLevelForKey(kCGMainMenuWindowLevelKey) ||
@@ -131,6 +136,15 @@ WindowSnapshot map_mac_window_records(
         (!settings_token || record.window_id != *settings_token)) || !record.on_screen ||
         record.role == MacWindowRole::ignored || record.layer < 0 ||
         !std::isfinite(record.alpha) || record.alpha <= 0.0) continue;
+    // The transparent carrier registered alpha=1 and precisely matched one
+    // display in Quartz. Compare before clipping so other Notification Center
+    // surfaces, including panels on the same layer, keep their normal order.
+    if (record.role == MacWindowRole::notification_center_surface &&
+        std::ranges::any_of(request.displays.displays, [&record](const auto& display) {
+          const auto bounds = record.bounds_points;
+          return display.desktop_frame_points ==
+              LogicalRect{bounds.x, bounds.y, bounds.width, bounds.height};
+        })) continue;
     for (const auto& display : request.displays.displays) {
       const auto frame = display.desktop_frame_points;
       const auto rect = map_window_bounds(record.bounds_points,

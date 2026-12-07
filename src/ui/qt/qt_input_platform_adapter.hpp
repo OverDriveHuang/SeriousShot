@@ -26,6 +26,9 @@ class QtInputPlatformAdapter {
       const std::string& canonical_hotkey) const = 0;
   [[nodiscard]] virtual Result<std::string, Error> canonical_global_hotkey(
       const QKeySequence& sequence) const = 0;
+  // Intercept layout-dependent key events before QKeySequenceEdit drops modifiers.
+  [[nodiscard]] virtual std::optional<QKeySequence> normalize_global_hotkey_event(
+      const QKeyEvent&) const { return std::nullopt; }
   [[nodiscard]] virtual QString fixed_shortcut_label(UiCommand command) const = 0;
   [[nodiscard]] virtual std::optional<UiCommand> fixed_overlay_command(
       const QKeyEvent& event,

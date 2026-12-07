@@ -5,6 +5,8 @@
 #include <QKeyCombination>
 #include <QKeyEvent>
 
+#include <Carbon/Carbon.h>
+
 namespace {
 
 void command_and_control_follow_qt_macos_physical_modifier_contract() {
@@ -37,6 +39,20 @@ void physical_command_recording_round_trips_to_native_command_token() {
   HDRSHOT_CHECK(canonical.value() == "Command+Shift+2");
 }
 
+void shifted_symbols_use_the_native_digit_key_and_keep_modifiers() {
+  hdrshot::MacQtInputPlatformAdapter adapter;
+  const auto command_shift = Qt::ControlModifier | Qt::ShiftModifier;
+  QKeyEvent digit(QEvent::KeyPress, Qt::Key_NumberSign, command_shift,
+      0, kVK_ANSI_3, cmdKey | shiftKey, QStringLiteral("#"));
+  const auto sequence = adapter.normalize_global_hotkey_event(digit);
+  HDRSHOT_CHECK(sequence.has_value());
+  HDRSHOT_CHECK(adapter.canonical_global_hotkey(*sequence).value() == "Command+Shift+3");
+
+  QKeyEvent layout_symbol(QEvent::KeyPress, Qt::Key_NumberSign, command_shift,
+      0, kVK_ANSI_Equal, cmdKey | shiftKey, QStringLiteral("#"));
+  HDRSHOT_CHECK(!adapter.normalize_global_hotkey_event(layout_symbol));
+}
+
 void physical_macos_keys_normalize_before_domain_mapping() {
   hdrshot::MacQtInputPlatformAdapter adapter;
   HDRSHOT_CHECK(adapter.fixed_shortcut_label(hdrshot::UiCommand::save_as) ==
@@ -66,6 +82,7 @@ int main(int argc, char** argv) {
   return hdrshot::test::run({
       {"macOS Command and Control mapping", command_and_control_follow_qt_macos_physical_modifier_contract},
       {"physical Command recording round trip", physical_command_recording_round_trips_to_native_command_token},
+      {"Shift symbols retain their native digit and modifiers", shifted_symbols_use_the_native_digit_key_and_keep_modifiers},
       {"macOS physical overlay shortcuts", physical_macos_keys_normalize_before_domain_mapping},
   });
 }

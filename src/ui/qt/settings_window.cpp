@@ -1,6 +1,7 @@
 #include <QTimer>
 #include "ui/qt/analysis_readings.hpp"
 #include "ui/qt/settings_window.hpp"
+#include "ports/recording_port.hpp"
 #include "ui/qt/ui_language_runtime.hpp"
 #include <QCheckBox>
 #include <QTabWidget>
@@ -8,6 +9,7 @@
 #include "core/build_metadata.hpp"
 
 #include <QFileDialog>
+#include <QDir>
 #include <QDateTime>
 #include <QDoubleValidator>
 #include <QDesktopServices>
@@ -200,6 +202,15 @@ SettingsWindow::SettingsWindow(
   general_root->setContentsMargins(0,0,0,0);
   //% "General"
   tabs->addTab(general_page,qtTrId("settings.tab.general"));
+  auto* screenshot_page = new QWidget(tabs);
+  //% "Screenshot"
+  tabs->addTab(screenshot_page, qtTrId("settings.tab.screenshot"));
+  auto* recording_page = new QWidget(tabs);
+  //% "Recording"
+  tabs->addTab(recording_page, qtTrId("settings.tab.recording"));
+  loading_controls_ = true;
+  build_recording_tab(recording_page);
+  loading_controls_ = false;
   auto* analysis_page=new QWidget(tabs);
   //% "Analysis"
   tabs->addTab(analysis_page,qtTrId("settings.tab.analysis"));
@@ -517,7 +528,57 @@ SettingsWindow::SettingsWindow(
   content_layout->setSpacing(18);
   content_layout->setSizeConstraint(QLayout::SetMinimumSize);
   content_layout->addLayout(general_section);
-  content_layout->addLayout(shortcuts_section);
+  auto* screenshot_root = new QVBoxLayout(screenshot_page);
+  screenshot_root->setContentsMargins(analysis_margins);
+  auto* screenshot_content = new QWidget(screenshot_page);
+  auto* screenshot_layout = new QVBoxLayout(screenshot_content);
+  screenshot_layout->setContentsMargins(0, 0, 0, 0);
+  screenshot_layout->setSpacing(18);
+  //% "Screenshot"
+  auto* screenshot_label = new QLabel(qtTrId("settings.tab.screenshot"), screenshot_content);
+  auto* screenshot_box = new QGroupBox(screenshot_content);
+  screenshot_box->setObjectName("screenshotSettingsContainer");
+  screenshot_form_ = new QFormLayout(screenshot_box);
+  screenshot_form_->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+  screenshot_form_->setRowWrapPolicy(QFormLayout::DontWrapRows);
+  screenshot_form_->setHorizontalSpacing(18);
+  screenshot_form_->setVerticalSpacing(14);
+  screenshot_form_->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  const auto move_row = [this](QWidget* field) {
+    auto row = general_form_->takeRow(field);
+    if (row.labelItem && row.fieldItem) {
+      screenshot_form_->addRow(row.labelItem->widget(), row.fieldItem->widget());
+      delete row.labelItem; delete row.fieldItem;
+    } else if (row.fieldItem) {
+      screenshot_form_->addRow(row.fieldItem->widget());
+      delete row.fieldItem;
+    }
+  };
+  move_row(hotkey_row);
+  move_row(enter_completion_combo_);
+  move_row(double_click_completion_combo_);
+  move_row(save_format_combo_);
+  move_row(pq_diffuse_white_combo_);
+  move_row(hdr_pq_precision_combo_);
+  move_row(ultra_hdr_jpeg_quality_combo_);
+#ifdef Q_OS_WIN
+  move_row(compatibility_row);
+  move_row(compatibility_options);
+#endif
+  screenshot_layout->addWidget(screenshot_label);
+  screenshot_layout->addWidget(screenshot_box);
+  screenshot_layout->addLayout(shortcuts_section);
+  screenshot_layout->addStretch(1);
+  auto* screenshot_scroll = new QScrollArea(screenshot_page);
+  screenshot_scroll->setObjectName("screenshotSettingsScrollArea");
+  screenshot_scroll->setWidgetResizable(true);
+  screenshot_scroll->setFrameShape(QFrame::NoFrame);
+  screenshot_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  screenshot_scroll->setWidget(screenshot_content);
+  screenshot_content->setAutoFillBackground(false);
+  screenshot_scroll->setAutoFillBackground(false);
+  screenshot_scroll->viewport()->setAutoFillBackground(false);
+  screenshot_root->addWidget(screenshot_scroll);
   content_layout->addStretch(1);
   auto* general_scroll = new QScrollArea(general_page);
   general_scroll->setObjectName(QStringLiteral("generalSettingsScrollArea"));
@@ -638,6 +699,250 @@ SettingsWindow::SettingsWindow(
       [this] { persist_enter_completion_action(); });
   connect(double_click_completion_combo_, &QComboBox::currentIndexChanged, this,
       [this] { persist_double_click_completion_action(); });
+}
+
+std::vector<std::string> recording_hotkey_candidates(const SettingsSnapshot& settings,
+    const QtInputPlatformAdapter& input, const RecordingHotkeyDefaults& defaults) {
+  const auto capture = input.display_global_hotkey(settings.global_capture_hotkey);
+  const auto valid = [&](const std::string& shortcut) -> std::string {
+    const auto sequence = input.display_global_hotkey(shortcut);
+    if (!sequence || sequence.value().isEmpty() || (capture && sequence.value() == capture.value())) return {};
+    const auto canonical = input.canonical_global_hotkey(sequence.value());
+    return canonical ? canonical.value() : std::string{};
+  };
+  const auto current = valid(settings.recording_hotkey.value_or(""));
+  if (!current.empty()) return {current};
+
+  const auto panel = valid(settings.legacy_recording_panel_hotkey.value_or(""));
+  const auto toggle = valid(settings.legacy_recording_toggle_hotkey.value_or(""));
+  std::vector<std::string> candidates;
+  const auto add = [&](const std::string& shortcut) {
+    if (!shortcut.empty() && std::ranges::find(candidates, shortcut) == candidates.end())
+      candidates.push_back(shortcut);
+  };
+  if (panel != valid(defaults.combined)) add(panel);
+  if (toggle != valid(defaults.legacy_toggle)) add(toggle);
+  add(valid(defaults.combined));
+  add(toggle);
+  return candidates;
+}
+
+void SettingsWindow::set_recording_hotkey(GlobalHotkeyPort& port, RecordingHotkeyDefaults defaults,
+    std::string active, std::function<void(const std::string&)> binding_changed) {
+  recording_port_ = &port;
+  recording_defaults_ = std::move(defaults);
+  active_recording_hotkey_ = std::move(active);
+  recording_binding_changed_ = std::move(binding_changed);
+  recording_edit_->setEnabled(true);
+  recording_customize_->setEnabled(true);
+  recording_reset_->setEnabled(true);
+  restore_controls_from_snapshot();
+}
+
+void SettingsWindow::build_recording_tab(QWidget* page) {
+  auto* root = new QVBoxLayout(page);
+  root->setContentsMargins(16, 16, 16, 16);
+  auto* content = new QWidget(page);
+  auto* layout = new QVBoxLayout(content);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(8);
+  //% "Recording shortcut"
+  layout->addWidget(new QLabel(qtTrId("settings.recording.shortcuts"), content));
+  auto* shortcut_box = new QGroupBox(content);
+  auto* shortcuts = new QFormLayout(shortcut_box);
+  shortcuts->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+  shortcuts->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  shortcuts->setHorizontalSpacing(18);
+  shortcuts->setVerticalSpacing(14);
+  auto* row = new QWidget(shortcut_box);
+  auto* line = new QHBoxLayout(row);
+  line->setContentsMargins(0, 0, 0, 0);
+  recording_edit_ = new QKeySequenceEdit(row);
+  recording_edit_->setObjectName("recordingHotkeyEdit");
+  recording_edit_->setMaximumSequenceLength(1);
+  recording_edit_->setMinimumWidth(160);
+  recording_edit_->setFocusPolicy(Qt::NoFocus);
+  recording_edit_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  recording_customize_ = new QPushButton(qtTrId("settings.shortcut.customize"), row);
+  recording_customize_->setObjectName("customizeRecordingHotkeyButton");
+  recording_reset_ = new QPushButton(qtTrId("settings.shortcut.reset"), row);
+  recording_reset_->setObjectName("resetRecordingHotkeyButton");
+  recording_customize_->setFixedWidth(96);
+  recording_reset_->setFixedWidth(96);
+  recording_edit_->setEnabled(false);
+  recording_customize_->setEnabled(false);
+  recording_reset_->setEnabled(false);
+  line->addWidget(recording_edit_, 1);
+  line->addWidget(recording_customize_);
+  line->addWidget(recording_reset_);
+  //% "Open / start / stop"
+  shortcuts->addRow(qtTrId("settings.recording.hotkey"), row);
+  connect(recording_customize_, &QPushButton::clicked, this, [this] {
+    if (recording_editor_active_) {
+      finish_recording_editor(false);
+      return;
+    }
+    finish_hotkey_recording(false);
+    recording_editor_active_ = true;
+    hotkey_before_recording_ = recording_edit_->keySequence();
+    recording_customize_->setText(qtTrId("settings.shortcut.cancel_recording"));
+    recording_edit_->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    recording_edit_->setFocusPolicy(Qt::StrongFocus);
+    recording_edit_->clear();
+    recording_edit_->setFocus(Qt::OtherFocusReason);
+    //% "Press the new shortcut."
+    show_status(qtTrId("settings.recording.press_shortcut"), false);
+  });
+  connect(recording_reset_, &QPushButton::clicked, this, [this] {
+    finish_recording_editor(false);
+    persist_recording_hotkey(recording_defaults_.combined);
+  });
+  connect(recording_edit_, &QKeySequenceEdit::keySequenceChanged, this, [this](const QKeySequence& sequence) {
+    if (recording_editor_active_ && !sequence.isEmpty())
+      QTimer::singleShot(0, this, [this] { finish_recording_editor(true); });
+  });
+  layout->addWidget(shortcut_box);
+  //% "Recording options"
+  layout->addWidget(new QLabel(qtTrId("settings.recording.options"), content));
+  auto* options_box = new QGroupBox(content);
+  auto* options = new QFormLayout(options_box);
+  options->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+  options->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  options->setHorizontalSpacing(18); options->setVerticalSpacing(14);
+  for (int i = 0; i < 4; ++i) {
+    auto* combo = new QComboBox(options_box); combo->setMinimumWidth(390);
+    recording_combos_[i] = combo;
+    connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i](int) { if (!loading_controls_) persist_recording_preference(i); });
+  }
+  recording_combos_[0]->setObjectName("recordingChromaCombo");
+  recording_combos_[0]->addItem("4:2:0", int(RecordingChromaPreference::fixed_420));
+  //% "Prefer 4:4:4"
+  recording_combos_[0]->addItem(qtTrId("settings.recording.prefer444"), int(RecordingChromaPreference::prefer_444));
+  recording_combos_[1]->setObjectName("recordingFrameRateCombo");
+  //% "Up to %1 fps"
+  const auto fps_label = qtTrId("settings.recording.fps_value");
+  for (const int fps : {30, 60, 120}) recording_combos_[1]->addItem(fps_label.arg(fps), fps);
+  recording_combos_[2]->setObjectName("recordingQualityCombo");
+  //% "Low"
+  recording_combos_[2]->addItem(qtTrId("settings.recording.quality_low"), int(RecordingQuality::low));
+  //% "Medium (default)"
+  recording_combos_[2]->addItem(qtTrId("settings.recording.quality_medium"), int(RecordingQuality::medium));
+  //% "High"
+  recording_combos_[2]->addItem(qtTrId("settings.recording.quality_high"), int(RecordingQuality::high));
+  recording_combos_[3]->setObjectName("recordingSdrGamutCombo");
+  recording_combos_[3]->addItem("BT.709", int(RecordingSdrGamut::bt709));
+  recording_combos_[3]->addItem("Display P3", int(RecordingSdrGamut::display_p3));
+  //% "Chroma preference"
+  options->addRow(qtTrId("settings.recording.chroma"), recording_combos_[0]);
+  //% "Frame rate limit"
+  options->addRow(qtTrId("settings.recording.fps"), recording_combos_[1]);
+  //% "Recording quality"
+  options->addRow(qtTrId("settings.recording.quality"), recording_combos_[2]);
+  //% "SDR gamut"
+  options->addRow(qtTrId("settings.recording.sdr_gamut"), recording_combos_[3]);
+  auto* hdr_gamut = new QLabel(QStringLiteral("BT.2020"), options_box);
+  hdr_gamut->setObjectName("recordingHdrGamutLabel");
+  hdr_gamut->setTextInteractionFlags(Qt::NoTextInteraction);
+  //% "HDR gamut"
+  options->addRow(qtTrId("settings.recording.hdr_gamut"), hdr_gamut);
+  //% "File type"
+  const auto file_type_label = qtTrId("settings.recording.file_type");
+  //% "MP4 (H.265 hardware encoding)"
+  auto* file_type = new QLabel(qtTrId("settings.recording.file_type_value"), options_box);
+  file_type->setObjectName("recordingFileTypeLabel");
+  options->addRow(file_type_label, file_type);
+  recording_folder_ = new QLabel(options_box); recording_folder_->setObjectName("recordingFolderLabel");
+  recording_folder_->setTextInteractionFlags(Qt::TextSelectableByMouse); recording_folder_->setWordWrap(true);
+  //% "Recording folder"
+  options->addRow(qtTrId("settings.recording.folder"), recording_folder_);
+  layout->addWidget(options_box); layout->addStretch(1);
+  auto* scroll = new QScrollArea(page); scroll->setObjectName("recordingSettingsScrollArea");
+  scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); scroll->setWidget(content);
+  content->setAutoFillBackground(false); scroll->setAutoFillBackground(false);
+  scroll->viewport()->setAutoFillBackground(false); root->addWidget(scroll);
+}
+
+void SettingsWindow::finish_recording_editor(bool save) {
+  if (!recording_editor_active_) return;
+  recording_editor_active_ = false;
+  const auto sequence = recording_edit_->keySequence();
+  recording_edit_->clearFocus();
+  recording_edit_->setFocusPolicy(Qt::NoFocus);
+  recording_edit_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  recording_customize_->setText(qtTrId("settings.shortcut.customize"));
+  if (!save || sequence.isEmpty()) {
+    recording_edit_->setKeySequence(hotkey_before_recording_);
+    return;
+  }
+  const auto canonical = input_platform_.canonical_global_hotkey(sequence);
+  if (!canonical) {
+    recording_edit_->setKeySequence(hotkey_before_recording_);
+    show_status(qtTrId("settings.shortcut.invalid"), true);
+    return;
+  }
+  persist_recording_hotkey(canonical.value());
+}
+
+void SettingsWindow::persist_recording_hotkey(const std::string& canonical) {
+  const auto candidate = input_platform_.display_global_hotkey(canonical);
+  if (!recording_port_ || !candidate) {
+    restore_controls_from_snapshot();
+    show_status(qtTrId("settings.shortcut.invalid"), true);
+    return;
+  }
+  const auto capture = input_platform_.display_global_hotkey(snapshot_.global_capture_hotkey);
+  if (capture && candidate.value() == capture.value()) {
+    restore_controls_from_snapshot();
+    //% "This shortcut is already assigned to another action."
+    show_status(qtTrId("settings.recording.shortcut_conflict"), true);
+    return;
+  }
+  const auto old = active_recording_hotkey_;
+  if (canonical == old) {
+    restore_controls_from_snapshot();
+    return;
+  }
+  auto& port = *recording_port_;
+  const auto changed = old.empty() ? port.register_hotkey(canonical) : port.replace_hotkey(canonical);
+  if (!changed) {
+    restore_controls_from_snapshot();
+    //% "Could not change the recording shortcut: %1"
+    show_status(qtTrId("settings.recording.shortcut_failed").arg(QString::fromStdString(to_string(changed.error().code))), true);
+    return;
+  }
+  SettingsPatch patch;
+  patch.recording_hotkey = canonical;
+  const auto saved = settings_store_.save(patch);
+  if (!saved) {
+    const auto rollback = old.empty() ? port.unregister_hotkey() : port.replace_hotkey(old);
+    active_recording_hotkey_ = rollback ? rollback.value().active_hotkey : changed.value().active_hotkey;
+    if (recording_binding_changed_) recording_binding_changed_(active_recording_hotkey_);
+    restore_controls_from_snapshot();
+    const auto code = rollback ? saved.error().code : ErrorCode::state_inconsistent;
+    show_status(qtTrId("settings.recording.shortcut_failed").arg(QString::fromStdString(to_string(code))), true);
+    return;
+  }
+  active_recording_hotkey_ = changed.value().active_hotkey;
+  if (recording_binding_changed_) recording_binding_changed_(active_recording_hotkey_);
+  //% "Recording shortcut updated."
+  finish_saved_change(qtTrId("settings.recording.shortcut_saved"));
+}
+
+void SettingsWindow::persist_recording_preference(int field) {
+  SettingsPatch patch; const int value = recording_combos_[field]->currentData().toInt();
+  if (field == 0) patch.recording_chroma = static_cast<RecordingChromaPreference>(value);
+  if (field == 1) patch.recording_frame_rate = static_cast<RecordingFrameRate>(value);
+  if (field == 2) patch.recording_quality = static_cast<RecordingQuality>(value);
+  if (field == 3) patch.recording_sdr_gamut = static_cast<RecordingSdrGamut>(value);
+  const auto saved = settings_store_.save(patch);
+  if (!saved) {
+    restore_controls_from_snapshot();
+    //% "Could not save recording preference: %1"
+    show_status(qtTrId("settings.recording.save_failed").arg(QString::fromStdString(to_string(saved.error().code))), true); return;
+  }
+  //% "Recording preference saved."
+  finish_saved_change(qtTrId("settings.recording.saved"));
 }
 
 void SettingsWindow::set_language_runtime(QtUiLanguageRuntime& runtime) {
@@ -868,6 +1173,7 @@ void SettingsWindow::reload_and_show() {
   if (!isVisible()) awaiting_login_startup_user_retry_ = false;
   refresh_login_startup();
   finish_hotkey_recording(false);
+  finish_recording_editor(false);
   const auto loaded = settings_store_.load();
   if (!loaded) {
     show_status(
@@ -897,6 +1203,22 @@ void SettingsWindow::restore_controls_from_snapshot() {
   analyzer_readings_->set_selected(d.analyzer.selected);
 
   loading_controls_ = true;
+  const int recording_values[] = {int(snapshot_.recording_chroma), int(snapshot_.recording_frame_rate), int(snapshot_.recording_quality), int(snapshot_.recording_sdr_gamut)};
+  for (int i = 0; i < 4; ++i) {
+    QSignalBlocker blocker(recording_combos_[i]);
+    recording_combos_[i]->setCurrentIndex(std::max(0, recording_combos_[i]->findData(recording_values[i])));
+  }
+  {
+    const QSignalBlocker blocker(recording_edit_);
+    auto shortcut = active_recording_hotkey_;
+    if (shortcut.empty()) {
+      const auto candidates = recording_hotkey_candidates(snapshot_, input_platform_, recording_defaults_);
+      if (!candidates.empty()) shortcut = candidates.front();
+    }
+    const auto sequence = input_platform_.display_global_hotkey(shortcut);
+    recording_edit_->setKeySequence(sequence ? sequence.value() : QKeySequence{});
+  }
+  recording_folder_->setText(QDir(QString::fromStdString(snapshot_.default_save_folder)).filePath(QString::fromUtf8(recording_subdirectory)));
   const QSignalBlocker pinned_topmost_blocker{pinned_always_on_top_check_};
   const QSignalBlocker pinned_edge_blocker{pinned_short_edge_combo_};
   pinned_always_on_top_check_->setChecked(snapshot_.pinned_screenshot_defaults.always_on_top);
@@ -977,6 +1299,10 @@ void SettingsWindow::finish_saved_change(const QString& success_message) {
   }
 }
 
+void SettingsWindow::set_hidden_handler(std::function<void()> callback) {
+  hidden_handler_ = std::move(callback);
+}
+
 bool SettingsWindow::event(QEvent* event) {
   if (event->type() == QEvent::WindowActivate) {
 #ifdef Q_OS_WIN
@@ -990,8 +1316,10 @@ bool SettingsWindow::event(QEvent* event) {
   if (event->type() == QEvent::Hide && login_startup_dialog_) login_startup_dialog_->reject();
   if (event->type() == QEvent::WindowDeactivate) {
     finish_hotkey_recording(false);
+    finish_recording_editor(false);
   }
   const auto handled = QWidget::event(event);
+  if (event->type() == QEvent::Hide && hidden_handler_) hidden_handler_();
   if (event->type() == QEvent::FontChange ||
       event->type() == QEvent::ApplicationFontChange ||
       event->type() == QEvent::StyleChange) {
@@ -1048,6 +1376,24 @@ bool SettingsWindow::eventFilter(QObject* watched, QEvent* event) {
     return true;
   }
 #endif
+  if (event->type() == QEvent::KeyPress && (recording_editor_active_ || recording_hotkey_)) {
+    auto* edit = recording_editor_active_ ? recording_edit_ : hotkey_edit_;
+    auto* widget = qobject_cast<QWidget*>(watched);
+    if (widget == edit || (widget && edit->isAncestorOf(widget))) {
+      auto* key = static_cast<QKeyEvent*>(event);
+      if (const auto normalized = input_platform_.normalize_global_hotkey_event(*key)) {
+        if (!key->isAutoRepeat()) edit->setKeySequence(*normalized);
+        key->accept();
+        return true;
+      }
+    }
+  }
+  if (recording_editor_active_ && event->type() == QEvent::MouseButtonPress) {
+    auto* widget = qobject_cast<QWidget*>(watched);
+    if (widget != recording_edit_ && !(widget && recording_edit_->isAncestorOf(widget)) &&
+        widget != recording_customize_ && !(widget && recording_customize_->isAncestorOf(widget)))
+      finish_recording_editor(false);
+  }
   if (recording_hotkey_ && event->type() == QEvent::MouseButtonPress) {
     auto* widget = qobject_cast<QWidget*>(watched);
     const bool inside_editor = widget == hotkey_edit_ ||
@@ -1276,6 +1622,12 @@ void SettingsWindow::persist_hotkey(const std::string& canonical_hotkey) {
     show_status(qtTrId("settings.shortcut.unchanged"), false);
     return;
   }
+  const auto recording = input_platform_.display_global_hotkey(active_recording_hotkey_);
+  if (recording && recording.value() == displayed.value()) {
+    restore_controls_from_snapshot();
+    show_status(qtTrId("settings.recording.shortcut_conflict"), true);
+    return;
+  }
   const auto replaced = SettingsWorkflow::replace_global_hotkey(
       snapshot_.global_capture_hotkey,
       canonical_hotkey,
@@ -1314,9 +1666,9 @@ void SettingsWindow::update_format_specific_controls() {
   const auto selected = static_cast<SaveFormat>(
       save_format_combo_->currentData().toInt());
   const bool is_png = selected == SaveFormat::png_display_p3_dual_range;
-  general_form_->setRowVisible(pq_diffuse_white_combo_, is_png);
-  general_form_->setRowVisible(hdr_pq_precision_combo_, is_png);
-  general_form_->setRowVisible(ultra_hdr_jpeg_quality_combo_, !is_png);
+  screenshot_form_->setRowVisible(pq_diffuse_white_combo_, is_png);
+  screenshot_form_->setRowVisible(hdr_pq_precision_combo_, is_png);
+  screenshot_form_->setRowVisible(ultra_hdr_jpeg_quality_combo_, !is_png);
 }
 
 void SettingsWindow::persist_pq_diffuse_white() {
@@ -1447,6 +1799,7 @@ void SettingsWindow::persist_double_click_completion_action() {
 }
 
 void SettingsWindow::start_hotkey_recording() {
+  finish_recording_editor(false);
   hotkey_before_recording_ = hotkey_edit_->keySequence();
   recording_hotkey_ = true;
   //% "Cancel"

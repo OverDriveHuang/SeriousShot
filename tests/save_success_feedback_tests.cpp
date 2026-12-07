@@ -140,6 +140,29 @@ void pipeline_and_lifecycle() {
   HDRSHOT_CHECK(!QImage(f.dialog.path).isNull());
   wait(1650); HDRSHOT_CHECK(!label->isVisible());
 }
+void saved_video_is_passive() {
+  Fixture fixture;
+  QWidget source;
+  QTemporaryDir temp;
+  const auto path = temp.filePath(QStringLiteral("录屏.mp4"));
+  fixture.notice.completed_video(path.toStdString(), SaveSuccessFeedback::capture(&source));
+  wait(30);
+  auto* label = feedback();
+  HDRSHOT_CHECK(label && label->isVisible());
+  HDRSHOT_CHECK(label->text() == QStringLiteral("视频已保存\n%1").arg(path));
+  HDRSHOT_CHECK(label->window()->windowFlags().testFlag(Qt::WindowTransparentForInput));
+  HDRSHOT_CHECK(label->textInteractionFlags() == Qt::NoTextInteraction);
+  HDRSHOT_CHECK(label->toolTip().isEmpty());
+
+  fixture.dialog.path = temp.filePath("next.png");
+  HDRSHOT_CHECK(fixture.submit(UiCommand::save_as, temp.path(), SaveSuccessFeedback::capture(&source)));
+  fixture.executor.finish();
+  wait(1650);
+  HDRSHOT_CHECK(label->isVisible() && label->text().contains(fixture.dialog.path));
+  HDRSHOT_CHECK(!label->window()->windowFlags().testFlag(Qt::WindowTransparentForInput));
+  HDRSHOT_CHECK(label->textInteractionFlags() == Qt::TextSelectableByMouse);
+}
+
 void cancelled_failed_and_clipboard() {
   QTemporaryDir temp; Fixture f; QWidget source;
   auto anchor=SaveSuccessFeedback::capture(&source);
@@ -349,5 +372,6 @@ int main(int argc,char **argv) {
     catch(const std::exception &error) { std::cerr << "[FAIL] native feedback: " << error.what() << '\n'; return 1; }
   }
   return test::run({{"real save completion survives source destruction and queues safely",pipeline_and_lifecycle},
-                    {"cancel failure and clipboard produce no save success",cancelled_failed_and_clipboard}});
+                    {"cancel failure and clipboard produce no save success",cancelled_failed_and_clipboard},
+                    {"video feedback is passive and the next picture keeps its controls",saved_video_is_passive}});
 }

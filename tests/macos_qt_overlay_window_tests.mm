@@ -1,4 +1,5 @@
 #include "platform/macos/macos_qt_overlay_window.hpp"
+#include "platform/macos/macos_qt_nonactivating_window.hpp"
 #include "test_support.hpp"
 #include "platform/macos/metal_edr_presenter.hpp"
 #include <future>
@@ -8,6 +9,10 @@
 #include "domain/analysis/math.hpp"
 
 #include <QApplication>
+#include <QCloseEvent>
+#include <QMenu>
+#include <QScreen>
+#include <QWindow>
 #include <QWidget>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -47,6 +52,135 @@ void hidden_overlay_is_fixed_without_native_fullscreen() {
   HDRSHOT_CHECK(host.size() == fixed_size);
   HDRSHOT_CHECK(native_window(host).level == NSScreenSaverWindowLevel);
 }
+
+void popup_geometry_is_applied_before_ordering_the_native_panel() {
+  QMenu menu;
+  menu.setAttribute(Qt::WA_ShowWithoutActivating);
+  menu.addAction(QStringLiteral("Capture"));
+  hdrshot::MacQtNonactivatingWindow adapter(menu,
+      hdrshot::MacQtNonactivatingWindow::Role::popup);
+  auto* panel = native_window(menu);
+  HDRSHOT_CHECK(adapter.owns(menu) && !panel.visible);
+  HDRSHOT_CHECK(!static_cast<NSPanel*>(panel).becomesKeyOnlyIfNeeded);
+  const auto extent = NSMaxY(NSScreen.screens.firstObject.frame);
+  for (auto* screen : QGuiApplication::screens()) {
+    const QRect frame(screen->availableGeometry().topLeft() + QPoint(31, 17), QSize(210, 92));
+    menu.setGeometry(frame);
+    // Exercise pre-order placement without showing a desktop window.
+    QEvent show(QEvent::Show);
+    QApplication::sendEvent(&menu, &show);
+    HDRSHOT_CHECK(NSEqualRects(panel.frame,
+        NSMakeRect(frame.x(), extent - frame.y() - frame.height(), frame.width(), frame.height())));
+    HDRSHOT_CHECK(adapter.owns(menu) && !panel.visible);
+  }
+}
+
+void hidden_settings_panel_keeps_native_chrome_and_routes_close_to_qt() {
+  class SettingsHost final : public QWidget {
+   public:
+    int close_requests{};
+
+   private:
+    void closeEvent(QCloseEvent* event) override {
+      ++close_requests;
+      QWidget::closeEvent(event);
+    }
+  } host;
+  host.setWindowTitle(QStringLiteral("SeriousShot Settings"));
+  host.setMinimumSize(400, 300);
+  host.setMaximumSize(900, 750);
+  host.setAttribute(Qt::WA_ShowWithoutActivating);
+  auto* source = native_window(host);
+  const auto native_style = source.styleMask;
+  const auto min_size = source.minSize;
+  const auto max_size = source.maxSize;
+
+  hdrshot::MacQtNonactivatingWindow adapter(host, hdrshot::MacQtNonactivatingWindow::Role::settings);
+  auto* panel = native_window(host);
+  HDRSHOT_CHECK(adapter.owns(host) && panel != source && !panel.visible);
+  HDRSHOT_CHECK(panel.styleMask == (native_style | NSWindowStyleMaskNonactivatingPanel));
+  HDRSHOT_CHECK([panel.title isEqualToString:@"SeriousShot Settings"]);
+  HDRSHOT_CHECK(NSEqualSizes(panel.minSize, min_size) && NSEqualSizes(panel.maxSize, max_size));
+  HDRSHOT_CHECK(panel.level == NSNormalWindowLevel && panel.movable);
+  HDRSHOT_CHECK(!adapter.suspend_key_responder());
+  [panel performClose:nil];
+  HDRSHOT_CHECK(host.close_requests == 1 && !host.isVisible() && !panel.visible);
+}
+
+void hidden_overlay_embeds_original_qt_view_in_nonactivating_panel() {
+  QWidget host;
+  prepare_host(host);
+  const auto qt_view_id = host.winId();
+  auto* qt_window = host.windowHandle();
+  auto* original_view = (__bridge NSView*)reinterpret_cast<void*>(qt_view_id);
+  auto* source = original_view.window;
+
+  hdrshot::MacQtOverlayWindow adapter((__bridge void*)NSScreen.mainScreen);
+  adapter.prepare(host);
+  HDRSHOT_CHECK(!adapter.preparation_error());
+  auto* panel = native_window(host);
+  HDRSHOT_CHECK(panel != source && [panel isKindOfClass:NSPanel.class]);
+  HDRSHOT_CHECK((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+  HDRSHOT_CHECK(!panel.mainWindow && !panel.hidesOnDeactivate && !panel.visible);
+  HDRSHOT_CHECK(panel.contentView == original_view && host.winId() == qt_view_id);
+  HDRSHOT_CHECK(qt_window == host.windowHandle());
+  auto* surface = (__bridge CAMetalLayer*)adapter.native_surface();
+  const auto backing = [original_view convertRectToBacking:original_view.bounds];
+  HDRSHOT_CHECK(CGSizeEqualToSize(surface.drawableSize, backing.size));
+}
+
+void hiding_and_reopening_keeps_the_panel_paired_with_the_widget() {
+  QWidget host;
+  prepare_host(host);
+  hdrshot::MacQtOverlayWindow adapter((__bridge void*)NSScreen.mainScreen);
+  adapter.prepare(host);
+  auto* panel = native_window(host);
+  const auto window_number = panel.windowNumber;
+
+  for (int attempt : {0, 1}) {
+    (void)attempt;
+    host.show();
+    QApplication::processEvents();
+    HDRSHOT_CHECK(panel.visible && native_window(host) == panel);
+    host.hide();
+    HDRSHOT_CHECK(!panel.visible && !host.isVisible());
+    HDRSHOT_CHECK(native_window(host).windowNumber == window_number);
+  }
+}
+
+void recording_tool_panel_preserves_screen_geometry_and_focus_policy_changes() {
+  for (auto* screen : QGuiApplication::screens()) {
+    const auto interactive = Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint;
+    QWidget host(nullptr, interactive);
+    host.setAttribute(Qt::WA_ShowWithoutActivating);
+    const auto qt_view_id = host.winId();
+    host.windowHandle()->setScreen(screen);
+    const auto bounds = screen->geometry();
+    host.setGeometry(bounds);
+    hdrshot::MacQtNonactivatingWindow input(host);
+    input.place(host, bounds);
+    auto* panel = native_window(host);
+    const auto number = panel.windowNumber;
+    const auto primary_top = NSMaxY(NSScreen.screens.firstObject.frame);
+    const auto frame = NSMakeRect(bounds.x(), primary_top - bounds.y() - bounds.height(),
+                                  bounds.width(), bounds.height());
+
+    for (const auto flags : {interactive, interactive | Qt::WindowDoesNotAcceptFocus |
+        Qt::WindowTransparentForInput, interactive}) {
+      host.setWindowFlags(flags);
+      host.show();
+      QApplication::processEvents();
+      HDRSHOT_CHECK(input.owns(host) && panel.visible && host.winId() == qt_view_id);
+      HDRSHOT_CHECK(native_window(host) == panel && panel.windowNumber == number);
+      HDRSHOT_CHECK((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+      HDRSHOT_CHECK(NSEqualRects(panel.frame, frame) && host.geometry() == bounds);
+      HDRSHOT_CHECK(panel.canBecomeKeyWindow != flags.testFlag(Qt::WindowDoesNotAcceptFocus));
+      host.hide();
+      HDRSHOT_CHECK(!panel.visible);
+    }
+  }
+}
+
 void reconfiguration_reasserts_native_flags_without_rebuilding_surface() {
   QWidget host;
   prepare_host(host);
@@ -201,6 +335,16 @@ int main(int argc, char** argv) {
       {"complete card renders real Qt text in both themes and scales",complete_card_renders_real_panel_text},
       {"card is passive and moves its complete surface",card_is_passive_and_moves_as_one_hidden_surface},
       {"hidden native overlay is fixed", hidden_overlay_is_fixed_without_native_fullscreen},
+      {"popup geometry is applied before ordering the native panel",
+       popup_geometry_is_applied_before_ordering_the_native_panel},
+      {"hidden Settings panel keeps its native chrome and routes close through Qt",
+       hidden_settings_panel_keeps_native_chrome_and_routes_close_to_qt},
+      {"hidden input panel retains the original Qt view and Retina drawable",
+       hidden_overlay_embeds_original_qt_view_in_nonactivating_panel},
+      {"hide and reopen keep the Qt widget and native panel paired",
+       hiding_and_reopening_keeps_the_panel_paired_with_the_widget},
+      {"recording tool panel keeps the original native identity across focus and display bounds",
+       recording_tool_panel_preserves_screen_geometry_and_focus_policy_changes},
       {"reconfiguration preserves fixed geometry and surface", reconfiguration_reasserts_native_flags_without_rebuilding_surface},
       {"hidden and destroyed focus observers remain inert", hidden_and_destroyed_observers_do_not_report_interruption},
       {"save dialog lowering keeps geometry locked", lowering_for_save_dialog_does_not_unlock_overlay}});

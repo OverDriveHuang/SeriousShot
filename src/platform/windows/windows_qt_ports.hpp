@@ -6,6 +6,7 @@
 #include "platform/windows/windows_capture.hpp"
 #include <QAbstractNativeEventFilter>
 #include <QPointer>
+#include <cstdint>
 
 namespace hdrshot {
 class WindowsExitCoordinator;
@@ -25,14 +26,17 @@ class WindowsGlobalHotkeyPort final : public GlobalHotkeyPort, public QAbstractN
   WindowsGlobalHotkeyPort();
   ~WindowsGlobalHotkeyPort() override;
   void set_trigger_handler(HotkeyTriggerHandler handler) override;
+  // Time of the original WM_HOTKEY in GetTickCount64 milliseconds.
+  void set_timestamped_handler(std::function<void(std::uint64_t)> handler);
   Result<HotkeyReceipt,Error> register_hotkey(std::string hotkey) override;
   Result<HotkeyReceipt,Error> replace_hotkey(std::string hotkey) override;
   Result<HotkeyReceipt,Error> unregister_hotkey() override;
   bool nativeEventFilter(const QByteArray&,void*,qintptr*) override;
  private:
-  HotkeyTriggerHandler handler_;
+  std::function<void(std::uint64_t)> handler_;
   std::string current_;
   int active_id_{};
+  std::uint64_t registered_at_{};
 };
 class WindowsQtOverlayWindow final : public QObject, public QtOverlayWindowPort {
  public:

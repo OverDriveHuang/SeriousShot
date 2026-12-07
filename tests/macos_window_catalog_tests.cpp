@@ -126,6 +126,29 @@ void dock_menus_are_not_removed_with_the_carrier() {
     HDRSHOT_CHECK(window_at(snapshot, {1}, {900, 600}) == (PixelRect{0, 0, 2000, 1000}));
   }
 }
+
+void notification_center_carrier_does_not_steal_a_window() {
+  const auto role = [](const char* bundle, int layer, const char* path = "") {
+    return classify_mac_window(bundle, path, layer);
+  };
+  const auto snapshot = map_mac_window_records(request(), {
+      {34, 90, 23, {0, 0, 1000, 500}, 1, true, role("com.apple.notificationcenterui", 23)},
+      {35, 90, 23, {-1000, -500, 1000, 500}, 1, true,
+          role("", 23, "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter")},
+      {36, 90, 23, {600, 100, 200, 100}, 1, true, role("com.apple.notificationcenterui", 23)},
+      {37, 91, 8, {210, 20, 100, 100}, 1, true, role("com.apple.UserNotificationCenter", 8)},
+      {40, 93, 3, {250, 180, 300, 220}},
+      {38, 92, 23, {0, 0, 1000, 500}, 1, true, role("com.example.fullscreen", 23)},
+      {39, 93, 3, {-950, -450, 400, 300}},
+  }, 10);
+  HDRSHOT_CHECK(window_at(snapshot, {2}, {100, 100}) == (PixelRect{50, 50, 400, 300}));
+  HDRSHOT_CHECK(window_at(snapshot, {1}, {1250, 250}) == (PixelRect{1200, 200, 400, 200}));
+  HDRSHOT_CHECK(window_at(snapshot, {1}, {440, 100}) == (PixelRect{420, 40, 200, 200}));
+  HDRSHOT_CHECK(window_at(snapshot, {1}, {800, 600}) == (PixelRect{500, 360, 600, 440}));
+  HDRSHOT_CHECK(window_at(snapshot, {1}, {1150, 850}) == (PixelRect{0, 0, 2000, 1000}));
+  for (const auto& candidate : snapshot.candidates)
+    HDRSHOT_CHECK(candidate.token != 34 && candidate.token != 35);
+}
 void dock_filter_uses_identity_and_level_not_bounds_or_names() {
   const auto dock_level = CGWindowLevelForKey(kCGDockWindowLevelKey);
   const char* dock_path = "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock";
@@ -292,6 +315,7 @@ int main() {
       {"menu bar and status item selection preserve stacking", system_menu_bar_and_status_items_use_real_z_order},
       {"Dock carrier cannot steal app hover or click across displays", dock_carrier_is_ignored_on_retina_and_negative_origin_displays},
       {"Dock menus survive carrier filtering", dock_menus_are_not_removed_with_the_carrier},
+      {"Notification Center carrier preserves application and notification selection", notification_center_carrier_does_not_steal_a_window},
       {"Dock filter is independent of area and localized names", dock_filter_uses_identity_and_level_not_bounds_or_names},
       {"ignored Dock does not bypass security blockers", ignoring_dock_does_not_bypass_security_blockers},
       {"async success completes once", async_success_and_destructor_do_not_duplicate_completion},

@@ -153,6 +153,11 @@ enum class UiLanguage { simplified_chinese, english };
   return value == UiLanguage::simplified_chinese || value == UiLanguage::english;
 }
 
+enum class RecordingChromaPreference { fixed_420, prefer_444 };
+enum class RecordingFrameRate { fps_30 = 30, fps_60 = 60, fps_120 = 120 };
+enum class RecordingQuality { low, medium, high };
+enum class RecordingSdrGamut { bt709, display_p3 };
+
 struct SettingsSnapshot {
   std::uint32_t schema_version{5};
   std::uint64_t revision{};
@@ -175,6 +180,15 @@ struct SettingsSnapshot {
   PinnedScreenshotDefaults pinned_screenshot_defaults{};
   std::optional<UiLanguage> ui_language{};
 
+  std::optional<std::string> recording_hotkey;
+  // Read-only migration inputs from builds with two recording shortcuts.
+  std::optional<std::string> legacy_recording_panel_hotkey;
+  std::optional<std::string> legacy_recording_toggle_hotkey;
+  RecordingChromaPreference recording_chroma{RecordingChromaPreference::fixed_420};
+  RecordingFrameRate recording_frame_rate{RecordingFrameRate::fps_30};
+  RecordingQuality recording_quality{RecordingQuality::medium};
+  RecordingSdrGamut recording_sdr_gamut{RecordingSdrGamut::bt709};
+
   friend bool operator==(const SettingsSnapshot&, const SettingsSnapshot&) = default;
 };
 
@@ -196,6 +210,11 @@ struct SettingsPatch {
   std::optional<bool> windows_capture_gain_enabled;
   std::optional<bool> windows_capture_bypass_sdr_white_enabled;
   std::optional<UiLanguage> ui_language;
+  std::optional<std::string> recording_hotkey;
+  std::optional<RecordingChromaPreference> recording_chroma;
+  std::optional<RecordingFrameRate> recording_frame_rate;
+  std::optional<RecordingQuality> recording_quality;
+  std::optional<RecordingSdrGamut> recording_sdr_gamut;
 };
 
 [[nodiscard]] inline bool valid_windows_scrgb_gain(const double gain) noexcept {

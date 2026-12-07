@@ -1,7 +1,8 @@
 #include "ui/qt/toolbar_style.hpp"
-#include "ui/qt/annotation_size_combo.hpp"
+#include "ui/qt/toolbar_combo_box.hpp"
 #include "ui/qt/status_message_style.hpp"
 #include "ui/qt/overlay_editor_widget.hpp"
+#include "ui/qt/selection_resize.hpp"
 #include "ports/annotation_font_contract.hpp"
 #include "ui/qt/toolbar_symbol_button.hpp"
 
@@ -415,7 +416,7 @@ void OverlayEditorWidget::build_controls() {
     property_layout_->addWidget(button);
     color_buttons_[index] = button;
   }
-  size_combo_ = new AnnotationSizeCombo(property_bar_);
+  size_combo_ = new ToolbarComboBox(property_bar_);
   size_combo_->setFixedHeight(28);
   size_combo_->setMinimumWidth(76);
   connect(
@@ -1284,24 +1285,7 @@ std::optional<SelectionAdjustment> OverlayEditorWidget::selection_adjustment_at(
     return std::nullopt;
   }
   const auto selection_rect = to_widget_rect(selection_.desktop_rect);
-  constexpr double tolerance = 8.0;
-  const auto extended = selection_rect.adjusted(-tolerance, -tolerance, tolerance, tolerance);
-  if (!extended.contains(point)) {
-    return std::nullopt;
-  }
-  const bool near_left = std::abs(point.x() - selection_rect.left()) <= tolerance;
-  const bool near_right = std::abs(point.x() - selection_rect.right()) <= tolerance;
-  const bool near_top = std::abs(point.y() - selection_rect.top()) <= tolerance;
-  const bool near_bottom = std::abs(point.y() - selection_rect.bottom()) <= tolerance;
-  if (near_left && near_top) return SelectionAdjustment::north_west;
-  if (near_right && near_top) return SelectionAdjustment::north_east;
-  if (near_right && near_bottom) return SelectionAdjustment::south_east;
-  if (near_left && near_bottom) return SelectionAdjustment::south_west;
-  if (near_top) return SelectionAdjustment::north;
-  if (near_right) return SelectionAdjustment::east;
-  if (near_bottom) return SelectionAdjustment::south;
-  if (near_left) return SelectionAdjustment::west;
-  return std::nullopt;
+  return selection_edge_at(selection_rect, point);
 }
 
 void OverlayEditorWidget::leaveEvent(QEvent* event) {
@@ -2025,16 +2009,8 @@ void OverlayEditorWidget::update_pointer_cursor(const QPointF point) {
   }
   if (tool_ == EditorTool::select) {
     if (const auto adjustment = selection_adjustment_at(point); adjustment.has_value()) {
-      switch (*adjustment) {
-        case SelectionAdjustment::north:
-        case SelectionAdjustment::south: setCursor(Qt::SizeVerCursor); return;
-        case SelectionAdjustment::east:
-        case SelectionAdjustment::west: setCursor(Qt::SizeHorCursor); return;
-        case SelectionAdjustment::north_west:
-        case SelectionAdjustment::south_east: setCursor(Qt::SizeFDiagCursor); return;
-        case SelectionAdjustment::north_east:
-        case SelectionAdjustment::south_west: setCursor(Qt::SizeBDiagCursor); return;
-      }
+      setCursor(selection_resize_cursor(*adjustment));
+      return;
     }
     unsetCursor();
     return;

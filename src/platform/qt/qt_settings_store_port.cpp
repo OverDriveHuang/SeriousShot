@@ -42,7 +42,9 @@ std::optional<UiLanguage> parse_ui_language(const QString& value) {
 }
 
 bool has_non_language_changes(const SettingsPatch& patch) {
-  return patch.analysis_defaults || patch.pinned_screenshot_defaults ||
+  return patch.recording_hotkey ||
+      patch.recording_chroma || patch.recording_frame_rate || patch.recording_quality ||
+      patch.recording_sdr_gamut || patch.analysis_defaults || patch.pinned_screenshot_defaults ||
       patch.global_capture_hotkey || patch.default_save_folder || patch.save_format ||
       patch.pq_diffuse_white || patch.hdr_pq_precision || patch.ultra_hdr_jpeg_quality ||
       patch.enter_completion_action || patch.double_click_completion_action ||
@@ -339,7 +341,7 @@ Result<SettingsSnapshot, Error> QtSettingsStorePort::load() {
     windows_bypass_sdr_white_enabled = bypass.value();
   }
 #endif
-  return Result<SettingsSnapshot, Error>::success(SettingsSnapshot{
+  auto result = SettingsSnapshot{
       5,
       settings.value(QStringLiteral("revision"), 0).toULongLong(),
       settings.value(
@@ -365,7 +367,26 @@ Result<SettingsSnapshot, Error> QtSettingsStorePort::load() {
       analysis_defaults_from_json(settings.value("analysisDefaults").toString(),analyzer_text),
       pinned_defaults_from_settings(settings),
       parse_ui_language(settings.value(ui_language_key).toString()),
-  });
+  };
+  const auto hotkey = settings.value("recording/hotkey").toString();
+  if (!hotkey.trimmed().isEmpty()) result.recording_hotkey = hotkey.toStdString();
+  const auto panel = settings.value("recording/panelHotkey").toString();
+  const auto toggle = settings.value("recording/toggleHotkey").toString();
+  if (!panel.trimmed().isEmpty()) result.legacy_recording_panel_hotkey = panel.toStdString();
+  if (!toggle.trimmed().isEmpty()) result.legacy_recording_toggle_hotkey = toggle.toStdString();
+  const auto chroma = settings.value("recording/chroma").toString();
+  if (chroma == "prefer_444") result.recording_chroma = RecordingChromaPreference::prefer_444;
+  const auto fps = settings.value("recording/frameRate").toString();
+  if (fps == "60") result.recording_frame_rate = RecordingFrameRate::fps_60;
+  else if (fps == "120") result.recording_frame_rate = RecordingFrameRate::fps_120;
+  const auto quality = settings.value("recording/quality").toString();
+  if (quality == "low") result.recording_quality = RecordingQuality::low;
+  else if (quality == "high") result.recording_quality = RecordingQuality::high;
+  if (settings.value("recording/sdrGamut").toString() == "display_p3")
+    result.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+  const auto final_status = check_status(settings, exact_path_);
+  if (!final_status) return Result<SettingsSnapshot, Error>::failure(final_status.error());
+  return Result<SettingsSnapshot, Error>::success(std::move(result));
 }
 
 Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& patch) {
@@ -388,6 +409,13 @@ Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& pa
   if (patch.analyzer_preferences_json && patch.analyzer_preferences_json->size() > 65536U)
     return Result<SettingsReceipt, Error>::failure(settings_error(
         ErrorCode::invalid_input, Retryability::never, {{"field", "analyzerPreferences"}}));
+  if ((patch.recording_hotkey && QString::fromStdString(*patch.recording_hotkey).trimmed().isEmpty()) ||
+      (patch.recording_chroma && *patch.recording_chroma != RecordingChromaPreference::fixed_420 && *patch.recording_chroma != RecordingChromaPreference::prefer_444) ||
+      (patch.recording_frame_rate && *patch.recording_frame_rate != RecordingFrameRate::fps_30 && *patch.recording_frame_rate != RecordingFrameRate::fps_60 && *patch.recording_frame_rate != RecordingFrameRate::fps_120) ||
+      (patch.recording_quality && *patch.recording_quality != RecordingQuality::low && *patch.recording_quality != RecordingQuality::medium && *patch.recording_quality != RecordingQuality::high) ||
+      (patch.recording_sdr_gamut && *patch.recording_sdr_gamut != RecordingSdrGamut::bt709 && *patch.recording_sdr_gamut != RecordingSdrGamut::display_p3))
+    return Result<SettingsReceipt, Error>::failure(settings_error(
+        ErrorCode::invalid_input, Retryability::never, {{"field", "recording"}}));
   const auto current = load();
   if (!current) {
     return Result<SettingsReceipt, Error>::failure(current.error());
@@ -462,6 +490,15 @@ Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& pa
   settings.setValue(QStringLiteral("windowsScRgbGain"),
       patch.windows_scrgb_gain.value_or(current.value().windows_scrgb_gain));
 #endif
+  if (patch.recording_hotkey) {
+    settings.setValue("recording/hotkey", QString::fromStdString(*patch.recording_hotkey));
+    settings.remove("recording/panelHotkey");
+    settings.remove("recording/toggleHotkey");
+  }
+  if (patch.recording_chroma) settings.setValue("recording/chroma", *patch.recording_chroma == RecordingChromaPreference::prefer_444 ? "prefer_444" : "fixed_420");
+  if (patch.recording_frame_rate) settings.setValue("recording/frameRate", static_cast<int>(*patch.recording_frame_rate));
+  if (patch.recording_quality) settings.setValue("recording/quality", *patch.recording_quality == RecordingQuality::low ? "low" : *patch.recording_quality == RecordingQuality::high ? "high" : "medium");
+  if (patch.recording_sdr_gamut) settings.setValue("recording/sdrGamut", *patch.recording_sdr_gamut == RecordingSdrGamut::display_p3 ? "display_p3" : "bt709");
   settings.sync();
   const auto checked = check_status(settings, exact_path_);
   if (!checked) {

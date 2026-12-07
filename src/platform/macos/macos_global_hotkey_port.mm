@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -17,6 +19,7 @@ namespace hdrshot {
 namespace {
 
 constexpr OSType kHdrShotHotkeySignature = 'HDSH';
+std::atomic<std::uint32_t> next_hotkey_id{1};
 
 Error hotkey_error(
     const ErrorCode code,
@@ -93,14 +96,27 @@ std::optional<std::uint32_t> key_code(const char character) {
 
 }  // namespace
 
+std::optional<HotkeyClock::time_point> mac_hotkey_press_time(
+    double seconds_since_boot, HotkeyClock::time_point uptime) {
+  using namespace std::chrono;
+  // Carbon can represent a fraction of a nanosecond from the same Mach tick
+  // that CLOCK_UPTIME_RAW has already rounded down to a whole nanosecond.
+  const auto press_ns = std::floor(duration<double, std::nano>(duration<double>(seconds_since_boot)).count());
+  const auto uptime_ns = static_cast<double>(uptime.time_since_epoch().count());
+  if (!std::isfinite(press_ns) || press_ns <= 0 || press_ns > uptime_ns) return {};
+  if (press_ns == uptime_ns) return uptime;
+  return HotkeyClock::time_point{
+      HotkeyClock::duration{static_cast<HotkeyClock::duration::rep>(press_ns)}};
+}
+
 struct MacGlobalHotkeyPort::Impl {
   std::mutex mutex;
   EventHandlerRef event_handler{};
   EventHotKeyRef active_hotkey{};
   std::uint32_t active_id{};
-  std::uint32_t next_id{1};
   std::string active_name;
   HotkeyTriggerHandler trigger_handler;
+  std::function<void(double)> timed_handler;
 
   static OSStatus handle_event(
       EventHandlerCallRef,
@@ -121,16 +137,17 @@ struct MacGlobalHotkeyPort::Impl {
     }
 
     HotkeyTriggerHandler callback;
+    std::function<void(double)> timed;
     {
       const std::scoped_lock lock(self->mutex);
       if (hotkey_id.id != self->active_id) {
         return eventNotHandledErr;
       }
       callback = self->trigger_handler;
+      timed = self->timed_handler;
     }
-    if (callback) {
-      callback();
-    }
+    if (timed) timed(GetEventTime(event));
+    else if (callback) callback();
     return noErr;
   }
 
@@ -158,7 +175,7 @@ struct MacGlobalHotkeyPort::Impl {
     if (!handler) {
       return Result<std::pair<EventHotKeyRef, std::uint32_t>, Error>::failure(handler.error());
     }
-    const auto id = next_id++;
+    const auto id = next_hotkey_id.fetch_add(1, std::memory_order_relaxed);
     const EventHotKeyID hotkey_id{kHdrShotHotkeySignature, id};
     EventHotKeyRef hotkey{};
     const auto status = RegisterEventHotKey(
@@ -190,6 +207,13 @@ MacGlobalHotkeyPort::~MacGlobalHotkeyPort() {
 void MacGlobalHotkeyPort::set_trigger_handler(HotkeyTriggerHandler handler) {
   const std::scoped_lock lock(impl_->mutex);
   impl_->trigger_handler = std::move(handler);
+  impl_->timed_handler = {};
+}
+
+void MacGlobalHotkeyPort::set_timestamped_handler(std::function<void(double)> handler) {
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->timed_handler = std::move(handler);
+  impl_->trigger_handler = {};
 }
 
 Result<HotkeyReceipt, Error> MacGlobalHotkeyPort::register_hotkey(std::string hotkey) {

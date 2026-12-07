@@ -1,4 +1,5 @@
 #include "platform/macos/macos_qt_overlay_window.hpp"
+#include "platform/macos/macos_qt_nonactivating_window.hpp"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
@@ -21,6 +22,7 @@ struct MacQtOverlayWindow::Impl : std::enable_shared_from_this<Impl> {
   NSWindow* card_window_{nil};
   CAMetalLayer* card_layer_{nil};
   std::optional<Error> preparation_error_;
+  std::unique_ptr<MacQtNonactivatingWindow> input_panel_;
   QPointer<QWidget> host_;
   __weak NSWindow* watched_window_{nil};
   id inactive_observer_{nil};
@@ -52,7 +54,7 @@ struct MacQtOverlayWindow::Impl : std::enable_shared_from_this<Impl> {
     for (QWidget* top : QApplication::topLevelWidgets()) {
       if (!top->isVisible() || !top->property("seriousshotCaptureOverlay").toBool()) continue;
       NSView* view = (__bridge NSView*)reinterpret_cast<void*>(top->winId());
-      if (view.window == NSApp.keyWindow && NSApp.active) return true;
+      if (view.window.keyWindow) return true;
     }
     return false;
   }
@@ -66,7 +68,8 @@ struct MacQtOverlayWindow::Impl : std::enable_shared_from_this<Impl> {
     inactive_observer_ = [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidResignActiveNotification object:NSApp
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) {
-      if (auto self = weak.lock()) self->report_interruption();
+      if (auto self = weak.lock(); self && !self->internal_focus_transfer())
+        self->report_interruption();
     }];
     key_observer_ = [[NSNotificationCenter defaultCenter]
         addObserverForName:NSWindowDidResignKeyNotification object:view.window
@@ -109,9 +112,7 @@ struct MacQtOverlayWindow::Impl : std::enable_shared_from_this<Impl> {
     [native_window setFrame:native_screen_.frame display:YES];
     if (order_front) {
       presented_ = true;
-      [NSApp activateIgnoringOtherApps:YES];
-      [native_window makeKeyAndOrderFront:nil];
-      [native_window orderFrontRegardless];
+      if (input_panel_) input_panel_->focus(host);
     }
 
     const bool native_fullscreen =
@@ -170,6 +171,14 @@ MacQtOverlayWindow::MacQtOverlayWindow(void* screen) : impl_(std::make_shared<Im
 }
 MacQtOverlayWindow::~MacQtOverlayWindow() = default;
 void MacQtOverlayWindow::prepare(QWidget& host) {
+  host.setAttribute(Qt::WA_ShowWithoutActivating);
+  if (!impl_->input_panel_ || !impl_->input_panel_->owns(host))
+    impl_->input_panel_ = std::make_unique<MacQtNonactivatingWindow>(host);
+  if (!impl_->input_panel_->owns(host)) {
+    impl_->preparation_error_ = Error{ErrorCode::presenter_failed, "MacQtOverlayWindow",
+        Retryability::after_recreate, {{"reason", "native_surface_creation_failed"}}};
+    return;
+  }
   impl_->configure(host, false);
   impl_->create_layer(host);
   impl_->watch(host);
@@ -178,15 +187,19 @@ void MacQtOverlayWindow::configure(QWidget& host, bool front) {
   impl_->configure(host, front);
   impl_->watch(host);
 }
+void MacQtOverlayWindow::show_for_input(QWidget& host) {
+  host.show();
+  configure(host, true);
+  host.setFocus();
+}
+
 void MacQtOverlayWindow::set_input_interrupted(std::function<void()> callback) {
   impl_->input_interrupted_ = std::move(callback);
 }
 void MacQtOverlayWindow::restore_input_focus(QWidget& host) {
   NSView* view = (__bridge NSView*)reinterpret_cast<void*>(host.winId());
   if (!host.isVisible() || impl_->system_dialog_active_ || !view.window) return;
-  [NSApp activateIgnoringOtherApps:YES];
-  [view.window makeKeyAndOrderFront:nil];
-  host.activateWindow();
+  if (impl_->input_panel_) impl_->input_panel_->focus(host);
   host.setFocus(Qt::MouseFocusReason);
 }
 void* MacQtOverlayWindow::native_surface() const { return (__bridge void*)impl_->layer_; }
@@ -235,8 +248,7 @@ void MacQtOverlayWindow::set_system_dialog_active(QWidget& host, bool active, bo
     window.level = NSScreenSaverWindowLevel;
     [window orderFrontRegardless];
     if (restore_focus) {
-      [NSApp activateIgnoringOtherApps:YES];
-      [window makeKeyAndOrderFront:nil];
+      if (impl_->input_panel_) impl_->input_panel_->focus(host);
       host.setFocus();
     }
   }

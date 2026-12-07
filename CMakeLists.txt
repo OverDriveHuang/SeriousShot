@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
       "Minimum supported macOS version")
 endif()
 
-project(HDRShot VERSION 0.2.4 LANGUAGES CXX)
+project(HDRShot VERSION 0.2.5 LANGUAGES CXX)
 set(HDRSHOT_UPDATE_TEST_VERSION "" CACHE STRING "Isolated update POC version; requires testing build")
 if(HDRSHOT_UPDATE_TEST_VERSION)
   if(NOT HDRSHOT_UPDATE_TESTING OR NOT HDRSHOT_UPDATE_TEST_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -35,6 +35,10 @@ if(BUILD_TESTING)
   target_include_directories(hdrshot_windows_capture_policy_tests PRIVATE src tests)
   target_compile_features(hdrshot_windows_capture_policy_tests PRIVATE cxx_std_20)
   add_test(NAME hdrshot_windows_capture_policy_tests COMMAND hdrshot_windows_capture_policy_tests)
+  add_executable(hdrshot_windows_hotkey_binding_tests tests/windows_hotkey_binding_tests.cpp)
+  target_include_directories(hdrshot_windows_hotkey_binding_tests PRIVATE src tests)
+  target_compile_features(hdrshot_windows_hotkey_binding_tests PRIVATE cxx_std_20)
+  add_test(NAME hdrshot_windows_hotkey_binding_tests COMMAND hdrshot_windows_hotkey_binding_tests)
 endif()
 find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
@@ -192,6 +196,29 @@ add_library(hdrshot_capture_progress STATIC src/application/capture_progress_wat
 target_link_libraries(hdrshot_capture_progress PUBLIC hdrshot_core hdrshot_ports)
 target_include_directories(hdrshot_capture_progress PUBLIC src)
 hdrshot_enable_warnings(hdrshot_capture_progress)
+
+add_library(hdrshot_recording_session STATIC src/application/recording_session.cpp)
+target_link_libraries(hdrshot_recording_session PUBLIC hdrshot_core hdrshot_ports)
+target_include_directories(hdrshot_recording_session PUBLIC src)
+hdrshot_enable_warnings(hdrshot_recording_session)
+
+if(BUILD_TESTING)
+  add_executable(hdrshot_recording_session_tests tests/recording_session_tests.cpp)
+  target_link_libraries(hdrshot_recording_session_tests PRIVATE hdrshot_recording_session)
+  hdrshot_enable_warnings(hdrshot_recording_session_tests)
+  add_test(NAME hdrshot_recording_session_tests COMMAND hdrshot_recording_session_tests)
+endif()
+
+add_library(hdrshot_recording_media STATIC src/application/recording_media.cpp)
+target_include_directories(hdrshot_recording_media PUBLIC src)
+hdrshot_enable_warnings(hdrshot_recording_media)
+
+if(BUILD_TESTING)
+  add_executable(hdrshot_recording_media_tests tests/recording_media_tests.cpp)
+  target_link_libraries(hdrshot_recording_media_tests PRIVATE hdrshot_recording_media)
+  hdrshot_enable_warnings(hdrshot_recording_media_tests)
+  add_test(NAME hdrshot_recording_media_tests COMMAND hdrshot_recording_media_tests)
+endif()
 
 add_library(hdrshot_capture_session STATIC
   src/application/capture_session.cpp
@@ -470,11 +497,12 @@ if(HDRSHOT_ENABLE_QT_HOST)
 
   add_library(hdrshot_qt_overlay_ui STATIC
     src/ui/qt/overlay_editor_widget.cpp
-    src/ui/qt/annotation_size_combo.cpp
+    src/ui/qt/toolbar_combo_box.cpp
     src/ui/qt/save_success_feedback.cpp
+    src/ui/qt/recording_overlay.cpp
   )
   target_link_libraries(hdrshot_qt_overlay_ui
-    PUBLIC hdrshot_annotation_edit hdrshot_annotation_model hdrshot_annotation_rasterizer hdrshot_geometry hdrshot_input_mapper hdrshot_capture_session hdrshot_export_workflow hdrshot_analysis_core Qt6::Widgets
+    PUBLIC hdrshot_recording_session hdrshot_annotation_edit hdrshot_annotation_model hdrshot_annotation_rasterizer hdrshot_geometry hdrshot_input_mapper hdrshot_capture_session hdrshot_export_workflow hdrshot_analysis_core Qt6::Widgets
   )
   target_include_directories(hdrshot_qt_overlay_ui PUBLIC src)
   hdrshot_enable_warnings(hdrshot_qt_overlay_ui)
@@ -507,6 +535,12 @@ if(HDRSHOT_ENABLE_QT_HOST)
 
   if(BUILD_TESTING)
     add_executable(hdrshot_qt_overlay_host_tests tests/qt_overlay_host_tests.cpp)
+    add_executable(hdrshot_recording_overlay_tests tests/recording_overlay_tests.cpp)
+    target_link_libraries(hdrshot_recording_overlay_tests PRIVATE hdrshot_qt_overlay_ui hdrshot_interaction_controller)
+    target_include_directories(hdrshot_recording_overlay_tests PRIVATE tests)
+    hdrshot_enable_warnings(hdrshot_recording_overlay_tests)
+    add_test(NAME hdrshot_recording_overlay_tests COMMAND hdrshot_recording_overlay_tests)
+    set_tests_properties(hdrshot_recording_overlay_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)
     add_executable(hdrshot_save_success_feedback_tests tests/save_success_feedback_tests.cpp)
     target_link_libraries(hdrshot_save_success_feedback_tests PRIVATE hdrshot_qt_overlay_ui)
     target_include_directories(hdrshot_save_success_feedback_tests PRIVATE tests)
@@ -905,10 +939,11 @@ if(APPLE)
       target_include_directories(hdrshot_macos_pinned_screenshot_tests PRIVATE tests)
       hdrshot_enable_warnings(hdrshot_macos_pinned_screenshot_tests)
       add_test(NAME hdrshot_macos_pinned_screenshot_tests COMMAND hdrshot_macos_pinned_screenshot_tests)
-      # This target dereferences native NSViews. The shared Qt test preset uses
-      # offscreen, whose opaque window IDs must never be treated as NSViews.
+      # Native NSViews require Cocoa. Keep the test executable from being
+      # promoted to a foreground app by Qt before it exercises inactive tracking.
       set_tests_properties(hdrshot_macos_pinned_screenshot_tests PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=cocoa" SKIP_RETURN_CODE 77 TIMEOUT 30)
+        ENVIRONMENT "QT_QPA_PLATFORM=cocoa;QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 30)
       add_executable(hdrshot_macos_source_presentation_tests tests/macos_source_presentation_tests.mm)
       target_compile_options(hdrshot_macos_source_presentation_tests PRIVATE -fobjc-arc)
       target_link_libraries(hdrshot_macos_source_presentation_tests PRIVATE
@@ -952,6 +987,21 @@ if(APPLE)
       set_target_properties(hdrshot_macos_launch_origin_tests PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
       add_test(NAME hdrshot_macos_launch_origin_tests COMMAND hdrshot_macos_launch_origin_tests)
       set_tests_properties(hdrshot_macos_launch_origin_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=cocoa" TIMEOUT 10)
+      add_executable(hdrshot_macos_quit_tests MACOSX_BUNDLE tests/macos_quit_tests.mm)
+      target_include_directories(hdrshot_macos_quit_tests PRIVATE src)
+      target_link_libraries(hdrshot_macos_quit_tests PRIVATE Qt6::Widgets "-framework AppKit" "-framework CoreServices")
+      target_compile_options(hdrshot_macos_quit_tests PRIVATE -fobjc-arc)
+      set_target_properties(hdrshot_macos_quit_tests PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON
+        MACOSX_BUNDLE_GUI_IDENTIFIER "dev.hdrshot.quit-tests"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/tests/macos_background_test_info.plist.in")
+      hdrshot_enable_warnings(hdrshot_macos_quit_tests)
+      foreach(entry IN ITEMS apple-event menu)
+        add_test(NAME hdrshot_macos_quit_${entry} COMMAND hdrshot_macos_quit_tests ${entry})
+        set_tests_properties(hdrshot_macos_quit_${entry} PROPERTIES
+          ENVIRONMENT "QT_QPA_PLATFORM=cocoa" TIMEOUT 10
+          PASS_REGULAR_EXPRESSION "Qt quit and teardown completed")
+      endforeach()
       add_executable(hdrshot_login_startup_platform_tests tests/login_startup_platform_tests.cpp)
       target_link_libraries(hdrshot_login_startup_platform_tests PRIVATE hdrshot_qt_settings)
       target_include_directories(hdrshot_login_startup_platform_tests PRIVATE tests)
@@ -959,11 +1009,46 @@ if(APPLE)
       add_test(NAME hdrshot_login_startup_platform_tests COMMAND hdrshot_login_startup_platform_tests)
     endif()
 
+    add_library(hdrshot_macos_recording STATIC
+      src/platform/macos/macos_recording_port.mm src/platform/macos/macos_recording_writer.mm
+      src/platform/macos/macos_recording_audio.mm
+      src/platform/qt/qt_recording_file.cpp)
+    target_link_libraries(hdrshot_macos_recording PUBLIC hdrshot_recording_session hdrshot_recording_media Qt6::Core
+      "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia"
+      "-framework CoreVideo" "-framework Foundation" "-framework Metal"
+      "-framework ScreenCaptureKit" "-framework VideoToolbox")
+    target_compile_options(hdrshot_macos_recording PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    set_target_properties(hdrshot_macos_recording PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+    hdrshot_enable_warnings(hdrshot_macos_recording)
+
+    if(BUILD_TESTING)
+      add_executable(hdrshot_macos_recording_writer_tests tests/macos_recording_writer_tests.mm)
+      target_include_directories(hdrshot_macos_recording_writer_tests PRIVATE tests)
+      target_link_libraries(hdrshot_macos_recording_writer_tests PRIVATE
+        hdrshot_macos_recording hdrshot_recording_media)
+      target_compile_options(hdrshot_macos_recording_writer_tests PRIVATE -fobjc-arc)
+      set_target_properties(hdrshot_macos_recording_writer_tests PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+      hdrshot_enable_warnings(hdrshot_macos_recording_writer_tests)
+      add_test(NAME hdrshot_macos_recording_writer_tests COMMAND hdrshot_macos_recording_writer_tests)
+      add_executable(hdrshot_macos_recording_controls_audio_tests
+        tests/macos_recording_controls_audio_tests.mm)
+      target_include_directories(hdrshot_macos_recording_controls_audio_tests PRIVATE tests)
+      target_link_libraries(hdrshot_macos_recording_controls_audio_tests PRIVATE hdrshot_macos_recording)
+      target_compile_options(hdrshot_macos_recording_controls_audio_tests PRIVATE -fobjc-arc)
+      set_target_properties(hdrshot_macos_recording_controls_audio_tests PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+      hdrshot_enable_warnings(hdrshot_macos_recording_controls_audio_tests)
+      add_test(NAME hdrshot_macos_recording_controls_audio_tests COMMAND hdrshot_macos_recording_controls_audio_tests)
+      set_tests_properties(hdrshot_macos_recording_controls_audio_tests PROPERTIES TIMEOUT 30)
+    endif()
+
     add_executable(hdrshot_macos_qt_overlay_poc tools/macos_qt_overlay_poc.mm
       src/platform/macos/macos_login_startup_port.mm
       src/platform/macos/macos_launch_origin.mm
       src/platform/macos/macos_capture_cli.mm
       src/platform/macos/macos_qt_window_activation.mm
+      src/platform/macos/macos_qt_nonactivating_window.mm
       src/platform/macos/macos_qt_overlay_window.mm)
     target_link_libraries(hdrshot_macos_qt_overlay_poc PRIVATE
       hdrshot_qt_capture_runtime
@@ -980,6 +1065,7 @@ if(APPLE)
       hdrshot_macos_capture_ports
       hdrshot_macos_export_ports
       hdrshot_macos_global_hotkey_port
+      hdrshot_macos_recording
       "-framework ServiceManagement"
       "-framework CoreServices"
       "-framework Security"
@@ -997,6 +1083,12 @@ if(APPLE)
       "-framework QuartzCore"
     )
     target_compile_options(hdrshot_macos_qt_overlay_poc PRIVATE -fobjc-arc)
+    foreach(language IN ITEMS en zh-Hans)
+      set(info_strings "cmake/macos/${language}.lproj/InfoPlist.strings")
+      set_source_files_properties("${info_strings}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/${language}.lproj")
+      target_sources(hdrshot_macos_qt_overlay_poc PRIVATE "${info_strings}")
+    endforeach()
     set_target_properties(hdrshot_macos_qt_overlay_poc PROPERTIES
       OBJCXX_STANDARD 20
       OBJCXX_STANDARD_REQUIRED ON
@@ -1050,8 +1142,39 @@ if(APPLE)
     )
 
     if(BUILD_TESTING)
+      find_package(Qt6 REQUIRED COMPONENTS Test)
+      add_executable(hdrshot_macos_qt_status_menu_tests tests/macos_qt_status_menu_tests.cpp)
+      target_include_directories(hdrshot_macos_qt_status_menu_tests PRIVATE src tests)
+      target_link_libraries(hdrshot_macos_qt_status_menu_tests PRIVATE Qt6::Widgets Qt6::Test)
+      hdrshot_enable_warnings(hdrshot_macos_qt_status_menu_tests)
+      add_test(NAME hdrshot_macos_qt_status_menu_tests COMMAND hdrshot_macos_qt_status_menu_tests)
+      set_tests_properties(hdrshot_macos_qt_status_menu_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
+
+      add_executable(hdrshot_macos_recording_stop_window_tests MACOSX_BUNDLE
+        tests/macos_recording_stop_window_tests.mm
+        src/platform/macos/macos_qt_window_activation.mm
+        src/platform/macos/macos_qt_nonactivating_window.mm)
+      target_include_directories(hdrshot_macos_recording_stop_window_tests PRIVATE src tests)
+      target_link_libraries(hdrshot_macos_recording_stop_window_tests PRIVATE
+        hdrshot_qt_overlay_ui hdrshot_macos_recording "-framework AppKit")
+      target_compile_options(hdrshot_macos_recording_stop_window_tests PRIVATE -fobjc-arc)
+      set_target_properties(hdrshot_macos_recording_stop_window_tests PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON
+        MACOSX_BUNDLE_GUI_IDENTIFIER "dev.hdrshot.recording-stop-window-tests"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/tests/macos_background_test_info.plist.in")
+      hdrshot_enable_warnings(hdrshot_macos_recording_stop_window_tests)
+      add_test(NAME hdrshot_macos_recording_stop_window_tests COMMAND hdrshot_macos_recording_stop_window_tests)
+      set_tests_properties(hdrshot_macos_recording_stop_window_tests PROPERTIES ENVIRONMENT
+        "QT_QPA_PLATFORM=cocoa;QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1" TIMEOUT 10 SKIP_RETURN_CODE 77)
+      add_test(NAME hdrshot_macos_recording_window_protection_tests
+        COMMAND hdrshot_macos_recording_stop_window_tests --synthetic)
+      set_tests_properties(hdrshot_macos_recording_window_protection_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
+
       add_executable(hdrshot_macos_qt_overlay_window_tests
         tests/macos_qt_overlay_window_tests.mm
+        src/platform/macos/macos_qt_nonactivating_window.mm
         src/platform/macos/macos_qt_overlay_window.mm)
       target_link_libraries(hdrshot_macos_qt_overlay_window_tests PRIVATE
         Qt6::Widgets hdrshot_macos_metal_presenter "-framework AppKit" "-framework QuartzCore")

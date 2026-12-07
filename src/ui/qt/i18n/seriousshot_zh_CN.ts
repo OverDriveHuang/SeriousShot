@@ -3,6 +3,99 @@
 <TS version="2.1" language="zh_CN" sourcelanguage="zh_CN">
     <context>
         <name></name>
+        <message id="settings.tab.screenshot">
+            <source>Screenshot</source>
+            <translation>截图</translation>
+        </message>
+        <message id="settings.tab.recording">
+            <source>Recording</source>
+            <translation>录屏</translation>
+        </message>
+        <message id="settings.recording.shortcuts">
+            <source>Recording shortcut</source>
+            <translation>录屏快捷键</translation>
+        </message>
+        <message id="settings.recording.hotkey">
+            <source>Open / start / stop</source>
+            <translation>打开／开始／停止</translation>
+        </message>
+        <message id="settings.recording.options">
+            <source>Recording options</source>
+            <translation>保存选项</translation>
+        </message>
+        <message id="settings.recording.prefer444">
+            <source>Prefer 4:4:4</source>
+            <translation>优先 4:4:4</translation>
+        </message>
+        <message id="settings.recording.fps_value">
+            <source>Up to %1 fps</source>
+            <translation>最高 %1 fps</translation>
+        </message>
+        <message id="settings.recording.quality_low">
+            <source>Low</source>
+            <translation>低</translation>
+        </message>
+        <message id="settings.recording.quality_medium">
+            <source>Medium (default)</source>
+            <translation>中（默认）</translation>
+        </message>
+        <message id="settings.recording.quality_high">
+            <source>High</source>
+            <translation>高</translation>
+        </message>
+        <message id="settings.recording.chroma">
+            <source>Chroma preference</source>
+            <translation>色度采样偏好</translation>
+        </message>
+        <message id="settings.recording.fps">
+            <source>Frame rate limit</source>
+            <translation>帧率上限</translation>
+        </message>
+        <message id="settings.recording.quality">
+            <source>Recording quality</source>
+            <translation>录制画质</translation>
+        </message>
+        <message id="settings.recording.sdr_gamut">
+            <source>SDR gamut</source>
+            <translation>SDR 色域</translation>
+        </message>
+        <message id="settings.recording.hdr_gamut">
+            <source>HDR gamut</source>
+            <translation>HDR 色域</translation>
+        </message>
+        <message id="settings.recording.file_type">
+            <source>File type</source>
+            <translation>文件类型</translation>
+        </message>
+        <message id="settings.recording.folder">
+            <source>Recording folder</source>
+            <translation>录屏目录</translation>
+        </message>
+        <message id="settings.recording.press_shortcut">
+            <source>Press the new shortcut.</source>
+            <translation>请按新的快捷键。</translation>
+        </message>
+        <message id="settings.recording.shortcut_conflict">
+            <source>This shortcut is already assigned to another action.</source>
+            <translation>该组合已用于其他操作，请换一个。</translation>
+        </message>
+        <message id="settings.recording.shortcut_failed">
+            <source>Could not change the recording shortcut: %1</source>
+            <translation>无法更改录屏快捷键：%1</translation>
+        </message>
+        <message id="settings.recording.shortcut_saved">
+            <source>Recording shortcut updated.</source>
+            <translation>录屏快捷键已更新。</translation>
+        </message>
+        <message id="settings.recording.save_failed">
+            <source>Could not save recording preference: %1</source>
+            <translation>无法保存录屏偏好：%1</translation>
+        </message>
+        <message id="settings.recording.saved">
+            <source>Recording preference saved.</source>
+            <translation>录屏偏好已保存。</translation>
+        </message>
+
         <message id="settings.login.macos.native_fallback">
             <source>Launch at login could not be changed. Check System Settings.</source>
             <translation>登录启动操作未完成，请检查系统设置。</translation>
@@ -1557,5 +1650,258 @@ Details: %1</source>
         <source>SeriousShot could not finish starting. Close this message and reopen the app. Your language choice is saved.</source>
         <translation>SeriousShot 未能完成启动。请关闭此提示后重新打开应用，语言选择已保存。</translation>
     </message>
+        <message id="recording.sdr_p3">
+            <source>SDR (clipped) · P3-sRGB</source>
+            <translation>SDR（裁切）· P3-sRGB</translation>
+        </message>
+        <message id="recording.sdr_709">
+            <source>SDR (clipped) · BT.709-sRGB</source>
+            <translation>SDR（裁切）· BT.709-sRGB</translation>
+        </message>
+        <message id="recording.permission">
+            <source>Allow screen recording in System Settings and try again.</source>
+            <translation>请在系统设置中允许屏幕录制，然后重试。</translation>
+        </message>
+        <message id="recording.display_changed">
+            <source>The display changed. Select a recording area again.</source>
+            <translation>显示器状态已改变，请重新选择录屏范围。</translation>
+        </message>
+        <message id="recording.no_hardware">
+            <source>No H.265 hardware encoder is available on this computer.</source>
+            <translation>本机没有可用的 H.265 硬编码器。</translation>
+        </message>
+        <message id="recording.format_unavailable">
+            <source>The selected recording format is unavailable.</source>
+            <translation>当前录制规格不可用。</translation>
+        </message>
+        <message id="recording.recovery">
+            <source>Recording could not be published. The video is available at:
+%1</source>
+            <translation>未能发布录屏。可在此处找到视频：
+%1</translation>
+        </message>
+        <message id="recording.write_failed">
+            <source>Could not save the recording. Check the recording folder and available disk space.</source>
+            <translation>无法保存录屏。请检查录屏目录和可用磁盘空间。</translation>
+        </message>
+        <message id="recording.border_lost">
+            <source>Recording stopped because the recording border disappeared.</source>
+            <translation>录制指示框已消失，录制已停止。</translation>
+        </message>
+        <message id="recording.capture_failed">
+            <source>The recording could not be completed. Try recording again.</source>
+            <translation>无法完成录屏，请重新录制。</translation>
+        </message>
+        <message id="recording.hdr">
+            <source>HDR · BT.2020-PQ</source>
+            <translation>HDR · BT.2020-PQ</translation>
+        </message>
+        <message id="recording.cancel">
+            <source>Cancel recording (Esc)</source>
+            <translation>取消录屏（Esc）</translation>
+        </message>
+        <message id="recording.saving">
+            <source>Saving recording…</source>
+            <translation>正在保存录屏…</translation>
+        </message>
+        <message id="recording.quality_low">
+            <source>Low</source>
+            <translation>低</translation>
+        </message>
+        <message id="recording.quality_medium">
+            <source>Medium</source>
+            <translation>中</translation>
+        </message>
+        <message id="recording.quality_high">
+            <source>High</source>
+            <translation>高</translation>
+        </message>
+        <message id="recording.starting">
+            <source>Waiting for the first frame…</source>
+            <translation>正在等待第一帧…</translation>
+        </message>
+        <message id="recording.chroma_fallback">
+            <source>4:4:4 unavailable for this recording</source>
+            <translation>本段无法使用 4:4:4</translation>
+        </message>
+        <message id="recording.audio.system">
+            <source>System Audio</source>
+            <translation>系统声音</translation>
+        </message>
+        <message id="recording.audio.microphone">
+            <source>Microphone</source>
+            <translation>麦克风</translation>
+        </message>
+        <message id="recording.audio.both">
+            <source>%1 + %2</source>
+            <translation>%1＋%2</translation>
+        </message>
+        <message id="recording.audio.none">
+            <source>No Audio</source>
+            <translation>无声</translation>
+        </message>
+        <message id="recording.audio.label">
+            <source>Audio</source>
+            <translation>声音</translation>
+        </message>
+        <message id="recording.audio.permission_required">
+            <source>Allow microphone access to record this source.</source>
+            <translation>请允许访问麦克风以录制此音源。</translation>
+        </message>
+        <message id="recording.audio.permission_denied">
+            <source>Allow SeriousShot to use the microphone in System Settings, then check access again.</source>
+            <translation>请在系统设置中允许 SeriousShot 使用麦克风，然后重新检查权限。</translation>
+        </message>
+        <message id="recording.audio.unsupported">
+            <source>This computer cannot record the selected audio source.</source>
+            <translation>这台电脑无法录制所选音源。</translation>
+        </message>
+        <message id="recording.audio.microphone_unavailable">
+            <source>Microphone input is unavailable. Check your input device.</source>
+            <translation>麦克风不可用，请检查输入设备。</translation>
+        </message>
+        <message id="recording.audio.system_unavailable">
+            <source>System audio is unavailable. Check your output device.</source>
+            <translation>系统声音不可用，请检查输出设备。</translation>
+        </message>
+        <message id="recording.audio.input_failed">
+            <source>Audio could not be recorded. Check your audio sources and try again.</source>
+            <translation>未能录制声音，请检查音源后重试。</translation>
+        </message>
+        <message id="recording.audio.allow_microphone">
+            <source>Allow microphone access</source>
+            <translation>允许访问麦克风</translation>
+        </message>
+        <message id="recording.audio.check_microphone">
+            <source>Check microphone access again</source>
+            <translation>重新检查麦克风权限</translation>
+        </message>
+        <message id="recording.audio.waiting_permission">
+            <source>Waiting for microphone permission…</source>
+            <translation>正在等待麦克风授权…</translation>
+        </message>
+        <message id="recording.audio.meter_permission">
+            <source>Permission needed</source>
+            <translation>需要授权</translation>
+        </message>
+        <message id="recording.audio.meter_unavailable">
+            <source>Source unavailable</source>
+            <translation>音源不可用</translation>
+        </message>
+        <message id="recording.audio.meter_level">
+            <source>Audio level %1 of 5</source>
+            <translation>音量 %1／5 格</translation>
+        </message>
+        <message id="recording.audio.write_stalled_saved">
+            <source>Writing %1 timed out. The recorded portion was saved.</source>
+            <translation>%1写入超时。已保存录制完成的部分。</translation>
+        </message>
+        <message id="recording.audio.source_interrupted">
+            <source>Recording stopped because %1 was interrupted. The recorded portion was saved.</source>
+            <translation>%1中断，录制已停止。已保存录制完成的部分。</translation>
+        </message>
+        <message id="recording.interrupted_saved">
+            <source>Recording was interrupted. The recorded portion was saved.</source>
+            <translation>录制已中断，已保存录制完成的部分。</translation>
+        </message>
+        <message id="recording.hint.resume">
+            <source>Resume</source>
+            <translation>继续</translation>
+        </message>
+        <message id="recording.hint.pause">
+            <source>Pause</source>
+            <translation>暂停</translation>
+        </message>
+        <message id="recording.hint.resuming">
+            <source>Resuming</source>
+            <translation>恢复中</translation>
+        </message>
+        <message id="recording.hint.resume_failed">
+            <source>Resume failed</source>
+            <translation>恢复失败</translation>
+        </message>
+        <message id="recording.hint.stop">
+            <source>Stop and save</source>
+            <translation>停止
+并保存</translation>
+        </message>
+        <message id="recording.pause.pause">
+            <source>Pause recording</source>
+            <translation>暂停录制</translation>
+        </message>
+        <message id="recording.pause.resume">
+            <source>Resume recording</source>
+            <translation>继续录制</translation>
+        </message>
+        <message id="recording.pause.pausing">
+            <source>Waiting for the recording to pause</source>
+            <translation>等待录制暂停</translation>
+        </message>
+        <message id="recording.pause.resuming">
+            <source>Waiting for the recording to resume</source>
+            <translation>等待录制继续</translation>
+        </message>
+        <message id="recording.pause.recording">
+            <source>Recording</source>
+            <translation>录制中</translation>
+        </message>
+        <message id="recording.pause.paused">
+            <source>Paused</source>
+            <translation>已暂停</translation>
+        </message>
+        <message id="recording.pause.failed">
+            <source>Could not change the pause state. Try again.</source>
+            <translation>未能切换暂停状态，请重试。</translation>
+        </message>
+        <message id="recording.pause.resume_frame">
+            <source>Could not get a current frame. Try resuming again.</source>
+            <translation>未能取得当前画面，请重试继续录制。</translation>
+        </message>
+        <message id="recording.window_protection">
+            <source>Could not protect the recording controls. Try recording again.</source>
+            <translation>未能将录制控件排除在画面之外，请重试。</translation>
+        </message>
+        <message id="recording.stop_save">
+            <source>Stop and save</source>
+            <translation>停止并保存</translation>
+        </message>
+        <message id="recording.start">
+            <source>Start recording</source>
+            <translation>开始录制</translation>
+        </message>
+        <message id="recording.saved">
+            <source>Video saved
+%1</source>
+            <translation>视频已保存
+%1</translation>
+        </message>
+        <message id="tray.recording_with_shortcut">
+            <source>Open recording panel (%1)</source>
+            <translation>打开录屏面板（%1）</translation>
+        </message>
+        <message id="tray.recording">
+            <source>Open recording panel</source>
+            <translation>打开录屏面板</translation>
+        </message>
+        <message id="recording.shortcut_unavailable">
+            <source>Could not register the recording shortcut. Change it in Settings.</source>
+            <translation>无法注册录屏快捷键，请在设置中更改。</translation>
+        </message>
+        <message id="recording.first_frame_timeout">
+            <source>Timed out waiting for the first frame. Try recording again.</source>
+            <translation>等待首帧超时，请重新开始录屏。</translation>
+        </message>
+        <message id="recording.chroma_fallback_actual">
+            <source>4:4:4 unavailable. Recording in 4:2:0.</source>
+            <translation>本段无法使用 4:4:4，正在以 4:2:0 录制。</translation>
+        </message>
+        <message id="recording.chroma_fallback_saved">
+            <source>Recorded in 4:2:0 because 4:4:4 was unavailable.</source>
+            <translation>本段无法使用 4:4:4，已按 4:2:0 录制。</translation>
+        </message>
+        <message id="settings.recording.file_type_value">
+            <source>MP4 (H.265 hardware encoding)</source>
+            <translation>MP4（H.265 硬编码）</translation>
+        </message>
 </context>
 </TS>

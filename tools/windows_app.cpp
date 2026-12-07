@@ -218,7 +218,11 @@ class WindowsApplicationShell {
       if(reason==QSystemTrayIcon::DoubleClick) show_settings();
     });
     tray_->show();
-    hotkey_.set_trigger_handler([this] {QTimer::singleShot(0,&dispatch_context_,[this]{start_capture();});});
+    hotkey_.set_timestamped_handler([this](std::uint64_t pressed) {
+      QTimer::singleShot(0, &dispatch_context_, [this, pressed] {
+        if (!capture_released_at_ || pressed > *capture_released_at_) start_capture();
+      });
+    });
     const auto registered=hotkey_.register_hotkey(settings_.global_capture_hotkey);
     if (!registered) {
       record_diagnostic_failure(diagnostics_.get(), "hotkey", registered.error());
@@ -604,6 +608,7 @@ class WindowsApplicationShell {
   void finish_capture(SessionId expected={}) {
     if(expected.value==0) expected=lifecycle_.id();
     if(!lifecycle_.finish(expected)) return;
+    capture_released_at_ = GetTickCount64();
     if(preparation_)preparation_->cancel(expected);
     if(session_) session_->cancel(expected,OperationId{1});
     for(auto& overlay:overlays_) if(overlay.host) {overlay.host->hide();overlay.host->deleteLater();}
@@ -639,6 +644,7 @@ class WindowsApplicationShell {
   WindowsQtWindowActivation activation_;
   WindowsQtInputPlatformAdapter input_;
   WindowsGlobalHotkeyPort hotkey_;
+  std::optional<std::uint64_t> capture_released_at_;
   WindowsFileStorePort files_;
   WindowsClipboardPort clipboard_;
   WindowsFileDialogPort dialog_;

@@ -49,7 +49,8 @@ class CapturePort {
 struct OverlayStyle {
   float outside_linear_dim_factor{0.35F};
   float ui_white_edr{2.03F};
-  std::int32_t selection_border_width_px{2};
+  static constexpr std::int32_t default_selection_border_half_width_px = 2;
+  std::int32_t selection_border_width_px{default_selection_border_half_width_px};
 };
 
 struct CleanContentSnapshot;

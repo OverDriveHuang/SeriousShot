@@ -3,6 +3,9 @@
 #include <QKeyCombination>
 #include <QKeyEvent>
 
+#include <Carbon/Carbon.h>
+
+#include <array>
 #include <cctype>
 #include <sstream>
 #include <string>
@@ -104,6 +107,32 @@ Result<std::string, Error> MacQtInputPlatformAdapter::canonical_global_hotkey(
   value += '+';
   value += character;
   return Result<std::string, Error>::success(std::move(value));
+}
+
+std::optional<QKeySequence> MacQtInputPlatformAdapter::normalize_global_hotkey_event(
+    const QKeyEvent& event) const {
+  const auto modifiers = event.modifiers();
+  if (!modifiers.testFlag(Qt::ShiftModifier)) return std::nullopt;
+  int digit = -1;
+  if (event.nativeVirtualKey() != 0) {
+    constexpr std::array<unsigned, 10> digit_keys{
+        kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
+        kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9};
+    for (int i = 0; i < static_cast<int>(digit_keys.size()); ++i) {
+      if (event.nativeVirtualKey() == digit_keys[i]) {
+        digit = i;
+        break;
+      }
+    }
+  } else if (event.nativeScanCode() == 0 && event.nativeModifiers() == 0) {
+    // Injected Qt events lack a hardware key code. Accept the shifted ANSI
+    // digit symbols only on that path, where layout information is unavailable.
+    constexpr QLatin1StringView symbols(")!@#$%^&*(");
+    if (event.key() >= 0 && event.key() <= 127)
+      digit = int(symbols.indexOf(QChar(event.key())));
+  }
+  if (digit < 0) return std::nullopt;
+  return QKeySequence(QKeyCombination(modifiers, static_cast<Qt::Key>(Qt::Key_0 + digit)));
 }
 
 QString MacQtInputPlatformAdapter::fixed_shortcut_label(const UiCommand command) const {

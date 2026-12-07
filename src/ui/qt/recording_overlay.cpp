@@ -1,0 +1,2186 @@
+#include "ui/qt/recording_overlay.hpp"
+#include "ui/qt/qt_window_activation_port.hpp"
+#include "ui/qt/qt_recording_window_port.hpp"
+
+#include "domain/geometry/selection_model.hpp"
+#include "ports/capture_preview_ports.hpp"
+#include "ui/qt/selection_resize.hpp"
+#include "ui/qt/toolbar_combo_box.hpp"
+#include "ui/qt/toolbar_style.hpp"
+#include "ui/qt/toolbar_symbol_button.hpp"
+#include "ui/qt/status_message_style.hpp"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QCursor>
+#include <QDir>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QMetaObject>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QRegion>
+#include <QSignalBlocker>
+#include <QStandardItemModel>
+#include <QStyle>
+#include <QToolButton>
+#include <QWindow>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <mutex>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <time.h>
+#endif
+
+namespace hdrshot {
+namespace {
+
+constexpr auto overlay_flags = Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint;
+constexpr int handle_extent = 7;
+constexpr int recording_outline_thickness_px = 2 * OverlayStyle::default_selection_border_half_width_px;
+constexpr auto passive_flags = overlay_flags | Qt::WindowDoesNotAcceptFocus |
+    Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint;
+constexpr auto action_flags = overlay_flags | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint;
+const QColor stop_red("#D32F2F");
+
+void prepare(QWidget& widget) {
+  widget.setAttribute(Qt::WA_QuitOnClose, false);
+  widget.setAttribute(Qt::WA_TranslucentBackground);
+  widget.setAttribute(Qt::WA_ShowWithoutActivating);
+#ifdef __APPLE__
+  widget.setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+#endif
+}
+
+QString range_label(RecordingSdrGamut gamut) {
+  if (gamut == RecordingSdrGamut::display_p3) {
+    //% "SDR (clipped) · P3-sRGB"
+    return qtTrId("recording.sdr_p3");
+  }
+  //% "SDR (clipped) · BT.709-sRGB"
+  return qtTrId("recording.sdr_709");
+}
+
+bool has_reason(const Error& error, std::string_view expected) {
+  const auto reason = error.safe_context.find("reason");
+  return reason != error.safe_context.end() && reason->second == expected;
+}
+
+bool first_frame_timed_out(const Error& error) { return has_reason(error, "first_frame_timeout"); }
+
+QString audio_source_name(RecordingAudioSource source) {
+  if (source == RecordingAudioSource::system) {
+    //% "System Audio"
+    return qtTrId("recording.audio.system");
+  }
+  //% "Microphone"
+  return qtTrId("recording.audio.microphone");
+}
+
+QString audio_summary(RecordingAudioSelection audio) {
+  if (audio.system && audio.microphone) {
+    //% "%1 + %2"
+    return qtTrId("recording.audio.both").arg(audio_source_name(RecordingAudioSource::system),
+                                               audio_source_name(RecordingAudioSource::microphone));
+  }
+  if (audio.system) return audio_source_name(RecordingAudioSource::system);
+  if (audio.microphone) return audio_source_name(RecordingAudioSource::microphone);
+  //% "No Audio"
+  return qtTrId("recording.audio.none");
+}
+
+bool microphone_permission_error(const Error& error) {
+  return has_reason(error, "microphone_permission_required") ||
+      has_reason(error, "microphone_permission_denied") || has_reason(error, "audio_source_permission");
+}
+
+QRectF map_physical(PixelRect area, QSize size, PixelSize physical) {
+  const auto sx = size.width() / double(physical.width);
+  const auto sy = size.height() / double(physical.height);
+  return {area.x * sx, area.y * sy, area.width * sx, area.height * sy};
+}
+
+void paint_outline(QPainter& painter, QSize size, PixelSize physical, PixelRect area,
+                   bool draw_outside) {
+  if (area.empty()) return;
+  constexpr int thickness = recording_outline_thickness_px;
+  PixelRect outer = area;
+  PixelRect inner{area.x + thickness, area.y + thickness,
+                  area.width - 2 * thickness, area.height - 2 * thickness};
+  if (draw_outside) {
+    const int left = std::min(area.x, thickness);
+    const int top = std::min(area.y, thickness);
+    const int right = std::min(physical.width - area.x - area.width, thickness);
+    const int bottom = std::min(physical.height - area.y - area.height, thickness);
+    outer = {area.x - left, area.y - top, area.width + left + right, area.height + top + bottom};
+    inner = {area.x + thickness - left, area.y + thickness - top,
+             area.width - 2 * thickness + left + right, area.height - 2 * thickness + top + bottom};
+  }
+  QPainterPath outline;
+  outline.addRect(map_physical(outer, size, physical));
+  if (!inner.empty()) outline.addRect(map_physical(inner, size, physical));
+  painter.fillPath(outline, QColor(211, 47, 47));
+}
+
+QString error_label(const Error& error) {
+  if (first_frame_timed_out(error)) {
+    //% "Timed out waiting for the first frame. Try recording again."
+    return qtTrId("recording.first_frame_timeout");
+  }
+  if (has_reason(error, "microphone_permission_required")) {
+    //% "Allow microphone access to record this source."
+    return qtTrId("recording.audio.permission_required");
+  }
+  if (microphone_permission_error(error)) {
+    //% "Allow SeriousShot to use the microphone in System Settings, then check access again."
+    return qtTrId("recording.audio.permission_denied");
+  }
+  if (has_reason(error, "audio_source_unsupported")) {
+    //% "This computer cannot record the selected audio source."
+    return qtTrId("recording.audio.unsupported");
+  }
+  if (has_reason(error, "microphone_input")) {
+    //% "Microphone input is unavailable. Check your input device."
+    return qtTrId("recording.audio.microphone_unavailable");
+  }
+  if (has_reason(error, "system_audio_input")) {
+    //% "System audio is unavailable. Check your output device."
+    return qtTrId("recording.audio.system_unavailable");
+  }
+  if (has_reason(error, "audio_source_unavailable") || has_reason(error, "recording_audio_continuity") ||
+      has_reason(error, "recording_audio_queue") ||
+      has_reason(error, "recording_audio_finalize")) {
+    //% "Audio could not be recorded. Check your audio sources and try again."
+    return qtTrId("recording.audio.input_failed");
+  }
+  if (has_reason(error, "recording_resume_frame")) {
+    //% "Could not get a current frame. Try resuming again."
+    return qtTrId("recording.pause.resume_frame");
+  }
+  if (has_reason(error, "recording_window_protection") ||
+      has_reason(error, "recording_window_protection_unavailable") ||
+      has_reason(error, "recording_window_protection_lost")) {
+    //% "Could not protect the recording controls. Try recording again."
+    return qtTrId("recording.window_protection");
+  }
+  switch (error.code) {
+    case ErrorCode::permission_denied:
+      //% "Allow screen recording in System Settings and try again."
+      return qtTrId("recording.permission");
+    case ErrorCode::display_configuration_changed:
+      //% "The display changed. Select a recording area again."
+      return qtTrId("recording.display_changed");
+    case ErrorCode::unsupported_encoding:
+      if (auto reason = error.safe_context.find("reason");
+          reason != error.safe_context.end() && reason->second == "hardware_hevc_unavailable") {
+        //% "No H.265 hardware encoder is available on this computer."
+        return qtTrId("recording.no_hardware");
+      }
+      [[fallthrough]];
+    default:
+      //% "The selected recording format is unavailable."
+      return qtTrId("recording.format_unavailable");
+  }
+}
+
+class RecordingInputRouter final : public QObject {
+ public:
+  RecordingInputRouter(QObject* parent, std::function<bool(QObject*, QEvent*)> handler)
+      : QObject(parent), handler_(std::move(handler)) {}
+ protected:
+  bool eventFilter(QObject* watched, QEvent* event) override { return handler_(watched, event); }
+ private:
+  std::function<bool(QObject*, QEvent*)> handler_;
+};
+
+class PressTimestamp final : public QObject {
+ public:
+  using QObject::QObject;
+  RecordingClock::time_point pressed_at() const { return at_.value_or(RecordingClock::now()); }
+ protected:
+  bool eventFilter(QObject*, QEvent* event) override {
+    if (event->type() == QEvent::MouseButtonPress)
+      at_ = recording_input_time(static_cast<QMouseEvent*>(event)->timestamp());
+    else if (event->type() == QEvent::KeyPress)
+      at_ = recording_input_time(static_cast<QKeyEvent*>(event)->timestamp());
+    return false;
+  }
+ private:
+  std::optional<RecordingClock::time_point> at_;
+};
+
+class RecordingButton : public QToolButton {
+ public:
+  using QToolButton::QToolButton;
+  bool pressed_with_mouse() const { return pressed_with_mouse_; }
+  RecordingClock::time_point pressed_at() const {
+    return pressed_at_.value_or(RecordingClock::now());
+  }
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override {
+    pressed_at_ = recording_input_time(event->timestamp());
+    pressed_with_mouse_ = true;
+    QToolButton::mousePressEvent(event);
+    pressed_with_mouse_ = false;
+  }
+  void mouseReleaseEvent(QMouseEvent* event) override {
+    QToolButton::mouseReleaseEvent(event);
+    pressed_at_.reset();
+  }
+  void keyPressEvent(QKeyEvent* event) override {
+    pressed_at_ = recording_input_time(event->timestamp());
+    QToolButton::keyPressEvent(event);
+  }
+  void keyReleaseEvent(QKeyEvent* event) override {
+    QToolButton::keyReleaseEvent(event);
+    pressed_at_.reset();
+  }
+
+ private:
+  std::optional<RecordingClock::time_point> pressed_at_;
+  bool pressed_with_mouse_{};
+};
+
+enum class Icon { pause, resume, speaker, microphone };
+
+void draw_icon(QPainter& painter, Icon icon, const QPointF& center, const QColor& ink) {
+  painter.save();
+  painter.translate(center);
+  painter.setPen(QPen(ink, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  painter.setBrush(Qt::NoBrush);
+  QPainterPath path;
+  switch (icon) {
+    case Icon::pause:
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(ink);
+      painter.drawRoundedRect(QRectF(-4.5, -5.5, 3, 11), .55, .55);
+      painter.drawRoundedRect(QRectF(1.5, -5.5, 3, 11), .55, .55);
+      break;
+    case Icon::resume:
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(ink);
+      path.moveTo(-3.5, -5.5);
+      path.lineTo(5, 0);
+      path.lineTo(-3.5, 5.5);
+      path.closeSubpath();
+      painter.drawPath(path);
+      break;
+    case Icon::speaker:
+      path.moveTo(-4.9, -1.6);
+      path.lineTo(-2.5, -1.6);
+      path.lineTo(0, -4);
+      path.lineTo(0, 4);
+      path.lineTo(-2.5, 1.6);
+      path.lineTo(-4.9, 1.6);
+      path.closeSubpath();
+      painter.drawPath(path);
+      path = {};
+      path.moveTo(2.2, -2);
+      path.quadTo(4.6, 0, 2.2, 2);
+      painter.drawPath(path);
+      break;
+    case Icon::microphone:
+      painter.drawRoundedRect(QRectF(-1.75, -4.9, 3.5, 6), 1.7, 1.7);
+      path.moveTo(-3.6, -.1);
+      path.cubicTo(-3.6, 4.2, 3.6, 4.2, 3.6, -.1);
+      path.moveTo(0, 3.1);
+      path.lineTo(0, 5);
+      path.moveTo(-2, 5);
+      path.lineTo(2, 5);
+      painter.drawPath(path);
+      break;
+  }
+  painter.restore();
+}
+
+QColor toolbar_ink(bool dark) { return QColor(dark ? "#E7E9EC" : "#343940"); }
+
+void style_recording_notice(QLabel& label, const QPalette& palette, bool error) {
+  const bool dark = palette.color(QPalette::Window).lightness() < 128;
+  const auto style = error ? status_message_style(palette, true) :
+      QStringLiteral("QLabel { color: %1; background: %2; border: 1px solid %3;"
+                     " border-radius: 8px; padding: 8px 12px; font-weight: 600; }")
+          .arg(toolbar_ink(dark).name(),
+               dark ? QStringLiteral("#26292E") : QStringLiteral("#F5F6F8"),
+               dark ? QStringLiteral("#505761") : QStringLiteral("#CCD1D8"));
+  if (label.styleSheet() != style) label.setStyleSheet(style);
+}
+
+
+class RecordingSignal final : public QWidget {
+ public:
+  explicit RecordingSignal(QWidget* parent) : QWidget(parent) {
+    setObjectName(QStringLiteral("recordingSignal"));
+    setFixedSize(10, toolbar_style::button_size);
+    setAttribute(Qt::WA_TransparentForMouseEvents);
+  }
+  void set_state(bool paused, bool dim, bool dark) {
+    if (paused_ == paused && dim_ == dim && dark_ == dark) return;
+    paused_ = paused;
+    dim_ = dim;
+    dark_ = dark;
+    update();
+  }
+ private:
+  void paintEvent(QPaintEvent*) override {
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    if (paused_) {
+      painter.setPen(QPen(toolbar_ink(dark_), 1.6, Qt::SolidLine, Qt::RoundCap));
+      painter.drawLine(QPointF(3.5, 15), QPointF(3.5, 23));
+      painter.drawLine(QPointF(6.5, 15), QPointF(6.5, 23));
+      return;
+    }
+    auto color = stop_red;
+    if (dim_) color.setAlphaF(.32F);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(color);
+    painter.drawEllipse(QRectF(1, 15, 8, 8));
+  }
+
+  bool paused_{};
+  bool dim_{};
+  bool dark_{};
+};
+
+class RecordingMeter final : public QWidget {
+ public:
+  RecordingMeter(QWidget* parent, RecordingAudioSource source) : QWidget(parent), source_(source) {
+    setObjectName(source == RecordingAudioSource::system ? QStringLiteral("recordingSystemMeter")
+                                                        : QStringLiteral("recordingMicrophoneMeter"));
+    setAccessibleName(audio_source_name(source));
+    setFixedSize(15, toolbar_style::button_size);
+    setAttribute(Qt::WA_TransparentForMouseEvents);
+  }
+  void set_state(const std::optional<RecordingAudioLevel>& level, bool paused, bool dark) {
+    const auto status = level ? std::optional{level->status} : std::nullopt;
+    const int segments = level ? static_cast<int>(std::ceil(level->peak * 5)) : 0;
+    if (status_ == status && segments_ == segments && paused_ == paused && dark_ == dark) return;
+    status_ = status;
+    segments_ = segments;
+    paused_ = paused;
+    dark_ = dark;
+    if (status == RecordingAudioStatus::permission_required || status == RecordingAudioStatus::permission_denied) {
+      //% "Permission needed"
+      setAccessibleDescription(qtTrId("recording.audio.meter_permission"));
+    } else if (status == RecordingAudioStatus::unavailable) {
+      //% "Source unavailable"
+      setAccessibleDescription(qtTrId("recording.audio.meter_unavailable"));
+    } else if (status == RecordingAudioStatus::available) {
+      //% "Audio level %1 of 5"
+      setAccessibleDescription(qtTrId("recording.audio.meter_level").arg(segments));
+    } else {
+      setAccessibleDescription({});
+    }
+    update();
+  }
+ private:
+  void paintEvent(QPaintEvent*) override {
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    const QColor unlit(dark_ ? "#44484F" : "#D5D8DD");
+    const QColor filled(paused_ ? (dark_ ? "#A8ADB5" : "#747983")
+                               : (dark_ ? "#82CFA7" : "#217451"));
+    for (int level = 0; level < 5; ++level) {
+      painter.setBrush(level < segments_ ? filled : unlit);
+      painter.drawRoundedRect(QRectF(3, 20 - 4 * level, 9, 3), .85, .85);
+    }
+    if (status_ && status_ != RecordingAudioStatus::available) {
+      painter.setPen(QPen(stop_red, 1.5, Qt::SolidLine, Qt::RoundCap));
+      painter.drawLine(QPointF(7.5, 8), QPointF(7.5, 15));
+      painter.drawPoint(QPointF(7.5, 18));
+    }
+    const auto icon = source_ == RecordingAudioSource::system ? Icon::speaker : Icon::microphone;
+    draw_icon(painter, icon, QPointF(width() * .5, 30), toolbar_ink(dark_));
+  }
+
+  RecordingAudioSource source_;
+  std::optional<RecordingAudioStatus> status_;
+  int segments_{};
+  bool paused_{};
+  bool dark_{};
+};
+
+class RecordingPauseButton final : public RecordingButton {
+ public:
+  using RecordingButton::RecordingButton;
+  void set_state(bool paused, bool pending, bool dark) {
+    if (initialized_ && paused_ == paused && pending_ == pending && dark_ == dark) return;
+    initialized_ = true;
+    paused_ = paused;
+    pending_ = pending;
+    dark_ = dark;
+    //% "Resume recording"
+    const auto resume = qtTrId("recording.pause.resume");
+    //% "Pause recording"
+    const auto pause = qtTrId("recording.pause.pause");
+    setAccessibleName(paused ? resume : pause);
+    //% "Waiting for the recording to resume"
+    const auto resuming = qtTrId("recording.pause.resuming");
+    //% "Waiting for the recording to pause"
+    const auto pausing = qtTrId("recording.pause.pausing");
+    setAccessibleDescription(pending ? (paused ? resuming : pausing) : QString{});
+    setEnabled(!pending);
+    update();
+  }
+ private:
+  void paintEvent(QPaintEvent* event) override {
+    RecordingButton::paintEvent(event);
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    auto ink = toolbar_ink(dark_);
+    if (!isEnabled()) ink.setAlphaF(.42F);
+    draw_icon(painter, paused_ ? Icon::resume : Icon::pause,
+              QPointF(width() * .5, height() * .5), ink);
+  }
+  bool paused_{};
+  bool pending_{};
+  bool dark_{};
+  bool initialized_{};
+};
+
+}  // namespace
+
+RecordingClock::time_point recording_input_time(quint64 platform_milliseconds) {
+  using namespace std::chrono;
+  const auto now = RecordingClock::now();
+  if (!platform_milliseconds) return now;
+#ifdef _WIN32
+  const auto recent = static_cast<std::uint32_t>(GetTickCount());
+  const auto event = static_cast<std::uint32_t>(platform_milliseconds);
+  const auto age = static_cast<std::int32_t>(recent - event);
+#elif defined(__APPLE__)
+  const auto uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
+  const auto age = static_cast<std::int64_t>(uptime) - static_cast<std::int64_t>(platform_milliseconds);
+#else
+  const auto age = 0;
+#endif
+  return age >= 0 ? now - milliseconds(age) : now;
+}
+
+QString recording_shortcut_failure_message() {
+  //% "Could not register the recording shortcut. Change it in Settings."
+  return qtTrId("recording.shortcut_unavailable");
+}
+
+QString recording_failure_message(const RecordingFailure& failure) {
+  if (failure.recovery_path) {
+    //% "Recording could not be published. The video is available at:\n%1"
+    return qtTrId("recording.recovery").arg(QString::fromStdString(*failure.recovery_path));
+  }
+  if (failure.error.code == ErrorCode::path_not_writable) {
+    //% "Could not save the recording. Check the recording folder and available disk space."
+    return qtTrId("recording.write_failed");
+  }
+  if (first_frame_timed_out(failure.error)) return error_label(failure.error);
+  if (has_reason(failure.error, "recording_border_lost")) {
+    //% "Recording stopped because the recording border disappeared."
+    return qtTrId("recording.border_lost");
+  }
+  if (failure.error.safe_context.contains("recording_interruption_saved")) {
+    const auto source = failure.error.safe_context.find("audio_source");
+    const auto name = source == failure.error.safe_context.end() ? QString{} : audio_source_name(
+        source->second == "system" ? RecordingAudioSource::system : RecordingAudioSource::microphone);
+    if (has_reason(failure.error, "recording_media_stalled")) {
+      const auto track = name.isEmpty() ? qtTrId("recording.audio.label") : name;
+      //% "Writing %1 timed out. The recorded portion was saved."
+      return qtTrId("recording.audio.write_stalled_saved").arg(track);
+    }
+    if (!name.isEmpty()) {
+      //% "Recording stopped because %1 was interrupted. The recorded portion was saved."
+      return qtTrId("recording.audio.source_interrupted").arg(name);
+    }
+    //% "Recording was interrupted. The recorded portion was saved."
+    return qtTrId("recording.interrupted_saved");
+  }
+  const auto label = error_label(failure.error);
+  if (label != qtTrId("recording.format_unavailable")) return label;
+  if (failure.error.code == ErrorCode::capture_failed) {
+    //% "The recording could not be completed. Try recording again."
+    return qtTrId("recording.capture_failed");
+  }
+  return label;
+}
+
+struct RecordingOverlay::CatalogDispatch {
+  std::mutex mutex;
+  QObject* context{};
+};
+
+class RecordingOverlay::Surface final : public QWidget {
+ public:
+  Surface(RecordingOverlay& overlay, RecordingScreen info)
+      : QWidget(nullptr, overlay_flags), owner(overlay), target(std::move(info)) {
+    prepare(*this);
+    setObjectName(QStringLiteral("recordingSelectionSurface"));
+    setCursor(Qt::CrossCursor);
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    winId();
+    windowHandle()->setScreen(target.screen);
+    const auto screen_geometry = target.screen->geometry();
+    setGeometry(screen_geometry);
+    screen_pixels_ = screen_pixels(screen_geometry);
+    if (owner.activation_) {
+      owner.activation_->prepare_overlay(*this);
+      owner.activation_->set_overlay_geometry(*this, screen_geometry);
+    }
+    QObject::connect(target.screen, &QScreen::geometryChanged, this, [this](const QRect& geometry) {
+      screen_changed(geometry);
+    });
+    QObject::connect(target.screen, &QScreen::physicalDotsPerInchChanged, this, [this] {
+      if (target.screen) screen_changed(target.screen->geometry());
+    });
+    QObject::connect(target.screen, &QScreen::availableGeometryChanged, this, [this] {
+      owner.place_toolbar();
+    });
+    QObject::connect(qApp, &QGuiApplication::screenRemoved, this, [this](QScreen* removed) {
+      if (removed == target.screen) invalidate(RecordingClock::now());
+    });
+    QObject::connect(target.screen, &QObject::destroyed, this, [this] { invalidate(RecordingClock::now()); });
+  }
+
+  PixelPoint pixels(QPoint pos) const {
+    return {static_cast<int>(std::lround(pos.x() * double(target.display.capture_size_px.width) / width())),
+            static_cast<int>(std::lround(pos.y() * double(target.display.capture_size_px.height) / height()))};
+  }
+
+  QRectF local_rect(PixelRect rect) const {
+    return map_physical(rect, size(), target.display.capture_size_px);
+  }
+
+  QRect points(PixelRect rect) const { return local_rect(rect).toAlignedRect(); }
+
+  void mark_only(bool enabled) {
+    if (marker == enabled) return;
+    marker = enabled;
+    hide();
+    setWindowFlags(overlay_flags | (marker ? Qt::WindowTransparentForInput |
+        Qt::WindowDoesNotAcceptFocus : Qt::WindowFlags{}));
+    if (valid && target.screen) {
+      const auto screen_geometry = geometry();
+      winId();
+      windowHandle()->setScreen(target.screen);
+      setGeometry(screen_geometry);
+      if (!marker && owner.activation_) owner.activation_->prepare_overlay(*this);
+    }
+  }
+
+  void invalidate(RecordingClock::time_point at) {
+    if (!valid) return;
+    owner.catalog_topology_changed();
+    valid = false;
+    hide();
+    if (owner.selected_ == this) owner.interrupt(at);
+  }
+
+  void set_catalog(WindowSnapshotRef snapshot) {
+    gesture.reset();
+    if (snapshot)
+      gesture.emplace(std::move(snapshot), target.display.id, target.display.capture_size_px);
+    update();
+  }
+
+  void cancel_initial_press() {
+    if (gesture) gesture->cancel();
+    manual_preview = {};
+    update();
+  }
+
+  void refresh_hover(QPointF point) {
+    if (!gesture || !valid || !owner.choosing_initial_area() || owner.initial_owner_) return;
+    for (const auto& surface : owner.surfaces_) {
+      if (surface.get() != this) surface->clear_hover();
+    }
+    const auto previous = gesture->preview();
+    gesture->move(selection_pointer(point));
+    if (previous != gesture->preview()) update();
+  }
+
+  RecordingOverlay& owner;
+  RecordingScreen target;
+  PixelRect area;
+  PixelRect before_drag;
+  bool valid{true};
+  bool marker{};
+  bool handing_off{};
+  bool dragging{};
+  std::optional<SelectionAdjustment> adjustment;
+  QPoint anchor;
+
+ private:
+  std::optional<WindowSelectionGesture> gesture;
+  PreviewHighlight manual_preview;
+
+  SelectionPointer selection_pointer(QPointF pos) const {
+    const auto pixels = target.display.capture_size_px;
+    const bool inside = pos.x() >= 0 && pos.y() >= 0 && pos.x() < width() && pos.y() < height();
+    const auto component = [](double point, int extent, int physical) {
+      return static_cast<int>(std::clamp(point / std::max(1, extent), 0., 1.) * physical);
+    };
+    return {{component(pos.x(), width(), pixels.width), component(pos.y(), height(), pixels.height)},
+            pos.x(), pos.y(), inside};
+  }
+
+  void clear_hover() {
+    if (!gesture || gesture->preview().rect.empty()) return;
+    gesture->leave();
+    update();
+  }
+
+  void move_initial(QPointF pos) {
+    if (gesture && gesture->pressed()) {
+      gesture->move(selection_pointer(pos));
+    } else {
+      const auto size = target.display.capture_size_px;
+      manual_preview = {PreviewHighlightKind::manual_drag,
+                        SelectionModel::normalize_drag(pixels(anchor), pixels(pos.toPoint()),
+                                                       {0, 0, size.width, size.height})};
+    }
+    update();
+  }
+
+  void release_initial(QPointF pos) {
+    PixelRect result;
+    if (gesture && gesture->pressed()) {
+      result = gesture->release(selection_pointer(pos)).value_or(PixelRect{});
+    } else {
+      move_initial(pos);
+      result = manual_preview.rect;
+    }
+    owner.initial_owner_ = nullptr;
+    manual_preview = {};
+    update();
+    if (!result.empty()) {
+      owner.set_selection(*this, result, true);
+      if (!owner.selection_suspended() && owner.toolbar_->isVisible()) owner.focus_selection();
+    } else {
+      owner.install_pending_catalog();
+      refresh_hover(pos);
+    }
+  }
+
+  bool event(QEvent* event) override {
+    if (valid && (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide) &&
+        owner.initial_owner_ == this) {
+      owner.initial_owner_ = nullptr;
+      cancel_initial_press();
+      owner.install_pending_catalog();
+    }
+    return QWidget::event(event);
+  }
+
+  QSize screen_pixels(const QRect& geometry) const {
+    return geometry.size() * target.screen->devicePixelRatio();
+  }
+
+  void screen_changed(const QRect& geometry) {
+    if (!valid) return;
+    owner.catalog_topology_changed();
+    const auto pixels = screen_pixels(geometry);
+    if (pixels != screen_pixels_) {
+      if (owner.selected_ == this) {
+        invalidate(RecordingClock::now());
+        return;
+      }
+      screen_pixels_ = pixels;
+      target.display.capture_size_px = {pixels.width(), pixels.height()};
+      target.display.point_pixel_scale = target.screen->devicePixelRatio();
+    }
+    target.display.desktop_frame_points = {double(geometry.x()), double(geometry.y()),
+        double(geometry.width()), double(geometry.height())};
+    const auto previous_origin = pos();
+    if (owner.activation_) owner.activation_->set_overlay_geometry(*this, geometry);
+    else setGeometry(geometry);
+    if (owner.selected_ == this) {
+      owner.feedback_anchor_.source_geometry.translate(geometry.topLeft() - previous_origin);
+      if (owner.border_) owner.move_border(geometry);
+      owner.place_toolbar();
+    }
+  }
+
+  QSize screen_pixels_;
+
+  auto handles() const {
+    const auto box = points(area);
+    const auto mid = box.center();
+    return std::array{QPoint(mid.x(), box.top()), box.topRight(), QPoint(box.right(), mid.y()),
+        box.bottomRight(), QPoint(mid.x(), box.bottom()), box.bottomLeft(),
+        QPoint(box.left(), mid.y()), box.topLeft()};
+  }
+
+  void paintEvent(QPaintEvent*) override {
+    if (handing_off) return;
+    QPainter painter(this);
+    const auto preview = gesture && !gesture->preview().rect.empty() ? gesture->preview() : manual_preview;
+    const bool initial = area.empty() && !preview.rect.empty();
+    const auto paint_area = initial ? preview.rect : area;
+    const QRect box = points(paint_area);
+    if (!marker) {
+      painter.setClipRegion(QRegion(rect()).subtracted(QRegion(box)));
+      painter.fillRect(rect(), QColor(0, 0, 0, 86));
+      painter.setClipping(false);
+    }
+    if (box.isEmpty()) return;
+    paint_outline(painter, size(), target.display.capture_size_px, paint_area, false);
+    if (!initial && !marker) {
+      for (auto point : handles()) {
+        painter.fillRect(QRect(point - QPoint(3, 3), QSize(handle_extent, handle_extent)), QColor(211, 47, 47));
+      }
+    }
+  }
+
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() != Qt::LeftButton || marker || handing_off || !valid ||
+        !owner.selecting() || owner.selection_suspended()) return;
+    if (owner.choosing_initial_area()) {
+      if (owner.initial_owner_ || !selection_pointer(event->position()).inside) return;
+      refresh_hover(event->position());
+      anchor = event->position().toPoint();
+      owner.initial_owner_ = this;
+      if (gesture && gesture->preview().kind == PreviewHighlightKind::window_candidate)
+        gesture->press(selection_pointer(event->position()));
+      return;
+    }
+    anchor = event->position().toPoint();
+    adjustment = selection_edge_at(local_rect(area), event->position());
+    before_drag = area;
+    dragging = true;
+    owner.drag(*this, anchor, anchor, false, true);
+  }
+
+  void mouseMoveEvent(QMouseEvent* event) override {
+    if (marker || handing_off || !valid) return;
+    if (owner.choosing_initial_area()) {
+      if (owner.initial_owner_ == this) move_initial(event->position());
+      else refresh_hover(event->position());
+      return;
+    }
+    if (dragging) {
+      owner.drag(*this, anchor, event->position().toPoint(), false);
+    } else {
+      const auto edge = selection_edge_at(local_rect(area), event->position());
+      setCursor(edge ? selection_resize_cursor(*edge) : Qt::CrossCursor);
+    }
+  }
+
+  void leaveEvent(QEvent*) override {
+    clear_hover();
+    if (!dragging) setCursor(Qt::CrossCursor);
+  }
+
+  void enterEvent(QEnterEvent* event) override { refresh_hover(event->position()); }
+
+  void mouseReleaseEvent(QMouseEvent* event) override {
+    if (!valid) return;
+    if (owner.initial_owner_ == this && event->button() == Qt::LeftButton) {
+      release_initial(event->position());
+      return;
+    }
+    if (!dragging || event->button() != Qt::LeftButton) return;
+    dragging = false;
+    owner.drag(*this, anchor, event->position().toPoint(), true);
+    const auto edge = selection_edge_at(local_rect(area), event->position());
+    setCursor(edge ? selection_resize_cursor(*edge) : Qt::CrossCursor);
+  }
+
+  void keyPressEvent(QKeyEvent* event) override {
+    if (valid && event->key() == Qt::Key_Escape) owner.session_.dismiss();
+  }
+};
+
+class RecordingOverlay::Border final : public QWidget {
+ public:
+  Border(const Surface& surface, bool can_exclude)
+      : QWidget(nullptr, overlay_flags | Qt::WindowDoesNotAcceptFocus |
+                             Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint),
+        area_(surface.area), physical_(surface.target.display.capture_size_px), can_exclude_(can_exclude) {
+    prepare(*this);
+    setObjectName(QStringLiteral("recordingBorder"));
+    if (can_exclude_) {
+      const int painted_top = std::max(0, area_.y - recording_outline_thickness_px);
+      setProperty(recording_border_painted_top_property, double(painted_top) / physical_.height);
+    }
+    winId();
+    windowHandle()->setScreen(surface.target.screen);
+  }
+
+ private:
+  void paintEvent(QPaintEvent*) override {
+    QPainter painter(this);
+    if (!property(recording_border_lost_property).toBool())
+      paint_outline(painter, size(), physical_, area_, can_exclude_);
+  }
+
+  PixelRect area_;
+  PixelSize physical_;
+  bool can_exclude_;
+};
+
+// The passive background and the two interactive rectangles use fixed native windows.
+class RecordingOverlay::Hud final : public QWidget {
+ public:
+  Hud() : QWidget(nullptr, passive_flags),
+      stop_window(nullptr, action_flags), pause_window(nullptr, action_flags) {
+    prepare(*this);
+    setObjectName(QStringLiteral("recordingStatusWindow"));
+    auto* shell = new QVBoxLayout(this);
+    shell->setContentsMargins(0, 0, 0, 0);
+    panel = new QFrame(this);
+    panel->setObjectName(QStringLiteral("editorToolbar"));
+    panel->setAttribute(Qt::WA_StyledBackground);
+    shell->addWidget(panel);
+    auto* stack = new QVBoxLayout(panel);
+    stack->setContentsMargins(toolbar_style::horizontal_margin, toolbar_style::vertical_margin,
+                              toolbar_style::horizontal_margin, toolbar_style::vertical_margin);
+    stack->setSpacing(toolbar_style::spacing);
+    auto* row = new QHBoxLayout();
+    row->setSpacing(toolbar_style::spacing);
+    stack->addLayout(row);
+    stop_slot = new QWidget(panel);
+    stop_slot->setFixedSize(toolbar_style::button_size, toolbar_style::button_size);
+    stop_slot->setAttribute(Qt::WA_TransparentForMouseEvents);
+    row->addWidget(stop_slot);
+    signal = new RecordingSignal(panel);
+    row->addWidget(signal);
+    elapsed = new QLabel(QStringLiteral("00:00"), panel);
+    elapsed->setObjectName(QStringLiteral("recordingElapsedTime"));
+    elapsed->setAttribute(Qt::WA_TransparentForMouseEvents);
+    elapsed->setTextInteractionFlags(Qt::NoTextInteraction);
+    elapsed->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+    row->addWidget(elapsed);
+    system = new RecordingMeter(panel, RecordingAudioSource::system);
+    row->addWidget(system);
+    microphone = new RecordingMeter(panel, RecordingAudioSource::microphone);
+    row->addWidget(microphone);
+    pause_slot = new QWidget(panel);
+    pause_slot->setFixedSize(toolbar_style::button_size, toolbar_style::button_size);
+    pause_slot->setAttribute(Qt::WA_TransparentForMouseEvents);
+    row->addWidget(pause_slot);
+    notice = new QLabel(panel);
+    notice->setObjectName(QStringLiteral("recordingHudNotice"));
+    notice->setAlignment(Qt::AlignHCenter);
+    notice->setWordWrap(true);
+    notice->setAttribute(Qt::WA_TransparentForMouseEvents);
+    notice->hide();
+    stack->addWidget(notice);
+
+    action_feedback_ = new QLabel(panel);
+    action_feedback_->setObjectName(QStringLiteral("recordingActionFeedback"));
+    action_feedback_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    action_feedback_->setTextInteractionFlags(Qt::NoTextInteraction);
+    action_feedback_->setTextFormat(Qt::PlainText);
+    action_feedback_->setAlignment(Qt::AlignCenter);
+    action_feedback_->setWordWrap(true);
+    action_feedback_->hide();
+
+    stop_window.setObjectName(QStringLiteral("recordingStopWindow"));
+    pause_window.setObjectName(QStringLiteral("recordingPauseWindow"));
+    stop = new RecordingButton(&stop_window);
+    stop->setObjectName(QStringLiteral("recordingStopButton"));
+    stop->setText(QStringLiteral("■"));
+    stop->setProperty("primary", true);
+    //% "Stop and save"
+    stop->setAccessibleName(qtTrId("recording.stop_save"));
+    pause = new RecordingPauseButton(&pause_window);
+    pause->setObjectName(QStringLiteral("recordingPauseButton"));
+    for (auto* button : {stop, static_cast<RecordingButton*>(pause)}) {
+      auto& window = *button->parentWidget();
+      prepare(window);
+      auto* layout = new QVBoxLayout(&window);
+      layout->setContentsMargins(0, 0, 0, 0);
+      button->setFixedSize(toolbar_style::button_size, toolbar_style::button_size);
+      layout->addWidget(button);
+      window.installEventFilter(this);
+    }
+  }
+
+  ~Hud() override {
+    stop_window.removeEventFilter(this);
+    pause_window.removeEventFilter(this);
+  }
+
+  void show_recording_widgets(bool active, RecordingAudioSelection audio, bool can_pause) {
+    stop_slot->setVisible(active);
+    signal->setVisible(active);
+    elapsed->setVisible(active);
+    system->setVisible(active && audio.system);
+    microphone->setVisible(active && audio.microphone);
+    pause_slot->setVisible(active && can_pause);
+  }
+
+  void place_action_feedback(bool dark) {
+    const auto geometry = stop_slot->geometry();
+    const auto left = geometry.right() + 1;
+    const auto right = pause_slot->isHidden() ? panel->contentsRect().right() - toolbar_style::horizontal_margin
+                                              : pause_slot->geometry().left() - 1;
+    action_feedback_->setGeometry(QRect(QPoint(left, geometry.top()), QPoint(right, geometry.bottom()))
+                                      .intersected(panel->contentsRect()));
+    feedback_dark_ = dark;
+    style_action_feedback();
+  }
+
+  void show_action_feedback(bool paused, bool pending, bool suppress_hover,
+                            QString message, QString description) {
+    paused_ = paused;
+    pending_ = pending;
+    suppress_hover_ = suppress_hover;
+    message_ = std::move(message);
+    description_ = std::move(description);
+    update_action_feedback();
+  }
+
+  void clear_action_feedback() {
+    hovered_ = nullptr;
+    action_feedback_->hide();
+    action_feedback_->clear();
+    action_feedback_->setAccessibleDescription({});
+    message_.clear();
+    description_.clear();
+  }
+
+  QFrame* panel;
+  QLabel* elapsed;
+  QLabel* notice;
+  RecordingSignal* signal;
+  RecordingMeter* system;
+  RecordingMeter* microphone;
+  QWidget* stop_slot;
+  QWidget* pause_slot;
+  QWidget stop_window;
+  QWidget pause_window;
+  RecordingButton* stop;
+  RecordingPauseButton* pause;
+
+ private:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    const bool action_visible = watched == &stop_window ? stop_window.isVisible() : pause_window.isVisible();
+    if (event->type() == QEvent::Enter && action_visible) {
+      hovered_ = watched;
+      update_action_feedback();
+    } else if (hovered_ == watched && (event->type() == QEvent::Leave || event->type() == QEvent::Hide)) {
+      hovered_ = nullptr;
+      update_action_feedback();
+    }
+    return QWidget::eventFilter(watched, event);
+  }
+
+  void style_action_feedback() {
+    const bool error = suppress_hover_ && !message_.isEmpty();
+    const auto ink = error ? (feedback_dark_ ? QStringLiteral("#FF9AA5") : QStringLiteral("#A72424"))
+                           : toolbar_ink(feedback_dark_).name();
+    const auto style = QStringLiteral("background:%1; color:%2;")
+        .arg(feedback_dark_ ? QStringLiteral("#26292E") : QStringLiteral("#F5F6F8"), ink);
+    if (action_feedback_->styleSheet() != style) action_feedback_->setStyleSheet(style);
+  }
+
+  void update_action_feedback() {
+    style_action_feedback();
+    auto text = message_;
+    if (text.isEmpty() && !suppress_hover_) {
+      if (hovered_ == &stop_window) {
+        //% "Stop and save"
+        text = qtTrId("recording.hint.stop");
+      } else if (hovered_ == &pause_window && !pending_) {
+        //% "Resume"
+        const auto resume = qtTrId("recording.hint.resume");
+        //% "Pause"
+        const auto pause = qtTrId("recording.hint.pause");
+        text = paused_ ? resume : pause;
+      }
+    }
+    if (action_feedback_->text() != text) action_feedback_->setText(text);
+    if (action_feedback_->accessibleDescription() != description_)
+      action_feedback_->setAccessibleDescription(description_);
+    action_feedback_->setVisible(!text.isEmpty());
+  }
+
+  QLabel* action_feedback_{};
+  QObject* hovered_{};
+  QString message_;
+  QString description_;
+  bool feedback_dark_{};
+  bool paused_{};
+  bool pending_{};
+  bool suppress_hover_{};
+};
+
+void RecordingOverlay::move_border(const QRect& geometry) {
+  if (activation_) activation_->set_recording_border_geometry(*border_, geometry);
+  else border_->setGeometry(geometry);
+}
+
+RecordingOverlay::RecordingOverlay(
+    RecordingPort& port, SaveSuccessFeedback& feedback,
+    std::function<void(const RecordingFailure&)> report, QtWindowActivationPort* activation,
+    std::function<RecordingHotkeyClockSample()> hotkey_clock, QtRecordingWindowPort* windows)
+    : feedback_(feedback), activation_(activation), windows_(windows), report_(std::move(report)),
+      session_(port, [this](const auto& state) { update(state); },
+          [this](const auto& event) { finish(event); }),
+      hotkey_clock_(std::move(hotkey_clock)), catalog_dispatch_(std::make_shared<CatalogDispatch>()) {
+  toolbar_ = new QWidget(nullptr, overlay_flags);
+  catalog_dispatch_->context = toolbar_;
+  catalog_refresh_.setSingleShot(true);
+  QObject::connect(&catalog_refresh_, &QTimer::timeout, toolbar_, [this] { refresh_catalog(); });
+  QObject::connect(qApp, &QGuiApplication::screenAdded, toolbar_, [this] {
+    if (selecting() && !selection_confirmed_ && selection_context_.current_screens)
+      update_displays(selection_context_.current_screens(), RecordingClock::now());
+  }, Qt::QueuedConnection);
+  prepare(*toolbar_);
+  toolbar_->setObjectName(QStringLiteral("editorToolbar"));
+  // The native host remains translucent. Its child paints the continuous
+  // rounded screenshot-toolbar background, including the gaps between controls.
+  toolbar_panel_ = new QFrame(toolbar_);
+  toolbar_panel_->setObjectName(QStringLiteral("editorToolbar"));
+  toolbar_panel_->setAttribute(Qt::WA_StyledBackground);
+  auto* stack = new QVBoxLayout(toolbar_panel_);
+  stack->setContentsMargins(toolbar_style::horizontal_margin, toolbar_style::vertical_margin,
+      toolbar_style::horizontal_margin, toolbar_style::vertical_margin);
+  stack->setSpacing(toolbar_style::spacing);
+  auto* layout = new QHBoxLayout();
+  stack->addLayout(layout);
+  layout->setSpacing(toolbar_style::spacing);
+  summary_ = new QLabel(toolbar_panel_);
+  mode_ = new ToolbarComboBox(toolbar_panel_);
+  mode_->setObjectName(QStringLiteral("recordingRange"));
+  mode_->setMinimumHeight(toolbar_style::button_size);
+  //% "HDR · BT.2020-PQ"
+  mode_->addItem(qtTrId("recording.hdr"));
+  mode_->addItem(range_label(format_.sdr_gamut));
+  audio_ = new ToolbarComboBox(toolbar_panel_);
+  audio_->setObjectName(QStringLiteral("recordingAudio"));
+  //% "Audio"
+  audio_->setAccessibleName(qtTrId("recording.audio.label"));
+  audio_->setMinimumHeight(toolbar_style::button_size);
+  audio_->addItem(audio_source_name(RecordingAudioSource::system));
+  audio_->addItem(audio_source_name(RecordingAudioSource::microphone));
+  audio_->set_check_list([this] {
+    session_.set_audio({audio_->itemData(0, Qt::CheckStateRole).toInt() == Qt::Checked,
+                        audio_->itemData(1, Qt::CheckStateRole).toInt() == Qt::Checked});
+  });
+  for (auto* combo : {audio_, mode_}) {
+    combo->embed_popup(*toolbar_, [this, combo](QWidget* menu) {
+      update_toolbar_menu(*combo, menu);
+    });
+  }
+  auto* action = new RecordingButton(toolbar_panel_);
+  action->setObjectName(QStringLiteral("recordingStartStopButton"));
+  action_ = action;
+  action_->setProperty("primary", true);
+  action_->setFixedSize(toolbar_style::button_size, toolbar_style::button_size);
+  action_->setText(QStringLiteral("●"));
+  //% "Start recording"
+  action_->setAccessibleName(qtTrId("recording.start"));
+  auto* close = new ToolbarSymbolButton(ToolbarSymbol::cancel, true, toolbar_panel_);
+  auto* close_timestamp = new PressTimestamp(close);
+  close->installEventFilter(close_timestamp);
+  close_ = close;
+  close_->setObjectName(QStringLiteral("recordingCancelButton"));
+  //% "Cancel recording (Esc)"
+  close_->setAccessibleName(qtTrId("recording.cancel"));
+  close_->setMinimumSize(toolbar_style::button_size, toolbar_style::button_size);
+  notice_ = new QLabel(toolbar_panel_);
+  notice_->setObjectName(QStringLiteral("recordingNotice"));
+  close_->setProperty("cancelAction", true);
+  close_separator_ = new QFrame(toolbar_panel_);
+  close_separator_->setObjectName(QStringLiteral("recordingCancelSeparator"));
+  close_separator_->setProperty("toolbarSeparator", true);
+  close_separator_->setFrameShape(QFrame::VLine);
+  close_separator_->setFrameShadow(QFrame::Plain);
+  close_separator_->setFixedSize(toolbar_style::separator_width, toolbar_style::separator_height);
+  layout->addWidget(mode_);
+  layout->addWidget(audio_);
+  layout->addWidget(action_);
+  layout->addWidget(close_separator_);
+  layout->addWidget(close_);
+  summary_->setAlignment(Qt::AlignHCenter);
+  notice_->setAlignment(Qt::AlignHCenter);
+  notice_->setWordWrap(true);
+  notice_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  stack->addWidget(summary_);
+  stack->addWidget(notice_);
+  microphone_permission_ = new QToolButton(toolbar_panel_);
+  microphone_permission_->setObjectName(QStringLiteral("recordingMicrophonePermission"));
+  microphone_permission_->setMinimumHeight(toolbar_style::button_size);
+  stack->addWidget(microphone_permission_, 0, Qt::AlignHCenter);
+  hud_ = std::make_unique<Hud>();
+  menu_deactivation_.setSingleShot(true);
+  QObject::connect(&menu_deactivation_, &QTimer::timeout, toolbar_, [this] { dismiss_toolbar_menu(); });
+  qApp->installEventFilter(new RecordingInputRouter(toolbar_, [this](QObject* watched, QEvent* event) {
+    return route_toolbar_input(watched, event);
+  }));
+  QObject::connect(action_, &QToolButton::pressed, toolbar_, [this, action] {
+    toggle(action->pressed_at());
+  });
+  QObject::connect(hud_->stop, &QToolButton::pressed, toolbar_, [this] {
+    const bool return_focus = recording() && hud_->stop->pressed_with_mouse() && !selection_suspended();
+    toggle(hud_->stop->pressed_at());
+    if (return_focus && activation_) activation_->release_overlay_input(true);
+  });
+  QObject::connect(hud_->pause, &QToolButton::pressed, toolbar_, [this] {
+    const auto& state = session_.state();
+    if (state.capabilities.pause) session_.set_paused(!state.paused, hud_->pause->pressed_at());
+  });
+  QObject::connect(microphone_permission_, &QToolButton::clicked, toolbar_, [this] {
+    session_.request_audio_permission(RecordingAudioSource::microphone);
+  });
+  QObject::connect(close_, &QToolButton::clicked, toolbar_, [this, close_timestamp] {
+    if (selecting()) session_.dismiss();
+    else toggle(close_timestamp->pressed_at());
+  });
+  QObject::connect(mode_, &QComboBox::currentIndexChanged, toolbar_, [this](int index) {
+    format_.range = index == 0 ? RecordingRange::hdr : RecordingRange::sdr;
+    if (selected_) set_selection(*selected_, selected_->area, true);
+  });
+  QObject::connect(&timer_, &QTimer::timeout, toolbar_, [this] { update_timer(); });
+  startup_.setSingleShot(true);
+  startup_.setTimerType(Qt::PreciseTimer);
+  QObject::connect(&startup_, &QTimer::timeout, toolbar_, [this] {
+    session_.stop(RecordingStopReason::startup_timeout, startup_deadline_);
+  });
+  save_indicator_.setSingleShot(true);
+  save_indicator_.setTimerType(Qt::PreciseTimer);
+  QObject::connect(&save_indicator_, &QTimer::timeout, toolbar_, [this] {
+    if (session_.state().phase == RecordingPhase::saving) update(session_.state());
+  });
+}
+
+RecordingOverlay::~RecordingOverlay() {
+  {
+    const std::scoped_lock lock(catalog_dispatch_->mutex);
+    catalog_dispatch_->context = nullptr;
+  }
+  clear_initial_selection();
+  dismiss_toolbar_menu();
+  hide_hud();
+  release_protection();
+  update_surfaces(false, false, false);
+  clear_window_registration();
+  delete toolbar_;
+}
+
+void RecordingOverlay::activate(QWidget& window) {
+  overlay_has_focus_ = true;
+  if (activation_) activation_->activate(window);
+  else window.activateWindow();
+}
+
+void RecordingOverlay::open(std::vector<RecordingScreen> screens, const SettingsSnapshot& prefs,
+                            RecordingWindowSelectionContext selection_context) {
+  if (busy() || screens.empty()) return;
+  retry_notice_.clear();
+  format_.range = initial_recording_range;
+  apply_settings(prefs);
+  const QSignalBlocker block_mode(mode_);
+  mode_->setCurrentIndex(format_.range == RecordingRange::sdr ? 1 : 0);
+  for (auto& info : screens) {
+    if (info.screen && info.display.capture_size_px.width > 0 && info.display.capture_size_px.height > 0)
+      surfaces_.push_back(std::make_unique<Surface>(*this, std::move(info)));
+  }
+  if (surfaces_.empty()) return;
+  selection_context_ = std::move(selection_context);
+  ++catalog_generation_;
+  if (session_.open()) {
+    session_.set_audio({});
+    focus_selection();
+    refresh_catalog();
+  }
+}
+
+bool RecordingOverlay::choosing_initial_area() const {
+  return selecting() && !selection_suspended() && !selection_confirmed_;
+}
+
+void RecordingOverlay::refresh_catalog() {
+  auto* catalog = selection_context_.catalog;
+  if (!catalog || !choosing_initial_area() || catalog_operation_) return;
+  const bool refresh_native = static_cast<bool>(selection_context_.current_screens);
+  const auto current = refresh_native ? selection_context_.current_screens() : std::vector<RecordingScreen>{};
+  DisplaySnapshotSet displays{catalog_generation_, {}};
+  for (const auto& surface : surfaces_) {
+    if (!surface->valid || !surface->target.screen || !surface->isVisible()) continue;
+    const auto& target = surface->target;
+    const auto match = std::ranges::find_if(current, [&target](const auto& fresh) {
+      return fresh.display.id == target.display.id && fresh.screen == target.screen;
+    });
+    if (refresh_native && (match == current.end() ||
+                           match->display.capture_size_px != target.display.capture_size_px)) continue;
+    const auto& info = refresh_native ? *match : target;
+    auto display = info.display;
+    if (info.catalog_frame_points) {
+      const auto qt = target.screen->geometry();
+      const LogicalRect qt_frame{double(qt.x()), double(qt.y()), double(qt.width()), double(qt.height())};
+      // Qt and Quartz use upper-left desktop points here. Wait for their
+      // display snapshots and the surface to describe the same topology.
+      if (*info.catalog_frame_points != qt_frame || surface->geometry() != qt) continue;
+      display.desktop_frame_points = *info.catalog_frame_points;
+    }
+    displays.displays.push_back(display);
+  }
+  if (displays.displays.empty()) return;
+  const auto session = selection_context_.session;
+  const OperationId operation{++next_catalog_operation_.value};
+  const auto generation = displays.generation;
+  catalog_operation_ = operation;
+  if (selection_context_.before_query) selection_context_.before_query();
+  catalog->snapshot_windows({session, operation, std::move(displays)},
+      [this, weak = std::weak_ptr{catalog_dispatch_}, session, operation, generation](auto result) mutable {
+        const auto dispatch = weak.lock();
+        if (!dispatch) return;
+        // The destructor closes this gate before destroying the Qt context.
+        // A queued invoke is then either delivered on the GUI thread or removed with that context.
+        const std::scoped_lock lock(dispatch->mutex);
+        if (!dispatch->context) return;
+        QMetaObject::invokeMethod(dispatch->context,
+            [this, session, operation, generation, result = std::move(result)]() mutable {
+              accept_catalog(session, operation, generation, std::move(result));
+            }, Qt::QueuedConnection);
+      });
+}
+
+void RecordingOverlay::accept_catalog(SessionId session, OperationId operation,
+    DisplayGeneration generation, Result<WindowSnapshot, Error> result) {
+  if (!choosing_initial_area() || selection_context_.session != session ||
+      catalog_operation_ != operation || catalog_generation_ != generation) return;
+  catalog_operation_.reset();
+  if (!result) {
+    // Cancelling a Mac request retires its callback while its single worker
+    // may still be inside Quartz. Allow one retry after the normal query timeout.
+    if (!catalog_busy_retried_ && has_reason(result.error(), "metadata_query_busy")) {
+      catalog_busy_retried_ = true;
+      catalog_refresh_.start(std::chrono::milliseconds{250});
+    }
+    return;
+  }
+  if (result.value().session_id != session || result.value().operation_id != operation ||
+      result.value().display_generation != generation) return;
+  pending_catalog_ = std::make_shared<const WindowSnapshot>(std::move(result.value()));
+  install_pending_catalog();
+}
+
+void RecordingOverlay::install_pending_catalog() {
+  if (!pending_catalog_ || !choosing_initial_area() || initial_owner_) return;
+  const auto snapshot = std::exchange(pending_catalog_, {});
+  const auto pointer = QCursor::pos();
+  Surface* hovered = nullptr;
+  for (const auto& surface : surfaces_) {
+    if (!surface->valid || !surface->target.screen || !surface->isVisible()) continue;
+    surface->set_catalog(snapshot);
+    if (surface->geometry().contains(pointer)) hovered = surface.get();
+  }
+  if (hovered) hovered->refresh_hover(hovered->mapFromGlobal(pointer));
+}
+
+void RecordingOverlay::cancel_catalog() {
+  catalog_refresh_.stop();
+  catalog_busy_retried_ = false;
+  pending_catalog_.reset();
+  const auto operation = std::exchange(catalog_operation_, {});
+  if (operation && selection_context_.catalog)
+    selection_context_.catalog->cancel(selection_context_.session, *operation);
+}
+
+void RecordingOverlay::clear_initial_selection() {
+  if (auto* surface = std::exchange(initial_owner_, nullptr)) surface->cancel_initial_press();
+  for (const auto& surface : surfaces_) surface->set_catalog({});
+  cancel_catalog();
+}
+
+void RecordingOverlay::catalog_topology_changed() {
+  if (!choosing_initial_area()) return;
+  ++catalog_generation_;
+  clear_initial_selection();
+  if (selection_context_.catalog) catalog_refresh_.start(0);
+}
+
+void RecordingOverlay::apply_settings(const SettingsSnapshot& settings) {
+  save_folder_ = settings.default_save_folder;
+  format_ = {format_.range, settings.recording_sdr_gamut, settings.recording_chroma,
+             settings.recording_frame_rate, settings.recording_quality};
+  const QSignalBlocker block_mode(mode_);
+  mode_->setItemText(1, range_label(format_.sdr_gamut));
+  mode_->updateGeometry();
+  session_.set_format(format_);
+}
+
+void RecordingOverlay::drag(
+    Surface& surface, QPoint anchor, QPoint current, bool completed, bool begin) {
+  const auto size = surface.target.display.capture_size_px;
+  const PixelRect bounds{0, 0, size.width, size.height};
+  const auto a = surface.pixels(anchor);
+  const auto b = surface.pixels(current);
+  const auto area = surface.adjustment
+      ? SelectionModel::adjust({0, surface.before_drag}, *surface.adjustment, a, b, bounds).desktop_rect
+      : SelectionModel::normalize_drag(a, b, bounds);
+  if (begin || selected_ != &surface) toolbar_anchor_.reset();
+  set_selection(surface, area, completed);
+  if (completed && !selection_suspended() && toolbar_->isVisible()) focus_selection();
+}
+
+void RecordingOverlay::set_selection(Surface& surface, PixelRect area, bool completed) {
+  if (completed && !area.empty() && !selection_confirmed_) {
+    selection_confirmed_ = true;
+    clear_initial_selection();
+  }
+  if (selected_ != &surface || !completed || surface.area != area) dismiss_toolbar_menu();
+  if (selected_ && selected_ != &surface) {
+    selected_->area = {};
+    selected_->QWidget::update();
+  }
+  selected_ = &surface;
+  surface.area = area;
+  surface.QWidget::update();
+  std::optional<RecordingSelection> selection;
+  if (completed && !area.empty())
+    selection = RecordingSelection{surface.target.display, surface.target.generation, area};
+  session_.select(selection, format_);
+  if (!completed || area.empty()) toolbar_->hide();
+}
+
+std::function<void()> RecordingOverlay::prepare_panel_request(
+    std::function<void()> open, std::function<void()> resume_settings) {
+  const auto revision = shortcut_revision_;
+  if (!busy()) {
+    return [this, revision, open = std::move(open)] {
+      if (shortcut_revision_ == revision) open();
+    };
+  }
+  if (selecting() && settings_active_) {
+    return [this, revision, resume_settings = std::move(resume_settings)] {
+      if (shortcut_revision_ == revision) resume_settings();
+    };
+  }
+  return {};
+}
+
+std::function<void()> RecordingOverlay::prepare_hotkey(RecordingClock::time_point at,
+    std::function<void()> open, std::function<void()> resume_settings) {
+  return prepare_hotkey(at, std::move(open), std::move(resume_settings), {});
+}
+
+std::function<void()> RecordingOverlay::prepare_hotkey(HotkeyClock::time_point pressed,
+    std::function<void()> open, std::function<void()> resume_settings) {
+  return prepare_hotkey(RecordingClock::now(), std::move(open), std::move(resume_settings), pressed);
+}
+
+std::function<void()> RecordingOverlay::prepare_hotkey(RecordingClock::time_point at,
+    std::function<void()> open, std::function<void()> resume_settings,
+    std::optional<HotkeyClock::time_point> pressed) {
+  const auto& state = session_.state();
+  // A Carbon callback can arrive after its originating phase has ended.
+  const bool delayed_stop = pressed && state.phase == RecordingPhase::saving &&
+      *pressed < shortcut_phase_entered_at_;
+  if (state.phase == RecordingPhase::starting || state.phase == RecordingPhase::recording || delayed_stop) {
+    if (pressed) {
+      if (*pressed < shortcut_attempt_started_at_.uptime) return {};
+      // Map within this attempt's awake segment. A callback after wake must
+      // still give a pre-sleep press its original recording cutoff.
+      at = shortcut_attempt_started_at_.timeline +
+          std::chrono::duration_cast<RecordingClock::duration>(
+              *pressed - shortcut_attempt_started_at_.uptime);
+    }
+    return [this, at, attempt = state.attempt] {
+      // A stop received before Saving still belongs to this attempt. The
+      // session accepts it during Saving only if it advances the cutoff.
+      if (session_.state().attempt == attempt) session_.stop(RecordingStopReason::user, at);
+    };
+  }
+  if (pressed && *pressed < shortcut_phase_entered_at_) return {};
+  if (selecting() && !settings_active_) {
+    if (!can_start()) return {};
+    return [this, revision = shortcut_revision_, query = *state.capability_query] {
+      if (shortcut_revision_ == revision && session_.state().capability_query == query)
+        start_recording(query);
+    };
+  }
+  return prepare_panel_request(std::move(open), std::move(resume_settings));
+}
+
+bool RecordingOverlay::can_start() const {
+  return selecting() && !selection_suspended() && session_.state().resolved &&
+      session_.state().capability_query &&
+      selected_ && selected_->valid;
+}
+
+void RecordingOverlay::toggle(RecordingClock::time_point at) {
+  if (selecting()) {
+    if (can_start()) start_recording(*session_.state().capability_query);
+  } else {
+    session_.stop(RecordingStopReason::user, at);
+  }
+}
+
+void RecordingOverlay::start_recording(OperationId query) {
+  if (!can_start() || session_.state().capability_query != query) return;
+  const auto dir = QDir(QString::fromStdString(save_folder_))
+      .filePath(QString::fromLatin1(recording_subdirectory));
+  if (dir.isEmpty()) return;
+  dismiss_toolbar_menu();
+  toolbar_anchor_ = QPoint(toolbar_panel_frame_.center().x(), toolbar_panel_frame_.top()) - selected_->pos();
+  feedback_anchor_ = SaveSuccessFeedback::capture(toolbar_);
+  retry_notice_.clear();
+  starting_with_full_chroma_ = session_.state().resolved->chroma == RecordingChroma::yuv444;
+  startup_deadline_ = RecordingClock::now() + recording_first_frame_timeout;
+  startup_.start(recording_first_frame_timeout);
+  if (!session_.start(dir.toStdString(), startup_deadline_, query)) startup_.stop();
+}
+
+void RecordingOverlay::border_lost(RecordingClock::time_point) {
+  // Native window changes can arrive inside show/hide or AppKit dispatch.
+  // Suppress only the decorative outline when its identity is lost.
+  if (border_) {
+    border_->setProperty(recording_border_lost_property, true);
+    border_->QWidget::update();
+  }
+}
+
+void RecordingOverlay::interrupt(RecordingClock::time_point at, RecordingStopReason reason) {
+  session_.stop(reason, at);
+  if (selecting()) {
+    clear_initial_selection();
+    QTimer::singleShot(0, toolbar_, [this] { session_.dismiss(); });
+  }
+}
+
+void RecordingOverlay::update_displays(std::span<const RecordingScreen> current, RecordingClock::time_point at) {
+  Surface* invalid_selection = nullptr;
+  bool topology_changed = false;
+  for (const auto& surface : surfaces_) {
+    if (!surface->valid) continue;
+    const auto match = std::ranges::find_if(current, [&](const auto& screen) {
+      return screen.display.id == surface->target.display.id && screen.screen == surface->target.screen;
+    });
+    if (match == current.end()) {
+      if (surface.get() == selected_) invalid_selection = selected_;
+      else surface->invalidate(at);
+      continue;
+    }
+    const bool size_changed = match->display.capture_size_px != surface->target.display.capture_size_px ||
+        match->native_mode_size_px != surface->target.native_mode_size_px;
+    auto& target = surface->target;
+    topology_changed |= size_changed ||
+        match->display.desktop_frame_points != target.display.desktop_frame_points ||
+        match->display.point_pixel_scale != target.display.point_pixel_scale ||
+        match->catalog_frame_points != target.catalog_frame_points;
+    target.catalog_frame_points = match->catalog_frame_points;
+    if (!selected_) {
+      target.display.desktop_frame_points = match->display.desktop_frame_points;
+      target.display.point_pixel_scale = match->display.point_pixel_scale;
+    }
+    if (!size_changed) continue;
+    if (surface.get() == selected_) {
+      invalid_selection = selected_;
+    } else {
+      surface->target.display.capture_size_px = match->display.capture_size_px;
+      surface->target.display.point_pixel_scale = match->display.point_pixel_scale;
+      surface->target.native_mode_size_px = match->native_mode_size_px;
+    }
+  }
+  if (invalid_selection) invalid_selection->invalidate(at);
+  if (selecting() && selection_context_.catalog && !selection_confirmed_) {
+    for (const auto& screen : current) {
+      if (!screen.screen || screen.display.capture_size_px.width <= 0 ||
+          screen.display.capture_size_px.height <= 0) continue;
+      const auto existing = std::ranges::find_if(surfaces_, [&](const auto& surface) {
+        return surface->valid && surface->target.display.id == screen.display.id;
+      });
+      if (existing != surfaces_.end()) continue;
+      auto& added = surfaces_.emplace_back(std::make_unique<Surface>(*this, screen));
+      added->setVisible(!selection_suspended());
+      topology_changed = true;
+    }
+  }
+  if (topology_changed) catalog_topology_changed();
+}
+
+void RecordingOverlay::set_settings_active(bool active) {
+  if (settings_active_ == active) return;
+  settings_active_ = active;
+  if (active) clear_initial_selection();
+  if (selecting()) shortcut_phase_entered_at_ = hotkey_clock_().uptime;
+  ++shortcut_revision_;
+  update_selection_suspension();
+  if (!active) refresh_catalog();
+}
+
+bool RecordingOverlay::selection_suspended() const {
+  return settings_active_;
+}
+
+void RecordingOverlay::update_selection_suspension() {
+  const auto phase = session_.state().phase;
+  if (phase == RecordingPhase::idle || phase == RecordingPhase::recording) return;
+  const bool needs_focus = !selection_suspended() && selecting() && !toolbar_anchor_;
+  update(session_.state());
+  if (needs_focus) focus_selection();
+}
+
+void RecordingOverlay::focus_selection() {
+  if (selection_suspended() || !selecting()) return;
+  if (toolbar_->isVisible()) {
+    activate(*toolbar_);
+    (action_->isEnabled() ? static_cast<QWidget*>(action_) : mode_)->setFocus(Qt::OtherFocusReason);
+    return;
+  }
+  const auto valid = [](const auto& surface) { return surface->valid && surface->isVisible(); };
+  auto target = std::ranges::find_if(surfaces_, [&](const auto& surface) {
+    return valid(surface) && surface->geometry().contains(QCursor::pos());
+  });
+  if (target == surfaces_.end()) target = std::ranges::find_if(surfaces_, valid);
+  if (target != surfaces_.end()) {
+    activate(**target);
+    (*target)->setFocus();
+  }
+}
+
+void RecordingOverlay::quit(RecordingClock::time_point at, std::function<void()> ready) {
+  session_.finish_before_quit(std::move(ready), at);
+}
+
+bool RecordingOverlay::busy(std::optional<HotkeyClock::time_point> pressed) const {
+  return session_.state().phase != RecordingPhase::idle ||
+      (pressed && *pressed < shortcut_phase_entered_at_);
+}
+bool RecordingOverlay::selecting() const { return session_.state().phase == RecordingPhase::selecting; }
+bool RecordingOverlay::recording() const { return session_.state().phase == RecordingPhase::recording; }
+
+void RecordingOverlay::update(const RecordingSessionState& state) {
+  if (shortcut_phase_ != state.phase || shortcut_audio_ != state.audio) {
+    shortcut_phase_ = state.phase;
+    shortcut_audio_ = state.audio;
+    const auto sample = hotkey_clock_();
+    shortcut_phase_entered_at_ = sample.uptime;
+    if (state.phase == RecordingPhase::starting) shortcut_attempt_started_at_ = sample;
+    ++shortcut_revision_;
+  }
+  const bool selecting = state.phase == RecordingPhase::selecting;
+  const bool starting = state.phase == RecordingPhase::starting;
+  const bool recording = state.phase == RecordingPhase::recording;
+  const bool saving = state.phase == RecordingPhase::saving;
+  if (held_protection_ && std::ranges::any_of(state.protection, [this](const auto& protection) {
+        return protection.generation == held_protection_->generation && protection.drained;
+      })) {
+    release_protection();
+  }
+  if (!selecting && !starting && overlay_has_focus_) {
+    overlay_has_focus_ = false;
+    if (!selection_suspended() && activation_) activation_->release_overlay_input();
+  }
+  if (!starting) { startup_.stop(); was_starting_ = false; }
+  if (!recording) {
+    timer_.stop();
+    hide_hud();
+    if (windows_ && !held_protection_ && !state.capabilities.window_protection) {
+      windows_->set_window(RecordingWindowRole::timer, nullptr);
+      windows_->set_window(RecordingWindowRole::stop, nullptr);
+      windows_->set_window(RecordingWindowRole::pause, nullptr);
+    }
+  }
+  if (!saving) save_indicator_.stop();
+  if (state.phase == RecordingPhase::idle) {
+    clear_initial_selection();
+    selection_context_ = {};
+    selection_confirmed_ = false;
+    toolbar_->hide();
+    update_surfaces(false, false, false);
+    clear_window_registration();
+    // Mouse/key dispatch can still be on a Surface's stack.
+    for (auto& surface : surfaces_) {
+      surface->valid = false;
+      if (surface->target.screen) QObject::disconnect(surface->target.screen, nullptr, surface.get(), nullptr);
+      QObject::disconnect(qApp, nullptr, surface.get(), nullptr);
+      surface.release()->deleteLater();
+    }
+    surfaces_.clear();
+    selected_ = nullptr;
+    toolbar_anchor_.reset();
+    shortcut_phase_entered_at_ = hotkey_clock_().uptime;
+    return;
+  }
+  if (selection_suspended() && (selecting || starting || saving)) {
+    overlay_has_focus_ = false;
+    was_starting_ = false;
+    toolbar_->hide();
+    save_indicator_.stop();
+    update_surfaces(false, starting, false);
+    return;
+  }
+  if (selecting && selected_ && !selected_->valid) {
+    toolbar_->hide();
+    update_surfaces(false, false, false);
+    QTimer::singleShot(0, toolbar_, [this] {
+      if (this->selecting() && selected_ && !selected_->valid) session_.dismiss();
+    });
+    return;
+  }
+  if (state.resolved && selected_ && selected_->area != state.resolved->selection.local_pixels) {
+    selected_->area = state.resolved->selection.local_pixels;
+    selected_->QWidget::update();
+  }
+  update_surfaces(selecting, starting, recording);
+  if (!selected_) {
+    toolbar_->hide();
+    return;
+  }
+  if (saving) {
+    toolbar_->hide();
+    hud_->show_recording_widgets(false, {}, false);
+    //% "Saving recording…"
+    hud_->notice->setText(qtTrId("recording.saving"));
+    style_recording_notice(*hud_->notice, selected_->palette(), false);
+    const auto now = RecordingClock::now();
+    const bool ready = state.show_saving_at(now);
+    hud_->notice->setVisible(ready);
+    hud_->setVisible(ready && place_toolbar());
+    save_indicator_.stop();
+    if (!ready && state.stop && state.stop_cutoff_installed) {
+      save_indicator_.start(std::chrono::ceil<std::chrono::milliseconds>(
+          state.stop->at + recording_saving_hint_delay - now));
+    }
+    return;
+  }
+  if (!selected_->valid || !selected_->target.screen) {
+    toolbar_->hide();
+    hide_hud();
+    return;
+  }
+  if (recording) {
+    toolbar_->hide();
+    update_recording_hud(state);
+    return;
+  }
+  if (selecting && (selected_->dragging || selected_->area.empty())) {
+    toolbar_->hide();
+    return;
+  }
+  const bool restore_selection_focus = selecting && toolbar_anchor_.has_value();
+  if (restore_selection_focus) toolbar_anchor_.reset();
+  const bool focus_starting_toolbar = starting && !was_starting_;
+  const auto size = selected_->area;
+  QString caption = QStringLiteral("%1 × %2").arg(size.width).arg(size.height);
+  if (state.resolved) {
+    const auto& format = state.resolved->format;
+    QString quality;
+    switch (format.quality) {
+      case RecordingQuality::low:
+        //% "Low"
+        quality = qtTrId("recording.quality_low"); break;
+      case RecordingQuality::medium:
+        //% "Medium"
+        quality = qtTrId("recording.quality_medium"); break;
+      case RecordingQuality::high:
+        //% "High"
+        quality = qtTrId("recording.quality_high"); break;
+    }
+    caption += QStringLiteral("  ·  %1  ·  %2  ·  %3 fps")
+        .arg(state.resolved->chroma == RecordingChroma::yuv444 ? QStringLiteral("4:4:4") : QStringLiteral("4:2:0"),
+             quality).arg(static_cast<int>(format.frame_rate));
+  }
+  summary_->setText(caption);
+  summary_->setVisible(selecting);
+  mode_->setVisible(selecting);
+  const auto support = state.capabilities.audio;
+  audio_->setVisible(selecting && (support.system || support.microphone));
+  if (selecting && (support.system || support.microphone)) {
+    for (const auto source : {RecordingAudioSource::system, RecordingAudioSource::microphone}) {
+      const int row = source == RecordingAudioSource::system ? 0 : 1;
+      audio_->setItemData(row, state.audio.includes(source) ? Qt::Checked : Qt::Unchecked,
+                          Qt::CheckStateRole);
+      auto* item = static_cast<QStandardItemModel*>(audio_->model())->item(row);
+      item->setCheckable(true);
+      item->setEnabled(support.includes(source));
+    }
+    audio_->set_check_summary(audio_summary(state.audio), audio_summary({true, true}));
+  }
+  close_->setVisible(selecting || starting);
+  close_separator_->setVisible(selecting || starting);
+  action_->setVisible(selecting);
+  action_->setEnabled(can_start());
+  const bool permission_pending = state.requesting_permission == RecordingAudioSource::microphone;
+  const bool permission_issue = state.capability_error && microphone_permission_error(*state.capability_error);
+  const bool authorization_available = selecting && support.microphone && state.audio.microphone &&
+      (permission_pending || permission_issue || (!state.resolved && !state.capability_error));
+  microphone_permission_->setVisible(authorization_available);
+  microphone_permission_->setEnabled(!permission_pending);
+  //% "Allow microphone access"
+  const auto allow = qtTrId("recording.audio.allow_microphone");
+  //% "Check microphone access again"
+  const auto check = qtTrId("recording.audio.check_microphone");
+  microphone_permission_->setText(permission_issue && !has_reason(*state.capability_error, "microphone_permission_required")
+      ? check : allow);
+  microphone_permission_->setAccessibleName(microphone_permission_->text());
+  notice_->setVisible(starting || (selecting && (permission_pending || state.capability_error ||
+      !retry_notice_.isEmpty() || (state.resolved && state.resolved->fallback))));
+  if (starting) {
+    notice_->setText(state.startup_wait_expired
+        //% "Timed out waiting for the first frame. Try recording again."
+        ? qtTrId("recording.first_frame_timeout")
+        //% "Waiting for the first frame…"
+        : qtTrId("recording.starting"));
+  } else if (permission_pending) {
+    //% "Waiting for microphone permission…"
+    notice_->setText(qtTrId("recording.audio.waiting_permission"));
+  } else if (state.capability_error) {
+    notice_->setText(error_label(*state.capability_error));
+  } else if (selecting && !retry_notice_.isEmpty()) {
+    notice_->setText(retry_notice_);
+  } else if (state.resolved && state.resolved->fallback) {
+    //% "4:4:4 unavailable for this recording"
+    notice_->setText(qtTrId("recording.chroma_fallback"));
+  }
+  const bool notice_error = starting ? state.startup_wait_expired :
+      !permission_pending && (state.capability_error || !retry_notice_.isEmpty());
+  style_recording_notice(*notice_, selected_->palette(), notice_error);
+  if (!place_toolbar()) return;
+  if (windows_ && state.capabilities.window_protection && !held_protection_)
+    windows_->set_window(RecordingWindowRole::toolbar, toolbar_, selected_->target.display.id);
+  toolbar_->show();
+  if (restore_selection_focus) focus_selection();
+  if (focus_starting_toolbar) {
+    activate(*toolbar_);
+    close_->setFocus(Qt::OtherFocusReason);
+  }
+  was_starting_ = starting;
+  if (focus_starting_toolbar && state.capabilities.window_protection) prepare_protection(state);
+}
+
+void RecordingOverlay::update_surfaces(bool selecting, bool starting, bool recording) {
+  const bool showing_border = windows_ && selected_ && selected_->valid && selected_->target.screen &&
+      (starting || recording);
+  if (!showing_border && border_) {
+    if (!held_protection_) windows_->set_window(RecordingWindowRole::border, nullptr);
+    border_->hide();
+    if (!held_protection_) border_.reset();
+  }
+
+  QWidget* selection_window = nullptr;
+  for (const auto& surface : surfaces_) {
+    const bool target = surface.get() == selected_ && surface->valid && surface->target.screen;
+    const bool handing_off = target && showing_border && starting;
+    if (handing_off && !surface->handing_off) {
+      windows_->begin_selection_handoff(*surface);
+      surface->handing_off = true;
+      surface->repaint();
+    }
+    if (!starting && surface->handing_off && !held_protection_) {
+      windows_->set_window(RecordingWindowRole::selection, nullptr);
+      if (!selecting) surface->hide();
+      windows_->end_selection_handoff(*surface);
+      surface->handing_off = false;
+      surface->QWidget::update();
+    }
+    if (surface->valid && surface->target.screen) {
+      surface->mark_only(!windows_ && target && (starting || recording));
+      surface->setVisible(selecting || handing_off || (!windows_ && target && (starting || recording)));
+    }
+    if (target && surface->isVisible() && (handing_off || selecting))
+      selection_window = surface.get();
+  }
+
+  if (!windows_) return;
+  if (!held_protection_)
+    windows_->set_window(RecordingWindowRole::selection, selection_window,
+                         selection_window ? selected_->target.display.id : DisplayId{});
+  if (showing_border && !border_) {
+    border_ = std::make_unique<Border>(*selected_, windows_->can_exclude_border());
+    if (activation_) activation_->prepare_overlay(*border_);
+    move_border(selected_->target.screen->geometry());
+    windows_->set_window(RecordingWindowRole::border, border_.get(), selected_->target.display.id);
+  }
+  if (showing_border && (starting || recording))
+    border_->setVisible(border_protection_ready(session_.state()));
+}
+
+bool RecordingOverlay::border_protection_ready(const RecordingSessionState& state) const {
+  return !state.capabilities.window_protection ||
+      (held_protection_ && std::ranges::any_of(state.protection, [this](const auto& protection) {
+        return protection.generation == held_protection_->generation && protection.ready && !protection.drained;
+      }));
+}
+
+bool RecordingOverlay::route_toolbar_input(QObject* watched, QEvent* event) {
+  if (toolbar_menu_) {
+    if (event->type() == QEvent::WindowDeactivate && watched == toolbar_) {
+      // Closing a focused list during AppKit's key-window transfer can give
+      // the old panel the keyboard again before the new panel takes it.
+      menu_deactivation_.start(0);
+    } else if (event->type() == QEvent::Hide && watched == toolbar_) {
+      dismiss_toolbar_menu();
+    } else if (event->type() == QEvent::FocusIn) {
+      const auto reason = static_cast<QFocusEvent*>(event)->reason();
+      auto* target = qobject_cast<QWidget*>(watched);
+      if ((reason == Qt::TabFocusReason || reason == Qt::BacktabFocusReason) &&
+          target && target != toolbar_menu_ && !toolbar_menu_->isAncestorOf(target)) {
+        dismiss_toolbar_menu();
+      }
+    } else if (event->type() == QEvent::MouseButtonPress ||
+               event->type() == QEvent::MouseButtonDblClick) {
+      const auto* widget = qobject_cast<QWidget*>(watched);
+      const auto* click = static_cast<QMouseEvent*>(event);
+      const bool combo_click = (widget == audio_ || widget == mode_) && widget->isEnabled() &&
+          click->button() == Qt::LeftButton;
+      if (widget && widget != toolbar_menu_ && !toolbar_menu_->isAncestorOf(widget) && !combo_click) {
+        dismiss_toolbar_menu();
+      }
+    }
+  }
+  if (event->type() != QEvent::KeyPress || selection_suspended() ||
+      QApplication::activePopupWidget()) return false;
+  auto* key = static_cast<QKeyEvent*>(event);
+  if (key->key() != Qt::Key_Escape) return false;
+  auto* widget = qobject_cast<QWidget*>(watched);
+  if (!widget) return false;
+  bool belongs = widget == toolbar_ || toolbar_->isAncestorOf(widget);
+  for (const auto& surface : surfaces_)
+    belongs = belongs || widget == surface.get() || surface->isAncestorOf(widget);
+  if (!belongs) return false;
+  const auto phase = session_.state().phase;
+  if (phase != RecordingPhase::selecting && phase != RecordingPhase::starting) return false;
+  if (!key->isAutoRepeat()) {
+    if (toolbar_menu_) dismiss_toolbar_menu();
+    else if (phase == RecordingPhase::selecting) session_.dismiss();
+    else session_.stop(RecordingStopReason::user, recording_input_time(key->timestamp()));
+  }
+  key->accept();
+  return true;
+}
+
+void RecordingOverlay::update_toolbar_menu(ToolbarComboBox& combo, QWidget* menu) {
+  if (!menu && open_combo_ != &combo) return;
+  // A new opening, including one of the same list, supersedes a queued close.
+  menu_deactivation_.stop();
+  if (menu) {
+    const auto previous = std::exchange(open_combo_, &combo);
+    if (!previous) menu_anchor_ = toolbar_panel_frame_.topLeft();
+    toolbar_menu_ = menu;
+    if (previous && previous != &combo) previous->hidePopup();
+    if (!previous && activation_) {
+      activation_->watch_outside_menu_clicks([this, host = QPointer(toolbar_)] {
+        if (host) dismiss_toolbar_menu();
+      });
+    }
+  } else {
+    open_combo_ = nullptr;
+    toolbar_menu_ = nullptr;
+    if (activation_) activation_->watch_outside_menu_clicks({});
+  }
+  place_toolbar_host();
+}
+
+void RecordingOverlay::dismiss_toolbar_menu() {
+  if (open_combo_) open_combo_->hidePopup();
+}
+
+void RecordingOverlay::place_toolbar_host() {
+  if (!toolbar_panel_frame_.isValid()) return;
+  auto host_frame = toolbar_panel_frame_;
+  QRect menu_frame;
+  if (toolbar_menu_) {
+    const auto button_pos = open_combo_->mapTo(toolbar_panel_, QPoint{});
+    const QRect button(toolbar_panel_frame_.topLeft() + button_pos, open_combo_->size());
+    menu_frame = open_combo_->embedded_popup_frame(button, toolbar_panel_frame_, toolbar_available_);
+    host_frame = host_frame.united(menu_frame);
+  }
+  const auto local = [&host_frame](const QRect& global) {
+    return global.translated(-host_frame.topLeft());
+  };
+  toolbar_panel_->setGeometry(local(toolbar_panel_frame_));
+  if (activation_) activation_->set_overlay_geometry(*toolbar_, host_frame);
+  else toolbar_->setGeometry(host_frame);
+  if (toolbar_menu_) {
+    toolbar_menu_->setGeometry(local(menu_frame));
+    toolbar_->setMask(QRegion(toolbar_panel_->geometry()) | QRegion(toolbar_menu_->geometry()));
+  } else {
+    toolbar_->clearMask();
+  }
+}
+
+void RecordingOverlay::prepare_protection(const RecordingSessionState& state) {
+  if (held_protection_ || !state.attempt || protection_attempt_ == state.attempt) return;
+  const auto attempt = *state.attempt;
+  protection_attempt_ = attempt;
+  auto generation = std::optional<RecordingProtectionGeneration>{};
+  if (windows_) {
+    hud_->elapsed->setText(QStringLiteral("00:00"));
+    hud_->elapsed->setMinimumWidth(hud_->elapsed->sizeHint().width());
+    hud_->show_recording_widgets(true, state.audio, state.capabilities.pause);
+    hud_->notice->hide();
+    const auto frame = place_panel(*hud_, *hud_->panel, *hud_->notice, true);
+    if (frame.isValid()) {
+      place_hud_actions(frame.topLeft());
+      const auto display = selected_->target.display.id;
+      windows_->set_window(RecordingWindowRole::timer, hud_.get(), display);
+      windows_->set_window(RecordingWindowRole::stop, &hud_->stop_window, display);
+      windows_->set_window(RecordingWindowRole::pause, &hud_->pause_window, display);
+      generation = windows_->prepare_attempt(attempt, display);
+    }
+  }
+  if (generation && session_.hold_protection(attempt, *generation)) {
+    held_protection_ = HeldProtection{attempt, *generation};
+  } else if (generation) {
+    windows_->drain_attempt(attempt, *generation);
+  }
+}
+
+void RecordingOverlay::release_protection() {
+  if (!held_protection_) return;
+  const auto phase = session_.state().phase;
+  const bool active = phase == RecordingPhase::starting || phase == RecordingPhase::recording;
+  if (!active) {
+    hide_hud();
+    toolbar_->hide();
+    if (border_) border_->hide();
+  }
+  windows_->drain_attempt(held_protection_->attempt, held_protection_->generation);
+  held_protection_.reset();
+  if (!active) clear_window_registration();
+}
+
+void RecordingOverlay::clear_window_registration() {
+  if (!windows_) return;
+  for (const auto role : {RecordingWindowRole::toolbar, RecordingWindowRole::timer,
+                         RecordingWindowRole::stop, RecordingWindowRole::pause})
+    windows_->set_window(role, nullptr);
+}
+
+void RecordingOverlay::place_hud_actions(const QPoint& hud_origin) {
+  const auto place = [this, &hud_origin](QWidget& window, const QWidget& slot) {
+    window.winId();
+    if (window.windowHandle()->screen() != hud_->screen()) window.windowHandle()->setScreen(hud_->screen());
+    // Cocoa can keep an embedded Qt top-level view's previous global origin
+    // while the hidden HUD is moved. The layout gives us the slot locally.
+    const QRect geometry(hud_origin + slot.mapTo(hud_.get(), QPoint{}), slot.size());
+    if (activation_) {
+      activation_->prepare_recording_stop(window);
+      activation_->set_overlay_geometry(window, geometry);
+    } else {
+      window.setGeometry(geometry);
+    }
+  };
+  // Prepare Pause first so the existing activation adapter still sees Stop as the last action.
+  place(hud_->pause_window, *hud_->pause_slot);
+  place(hud_->stop_window, *hud_->stop_slot);
+}
+
+void RecordingOverlay::hide_hud() {
+  hud_->stop_window.hide();
+  hud_->pause_window.hide();
+  hud_->clear_action_feedback();
+  hud_->hide();
+}
+
+void RecordingOverlay::update_recording_hud(const RecordingSessionState& state) {
+  const bool opening = !hud_->isVisible();
+  hud_->show_recording_widgets(true, state.audio, state.capabilities.pause);
+  const bool resume_error = state.paused && state.pause_error.has_value();
+  QString notice;
+  //% "Could not change the pause state. Try again."
+  const auto pause_failed = qtTrId("recording.pause.failed");
+  if (state.pause_error && !resume_error) {
+    notice = pause_failed;
+  } else if (starting_with_full_chroma_ && state.resolved && state.resolved->chroma == RecordingChroma::yuv420) {
+    //% "4:4:4 unavailable. Recording in 4:2:0."
+    notice = qtTrId("recording.chroma_fallback_actual");
+  }
+  const bool notice_changed = hud_->notice->text() != notice;
+  if (notice_changed) hud_->notice->setText(notice);
+  style_recording_notice(*hud_->notice, selected_->palette(), state.pause_error && !resume_error);
+  hud_->notice->setVisible(!notice.isEmpty());
+  update_timer();
+  if (opening || notice_changed) {
+    if (!place_toolbar()) return;
+  }
+  //% "Recording"
+  const auto active = qtTrId("recording.pause.recording");
+  //% "Paused"
+  const auto paused = qtTrId("recording.pause.paused");
+  hud_->setAccessibleName(state.paused ? paused : active);
+  hud_->signal->setAccessibleName(state.paused ? paused : active);
+  hud_->pause->set_state(state.paused, state.pending_pause.has_value(), hud_dark_);
+  QString feedback;
+  QString feedback_detail;
+  if (resume_error) {
+    //% "Resume failed"
+    feedback = qtTrId("recording.hint.resume_failed");
+    feedback_detail = has_reason(*state.pause_error, "recording_resume_frame")
+        ? error_label(*state.pause_error) : pause_failed;
+  } else if (state.pending_pause && !state.pending_pause->paused) {
+    //% "Resuming"
+    feedback = qtTrId("recording.hint.resuming");
+    feedback_detail = hud_->pause->accessibleDescription();
+  }
+  hud_->show_action_feedback(state.paused, state.pending_pause.has_value(), state.pause_error.has_value(),
+                             std::move(feedback), std::move(feedback_detail));
+  hud_->system->set_state(state.audio_levels[0], state.paused, hud_dark_);
+  hud_->microphone->set_state(state.audio_levels[1], state.paused, hud_dark_);
+  update_timer();  // Apply the current theme to the indicator after placing a newly opened panel.
+  if (opening) {
+    hud_->show();
+    hud_->pause_window.setVisible(state.capabilities.pause);
+    hud_->stop_window.show();
+    if (windows_ && !held_protection_) {
+      const auto display = selected_->target.display.id;
+      windows_->set_window(RecordingWindowRole::timer, hud_.get(), display);
+      windows_->set_window(RecordingWindowRole::stop, &hud_->stop_window, display);
+      if (state.capabilities.pause) windows_->set_window(RecordingWindowRole::pause, &hud_->pause_window, display);
+    }
+  }
+  if (!timer_.isActive()) timer_.start(150);
+}
+
+bool RecordingOverlay::place_toolbar() {
+  const auto phase = session_.state().phase;
+  if (phase == RecordingPhase::recording || phase == RecordingPhase::saving) {
+    const bool active = phase == RecordingPhase::recording;
+    const auto frame = place_panel(*hud_, *hud_->panel, *hud_->notice, active);
+    if (!frame.isValid()) return false;
+    if (active) place_hud_actions(frame.topLeft());
+    return true;
+  }
+  return place_panel(*toolbar_, *toolbar_panel_, *notice_, false).isValid();
+}
+
+QRect RecordingOverlay::place_panel(QWidget& host, QFrame& panel, QLabel& notice, bool active_hud) {
+  if (!selected_) return {};
+  const bool target_available = selected_->valid && selected_->target.screen;
+  if (!target_available && session_.state().phase != RecordingPhase::saving) return {};
+  auto* screen = target_available ? selected_->target.screen.data() : QGuiApplication::primaryScreen();
+  if (!screen) return {};
+  const auto available = screen->availableGeometry().adjusted(5, 5, -5, -5);
+  if (!available.isValid()) return {};
+  const auto palette = selected_->palette();
+  const bool dark = palette.color(QPalette::Window).lightness() < 128;
+  const auto style = toolbar_style::sheet(dark);
+  if (panel.styleSheet() != style) panel.setStyleSheet(style);
+  if (&host == hud_.get()) {
+    hud_dark_ = dark;
+    if (hud_->pause_window.styleSheet() != style) hud_->pause_window.setStyleSheet(style);
+    const auto stop_style = style +
+        QStringLiteral("QToolButton[primary=\"true\"] { background:#D32F2F; color:white; }"
+                       "QToolButton[primary=\"true\"]:hover { background:#E13D3D; }"
+                       "QToolButton[primary=\"true\"]:pressed { background:#A72424; }");
+    if (hud_->stop_window.styleSheet() != stop_style) hud_->stop_window.setStyleSheet(stop_style);
+  } else {
+    close_->setProperty("darkTheme", dark);
+  }
+  host.setMaximumWidth(available.width());
+  notice.setMaximumWidth(std::clamp(available.width() - 2 * toolbar_style::horizontal_margin, 1, 440));
+  host.winId();
+  if (host.windowHandle()->screen() != screen) host.windowHandle()->setScreen(screen);
+  const bool recording_toolbar = &host == toolbar_;
+  if (activation_) {
+    if (recording_toolbar) activation_->prepare_recording_toolbar(host);
+    else activation_->prepare_overlay(host);
+  }
+  panel.layout()->activate();
+  if (host.layout()) host.layout()->activate();
+  const auto size = (recording_toolbar ? panel.sizeHint() : host.sizeHint()).boundedTo(available.size());
+  const QRect box = target_available ? selected_->points(selected_->area).translated(selected_->pos())
+                                      : QRect(available.center(), QSize(1, 1));
+  int x = box.center().x() - size.width() / 2;
+  int y = box.bottom() + 8;
+  if (y + size.height() > available.bottom()) y = box.top() - size.height() - 8;
+  if (y < available.top()) {
+    y = box.center().y() - size.height() / 2;
+    if (box.left() - size.width() - 8 >= available.left()) x = box.left() - size.width() - 8;
+    else if (box.right() + size.width() + 8 <= available.right()) x = box.right() + 8;
+    else y = available.bottom() - size.height();
+  }
+  if (target_available && toolbar_anchor_) {
+    x = selected_->x() + toolbar_anchor_->x() - size.width() / 2;
+    y = selected_->y() + toolbar_anchor_->y();
+    if (active_hud) {
+      // Keep the Stop button at the original timer-and-Stop anchor as the HUD grows right.
+      const auto baseline_width = 2 * (toolbar_style::horizontal_margin + panel.frameWidth()) +
+          toolbar_style::button_size + toolbar_style::spacing +
+          hud_->elapsed->fontMetrics().horizontalAdvance(QStringLiteral("00:00"));
+      x = selected_->x() + toolbar_anchor_->x() - baseline_width / 2;
+    }
+  }
+  const QPoint position{
+      std::clamp(x, available.left(), std::max(available.left(), available.right() - size.width() + 1)),
+      std::clamp(y, available.top(), std::max(available.top(), available.bottom() - size.height() + 1))};
+  if (recording_toolbar) {
+    toolbar_panel_frame_ = QRect(position, size);
+    if (toolbar_menu_) {
+      if (toolbar_available_ != available) menu_anchor_ = position;
+      // A permission row can transiently grow the panel during an audio query.
+      // Clamp against the original anchor so removing that row restores it.
+      toolbar_panel_frame_.moveTopLeft({
+          std::clamp(menu_anchor_.x(), available.left(), available.right() - size.width() + 1),
+          std::clamp(menu_anchor_.y(), available.top(), available.bottom() - size.height() + 1)});
+    }
+    toolbar_available_ = available;
+    toolbar_panel_->resize(size);
+    panel.layout()->setGeometry(panel.contentsRect());
+    place_toolbar_host();
+    return toolbar_panel_frame_;
+  }
+  const QRect geometry(position, size);
+  if (activation_) activation_->set_overlay_geometry(host, geometry);
+  else host.setGeometry(geometry);
+  host.layout()->setGeometry(QRect(QPoint{}, size));
+  panel.layout()->setGeometry(panel.contentsRect());
+  if (active_hud) hud_->place_action_feedback(dark);
+  return geometry;
+}
+
+void RecordingOverlay::update_timer() {
+  const auto& state = session_.state();
+  const auto now = RecordingClock::now();
+  const auto effective = state.elapsed_at(now);
+  const auto reduced_motion = (windows_ && windows_->reduced_motion()) ||
+      hud_->style()->styleHint(QStyle::SH_Widget_Animation_Duration) == 0;
+  const bool dim = !reduced_motion && (std::chrono::duration_cast<std::chrono::milliseconds>(effective).count() % 1200) >= 800;
+  hud_->signal->set_state(state.paused, !state.paused && dim, hud_dark_);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+      effective).count();
+  const auto text = QStringLiteral("%1:%2")
+      .arg(elapsed / 60, 2, 10, QChar('0')).arg(elapsed % 60, 2, 10, QChar('0'));
+  if (text == hud_->elapsed->text()) return;
+  hud_->elapsed->setText(text);
+  const auto width = hud_->elapsed->sizeHint().width();
+  if (width != hud_->elapsed->minimumWidth()) {
+    hud_->elapsed->setMinimumWidth(width);
+    if (hud_->isVisible()) place_toolbar();
+  }
+}
+
+void RecordingOverlay::finish(const RecordingEvent& event) {
+  save_indicator_.stop();
+  toolbar_->hide();
+  hide_hud();
+  if (const auto* result = std::get_if<RecordingReceipt>(&event)) {
+    feedback_.completed_video(result->exact_path, feedback_anchor_,
+        starting_with_full_chroma_ && result->resolved.chroma == RecordingChroma::yuv420);
+    if (result->interruption && report_) {
+      auto error = result->interruption->error;
+      error.safe_context["recording_interruption_saved"] = "true";
+      if (result->interruption->source) {
+        error.safe_context["audio_source"] =
+            result->interruption->source == RecordingAudioSource::system ? "system" : "microphone";
+      }
+      report_({std::move(error), {}});
+    }
+  } else if (const auto* failure = std::get_if<RecordingFailure>(&event)) {
+    if (!session_.state().first_frame) retry_notice_ = recording_failure_message(*failure);
+    if (report_) report_(*failure);
+  }
+}
+
+}  // namespace hdrshot

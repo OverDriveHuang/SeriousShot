@@ -8,6 +8,8 @@ class MacQtOverlayWindow final : public QtOverlayWindowPort {
   ~MacQtOverlayWindow() override;
   void prepare(QWidget&) override;
   void configure(QWidget&, bool order_front) override;
+  void show_for_input(QWidget&) override;
+  [[nodiscard]] bool observes_native_input_loss() const override { return true; }
   void resize(QWidget&) override;
   void set_system_dialog_active(QWidget&, bool active, bool restore_focus) override;
   void set_input_interrupted(std::function<void()>) override;

@@ -26,5 +26,7 @@
   <string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>录屏时，SeriousShot 使用你选中的麦克风录音。</string>
 </dict>
 </plist>

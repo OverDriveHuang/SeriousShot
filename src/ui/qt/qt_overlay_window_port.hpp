@@ -11,9 +11,17 @@ class QtOverlayWindowPort {
   virtual void prepare(QWidget& host) = 0;
   [[nodiscard]] virtual std::optional<Error> preparation_error() const { return {}; }
   virtual void configure(QWidget& host, bool order_front) = 0;
+  virtual void show_for_input(QWidget& host) {
+    host.show();
+    configure(host, true);
+    host.raise();
+    host.activateWindow();
+    host.setFocus();
+  }
   virtual void resize(QWidget& host) = 0;
   virtual void set_system_dialog_active(QWidget& host, bool active, bool restore_focus) = 0;
-  // Optional native edge notifications, in addition to Qt application inactive.
+  [[nodiscard]] virtual bool observes_native_input_loss() const { return false; }
+  // Optional native edge notifications for input loss.
   // Called on the UI thread only. Internal control/overlay focus transfers are
   // not interruptions. Clearing the callback disconnects the client.
   virtual void set_input_interrupted(std::function<void()> callback) { (void)callback; }

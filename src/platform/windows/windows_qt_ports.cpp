@@ -1,4 +1,5 @@
 #include "platform/windows/windows_qt_ports.hpp"
+#include "platform/windows/windows_hotkey_binding.hpp"
 #include <windows.h>
 #include <shlobj.h>
 #include <QApplication>
@@ -136,9 +137,17 @@ std::optional<UiCommand> WindowsQtInputPlatformAdapter::fixed_overlay_command(co
   if(mods.testFlag(Qt::MetaModifier)) return std::nullopt;
   return InputMapper::map({focus,key,{mods.testFlag(Qt::ControlModifier),mods.testFlag(Qt::AltModifier),mods.testFlag(Qt::ShiftModifier)}},bindings);
 }
+namespace {
+thread_local WindowsHotkeyIds thread_hotkey_ids;
+}
 WindowsGlobalHotkeyPort::WindowsGlobalHotkeyPort() { QCoreApplication::instance()->installNativeEventFilter(this); }
 WindowsGlobalHotkeyPort::~WindowsGlobalHotkeyPort() { (void)unregister_hotkey(); QCoreApplication::instance()->removeNativeEventFilter(this); }
-void WindowsGlobalHotkeyPort::set_trigger_handler(HotkeyTriggerHandler handler) { handler_=std::move(handler); }
+void WindowsGlobalHotkeyPort::set_trigger_handler(HotkeyTriggerHandler handler) {
+  handler_ = [handler = std::move(handler)](std::uint64_t) { if (handler) handler(); };
+}
+void WindowsGlobalHotkeyPort::set_timestamped_handler(std::function<void(std::uint64_t)> handler) {
+  handler_ = std::move(handler);
+}
 Result<HotkeyReceipt,Error> WindowsGlobalHotkeyPort::register_hotkey(std::string hotkey) { return replace_hotkey(std::move(hotkey)); }
 Result<HotkeyReceipt,Error> WindowsGlobalHotkeyPort::replace_hotkey(std::string hotkey) {
   if(hotkey==current_) return Result<HotkeyReceipt,Error>::success({current_});
@@ -150,23 +159,38 @@ Result<HotkeyReceipt,Error> WindowsGlobalHotkeyPort::replace_hotkey(std::string 
   if(mods.testFlag(Qt::AltModifier)) native|=MOD_ALT;
   if(mods.testFlag(Qt::ShiftModifier)) native|=MOD_SHIFT;
   if(mods.testFlag(Qt::MetaModifier)) native|=MOD_WIN;
-  const int candidate=active_id_==0x5301 ? 0x5302:0x5301;
-  if(!RegisterHotKey(nullptr,candidate,native,static_cast<UINT>(combo.key())))
+  const int candidate = thread_hotkey_ids.acquire();
+  if (!candidate)
+    return Result<HotkeyReceipt,Error>::failure(port_error("WindowsHotkey","no_registration_id",ErrorCode::hotkey_conflict));
+  const auto registration_tick = GetTickCount64();
+  if (!RegisterHotKey(nullptr,candidate,native,static_cast<UINT>(combo.key()))) {
+    thread_hotkey_ids.release(candidate);
     return Result<HotkeyReceipt,Error>::failure(port_error("WindowsHotkey","registration_failed",ErrorCode::hotkey_conflict));
-  if(active_id_) UnregisterHotKey(nullptr,active_id_);
-  active_id_=candidate; current_=std::move(hotkey);
+  }
+  if (active_id_ && !UnregisterHotKey(nullptr, active_id_)) {
+    if (UnregisterHotKey(nullptr, candidate)) thread_hotkey_ids.release(candidate);
+    return Result<HotkeyReceipt,Error>::failure(port_error("WindowsHotkey","unregistration_failed",ErrorCode::hotkey_conflict));
+  }
+  if (active_id_) thread_hotkey_ids.release(active_id_);
+  active_id_=candidate; current_=std::move(hotkey); registered_at_=registration_tick;
   return Result<HotkeyReceipt,Error>::success({current_});
 }
 Result<HotkeyReceipt,Error> WindowsGlobalHotkeyPort::unregister_hotkey() {
-  if(active_id_) UnregisterHotKey(nullptr,active_id_);
+  if (active_id_) {
+    if (!UnregisterHotKey(nullptr, active_id_))
+      return Result<HotkeyReceipt,Error>::failure(port_error("WindowsHotkey","unregistration_failed",ErrorCode::hotkey_conflict));
+    thread_hotkey_ids.release(active_id_);
+  }
   active_id_=0; current_.clear(); return Result<HotkeyReceipt,Error>::success({});
 }
 bool WindowsGlobalHotkeyPort::nativeEventFilter(const QByteArray&,void* message,qintptr* result) {
   const auto* msg=static_cast<MSG*>(message);
-  if(msg->message==WM_HOTKEY && msg->wParam==static_cast<WPARAM>(active_id_) && active_id_) {
-    if(handler_) handler_(); if(result) *result=0; return true;
-  }
-  return false;
+  if (msg->message != WM_HOTKEY || msg->hwnd || !active_id_ ||
+      msg->wParam != static_cast<WPARAM>(active_id_)) return false;
+  const auto pressed = windows_message_tick(msg->time, GetTickCount64());
+  if (pressed && *pressed >= registered_at_ && handler_) handler_(*pressed);
+  if (result) *result = 0;
+  return true;
 }
 namespace {
 struct ForwardedMousePositions {

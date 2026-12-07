@@ -27,9 +27,16 @@ public:
   ~SaveSuccessFeedback() override;
   static SaveFeedbackAnchor capture(QWidget *source);
   void completed(const Result<ExportReceipt, Error> &, SaveFeedbackAnchor);
+  void completed_video(std::string path, SaveFeedbackAnchor, bool chroma_fell_back = false);
   void set_capture_active(bool);
 private:
-  struct Message { QString path; SaveFeedbackAnchor anchor; };
+  struct Message {
+    QString path;
+    SaveFeedbackAnchor anchor;
+    bool video{};
+    bool chroma_fell_back{};
+  };
+  void enqueue(Message);
   void show_next();
   void place_current();
   bool eventFilter(QObject *, QEvent *) override;

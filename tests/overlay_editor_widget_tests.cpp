@@ -7,7 +7,7 @@
 #include <QAbstractItemView>
 #include <QListView>
 #include <QPointer>
-#include "ui/qt/annotation_size_combo.hpp"
+#include "ui/qt/toolbar_combo_box.hpp"
 #include <QDir>
 #include <QFileInfo>
 #include <QEnterEvent>
@@ -1392,6 +1392,21 @@ void trial_brush_cursor_area_and_cleanup() {
   HDRSHOT_CHECK(widget.cursor().shape() == Qt::ArrowCursor);
 }
 
+void folded_toolbar_combo_fits_fractional_text_advance() {
+  ToolbarComboBox combo;
+  const auto label = QStringLiteral("SDR (clipped) · P3-sRGB");
+  combo.addItem(label);
+  auto font = combo.font();
+  font.setHintingPreference(QFont::PreferNoHinting);
+  for (int pixels : {12, 13, 14, 15, 16}) {
+    font.setPixelSize(pixels);
+    combo.setFont(font);
+    combo.resize(combo.sizeHint());
+    const auto visible = combo.fontMetrics().elidedText(label, Qt::ElideRight, combo.width() - 31);
+    HDRSHOT_CHECK(visible == label);
+  }
+}
+
 void trial_popup_width_and_input() {
   Fixture fixture;
   fixture.button("toolBrush")->click();
@@ -1456,7 +1471,7 @@ void trial_popup_width_and_input() {
   combo->setEnabled(false);
   combo->showPopup();
   HDRSHOT_CHECK(!shell->isVisible());
-  auto* temporary = new AnnotationSizeCombo;
+  auto* temporary = new ToolbarComboBox;
   temporary->addItem("24 DIP", 24);
   temporary->show();
   temporary->showPopup();
@@ -1489,7 +1504,7 @@ void closed_picker_approved_paint_and_state_recovery() {
     palette.setColor(QPalette::Window, dark ? QColor("#26292E") : QColor("#F5F6F8"));
     context.setPalette(palette);
     context.setStyleSheet(toolbar_style::sheet(dark));
-    AnnotationSizeCombo combo(&context);
+    ToolbarComboBox combo(&context);
     for (int value : {2, 4, 24, 32, 48, 72}) combo.addItem(QString::number(value) + " DIP", value);
     combo.setMinimumWidth(76); combo.setFixedHeight(28); combo.resize(76, 28);
     context.ensurePolished(); combo.ensurePolished();
@@ -1676,6 +1691,7 @@ int main(int argc, char** argv) {
   return hdrshot::test::run({
       {"approved closed picker paint and state recovery", closed_picker_approved_paint_and_state_recovery},
       {"brush cursor area and cleanup", trial_brush_cursor_area_and_cleanup},
+      {"folded toolbar combo fits fractional text advance", folded_toolbar_combo_fits_fractional_text_advance},
       {"popup width and existing keyboard/mouse selection", trial_popup_width_and_input},
       {"brush preserves events and final coordinates",
        brush_preserves_all_events_and_final_double_coordinates},

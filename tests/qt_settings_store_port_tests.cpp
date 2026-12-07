@@ -714,6 +714,70 @@ void analysis_corrupt_values_recover_without_legacy_reentry() {
   HDRSHOT_CHECK(store.load().value().analysis_defaults==hdrshot::AnalysisDefaults{});
 }
 
+void recording_settings_roundtrip_and_independent_recovery() {
+  using namespace hdrshot;
+  QTemporaryDir directory;
+  const auto path = directory.filePath("settings.ini");
+  QtSettingsStorePort store(path.toStdString(), "Command+Shift+2", "/Pictures");
+  auto initial = store.load();
+  HDRSHOT_CHECK(initial && !initial.value().recording_hotkey);
+  HDRSHOT_CHECK(initial.value().recording_chroma == RecordingChromaPreference::fixed_420);
+  HDRSHOT_CHECK(initial.value().recording_frame_rate == RecordingFrameRate::fps_30);
+  HDRSHOT_CHECK(initial.value().recording_quality == RecordingQuality::medium);
+  HDRSHOT_CHECK(initial.value().recording_sdr_gamut == RecordingSdrGamut::bt709);
+  SettingsPatch patch;
+  patch.recording_hotkey = "Command+Shift+3";
+  patch.recording_chroma = RecordingChromaPreference::prefer_444;
+  patch.recording_frame_rate = RecordingFrameRate::fps_120;
+  patch.recording_quality = RecordingQuality::high;
+  patch.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+  HDRSHOT_CHECK(store.save(patch).has_value());
+  QtSettingsStorePort reopened(path.toStdString(), "unused", "/Pictures");
+  const auto saved = reopened.load();
+  HDRSHOT_CHECK(saved && saved.value().recording_hotkey == patch.recording_hotkey);
+  HDRSHOT_CHECK(saved.value().recording_chroma == *patch.recording_chroma);
+  HDRSHOT_CHECK(saved.value().recording_frame_rate == *patch.recording_frame_rate);
+  HDRSHOT_CHECK(saved.value().recording_quality == *patch.recording_quality);
+  HDRSHOT_CHECK(saved.value().recording_sdr_gamut == *patch.recording_sdr_gamut);
+  {
+    QSettings raw(path, QSettings::IniFormat);
+    raw.remove("recording/hotkey");
+    raw.setValue("recording/panelHotkey", " ");
+    raw.setValue("recording/toggleHotkey", "Command+Shift+4");
+    raw.setValue("recording/chroma", "bad");
+    raw.setValue("recording/frameRate", "bad");
+    raw.setValue("recording/quality", "bad");
+    raw.setValue("recording/sdrGamut", "bad");
+    raw.setValue("unrelatedKey", "original");
+    raw.sync();
+  }
+  const auto broken = reopened.load();
+  HDRSHOT_CHECK(broken && !broken.value().recording_hotkey && !broken.value().legacy_recording_panel_hotkey);
+  HDRSHOT_CHECK(broken.value().legacy_recording_toggle_hotkey == "Command+Shift+4");
+  HDRSHOT_CHECK(broken.value().recording_chroma == RecordingChromaPreference::fixed_420);
+  HDRSHOT_CHECK(broken.value().recording_frame_rate == RecordingFrameRate::fps_30);
+  HDRSHOT_CHECK(broken.value().recording_quality == RecordingQuality::medium);
+  HDRSHOT_CHECK(broken.value().recording_sdr_gamut == RecordingSdrGamut::bt709);
+  SettingsPatch quality; quality.recording_quality = RecordingQuality::low;
+  HDRSHOT_CHECK(reopened.save(quality).has_value());
+  QSettings raw(path, QSettings::IniFormat);
+  HDRSHOT_CHECK(raw.value("recording/chroma").toString() == "bad");
+  HDRSHOT_CHECK(raw.value("recording/frameRate").toString() == "bad");
+  HDRSHOT_CHECK(raw.value("recording/sdrGamut").toString() == "bad");
+  HDRSHOT_CHECK(raw.value("recording/quality").toString() == "low");
+  HDRSHOT_CHECK(raw.value("unrelatedKey").toString() == "original");
+  SettingsPatch invalid; invalid.recording_frame_rate = static_cast<RecordingFrameRate>(45);
+  invalid.detailed_logging = true;
+  HDRSHOT_CHECK(!reopened.save(invalid));
+  HDRSHOT_CHECK(!reopened.load().value().detailed_logging);
+  SettingsPatch mixed; mixed.ui_language = UiLanguage::english; mixed.recording_quality = RecordingQuality::low;
+  HDRSHOT_CHECK(!reopened.save(mixed));
+  HDRSHOT_CHECK(reopened.save(patch).has_value());
+  raw.sync();
+  HDRSHOT_CHECK(raw.value("recording/hotkey").toString() == "Command+Shift+3");
+  HDRSHOT_CHECK(!raw.contains("recording/panelHotkey") && !raw.contains("recording/toggleHotkey"));
+}
+
 void invalid_completion_action_fails_explicitly() {
   QTemporaryDir directory;
   HDRSHOT_CHECK(directory.isValid());
@@ -749,6 +813,7 @@ int main(int argc, char** argv) {
   HDRSHOT_CHECK(localized && !localized.value().catalog_error);
   using hdrshot::test::TestCase;
   return hdrshot::test::run(std::vector<TestCase>{
+      {"recording settings roundtrip and independent recovery", recording_settings_roundtrip_and_independent_recovery},
       {"language preference is optional and changed only by a language patch", ui_language_is_optional_and_only_changes_on_a_language_patch},
       {"invalid and mixed language patches leave every key intact", ui_language_rejects_invalid_and_combined_patches_without_mutating},
       {"failed language and revision do not leak into a later save", failed_ui_language_write_cannot_leak_into_the_next_save},

@@ -1,12 +1,12 @@
 # SeriousShot
 
-最后更新：2026-11-28 01:07:13 CST
+最后更新：2026-12-07 12:41:38 CST
 
 [简体中文](README.md) · English
 
 **Capture HDR and wide-gamut screens, annotate the selection, and preserve the color. Open the Analyzer when you need a closer look.**
 
-SeriousShot is a screenshot tool for macOS and Windows. It focuses on HDR capture, SDR color management, and predictable color when you share the image.
+SeriousShot is a screenshot tool for macOS and Windows. It focuses on HDR capture, SDR color management, and predictable color when you share the image. The macOS app also records video.
 
 - **Annotate in the selection.** Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colors. Move and resize annotations, change their color or thickness, and undo or redo edits.
 - **Color management for HDR and SDR.** Exports preserve HDR information and the corresponding color metadata.
@@ -28,6 +28,12 @@ Download the Windows x64 ZIP from the [0.2.3 release](https://github.com/OverDri
 Start a capture and drag to select an area, or hover over a window and click to select it. This includes the SeriousShot Settings window. Add rectangles, ellipses, lines, arrows, text, or freehand strokes in the selection. Move, resize, recolor, or change the thickness of annotations. Then copy the result, save it, choose Save As, or open the Analyzer.
 
 <img src="docs/images/annotation-toolbar-20261029-150731.png" alt="SeriousShot 0.1.9 annotation toolbar with line and brush tools, a seven-color palette, and stroke widths in DIP" width="700">
+
+## Screen recording (macOS 0.2.5 and later)
+
+1. Press the recording shortcut or choose **Open recording panel** from the SeriousShot menu bar icon. Drag to select an area, or hover over a window until the selection snaps to it, then click to confirm. The recording area stays fixed on the screen once recording starts.
+2. In the toolbar, choose **HDR · BT.2020-PQ** or **SDR (clipped)**. In **Settings → Recording**, choose Display P3 (**P3-sRGB**) or BT.709 (**BT.709-sRGB**) for SDR. Before recording, choose **No Audio**, **System Audio**, **Microphone**, or both. With both sources, the video saves three separate audio tracks for the mix, system audio, and microphone. The mix is the default playback track. Allow microphone access if macOS asks.
+3. Click **Start recording** or press the recording shortcut again. Use the toolbar to pause or resume. Click **Stop and save** or press the recording shortcut to finish. Video is saved as a hardware-encoded H.265 MP4 in the `Recordings` subfolder of the default save folder. See **Settings → Recording** for the full path.
 
 ## Pin a screenshot and recover from a capture failure
 
@@ -62,7 +68,7 @@ The Analyzer offers four working spaces based on Display P3, sRGB, and BT.2020, 
 
 ## Settings
 
-The General, Analysis, and Pinned tabs are available on both platforms. The screenshots below show the Windows 0.2.1 layout in Chinese.
+The screenshots below show the Windows 0.2.1 layout in Chinese. On macOS 0.2.5, **General** contains launch at login and the default save folder. Capture and recording options are in the **Screenshot** and **Recording** tabs.
 
 <img src="docs/images/settings-general-20261101-124450.png" alt="General settings with launch at login, capture shortcut, completion actions, and output options" width="860">
 

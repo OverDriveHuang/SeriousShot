@@ -82,6 +82,11 @@ class MemorySettingsStore final : public SettingsStorePort {
           {},
       });
     }
+    if (patch.recording_hotkey) snapshot.recording_hotkey = *patch.recording_hotkey;
+    if (patch.recording_chroma) snapshot.recording_chroma = *patch.recording_chroma;
+    if (patch.recording_frame_rate) snapshot.recording_frame_rate = *patch.recording_frame_rate;
+    if (patch.recording_quality) snapshot.recording_quality = *patch.recording_quality;
+    if (patch.recording_sdr_gamut) snapshot.recording_sdr_gamut = *patch.recording_sdr_gamut;
     if (patch.ui_language) snapshot.ui_language = *patch.ui_language;
     if (patch.detailed_logging) snapshot.detailed_logging = *patch.detailed_logging;
     if (patch.analysis_defaults) snapshot.analysis_defaults = *patch.analysis_defaults;
@@ -127,14 +132,17 @@ class MemorySettingsStore final : public SettingsStorePort {
 
 class MemoryGlobalHotkey final : public GlobalHotkeyPort {
  public:
+  bool fail_next{};
   void set_trigger_handler(HotkeyTriggerHandler handler) override {
     handler_ = std::move(handler);
   }
   Result<HotkeyReceipt, Error> register_hotkey(std::string hotkey) override {
+    if (std::exchange(fail_next, false)) return Result<HotkeyReceipt, Error>::failure(Error{ErrorCode::hotkey_conflict, "test", Retryability::after_user_action, {}});
     active_ = std::move(hotkey);
     return Result<HotkeyReceipt, Error>::success(HotkeyReceipt{active_});
   }
   Result<HotkeyReceipt, Error> replace_hotkey(std::string hotkey) override {
+    if (std::exchange(fail_next, false)) return Result<HotkeyReceipt, Error>::failure(Error{ErrorCode::hotkey_conflict, "test", Retryability::after_user_action, {}});
     active_ = std::move(hotkey);
     return Result<HotkeyReceipt, Error>::success(HotkeyReceipt{active_});
   }
@@ -309,7 +317,7 @@ void login_startup_unknown_and_late_failure_preserve_truth() {
   login_dialog(f)->reject();QApplication::processEvents();
 }
 void fixed_shortcut_groups_use_natural_columns() {
-  Fixture f;f.window.reload_and_show();QApplication::processEvents();
+  Fixture f;f.window.reload_and_show(); f.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1); QApplication::processEvents();
   for(int col=0;col<3;++col){auto* group=f.window.findChild<QWidget*>("fixedShortcutGroup"+QString::number(col));
     HDRSHOT_CHECK(group);auto* grid=qobject_cast<QGridLayout*>(group->layout());HDRSHOT_CHECK(grid&&grid->horizontalSpacing()==12);
   }
@@ -323,6 +331,135 @@ void fixed_shortcut_groups_use_natural_columns() {
     HDRSHOT_CHECK(ak->mapToGlobal(QPoint{}).x()-a->mapToGlobal(QPoint{}).x()-a->width()==12);
     HDRSHOT_CHECK(a->width()==std::max(a->sizeHint().width(),b->sizeHint().width()));
     HDRSHOT_CHECK(ak->width()==std::max(ak->sizeHint().width(),bk->sizeHint().width()));
+  }
+}
+
+void recording_hotkey_migrates_without_displacing_capture() {
+  Fixture f;
+  SettingsSnapshot settings;
+  settings.global_capture_hotkey = "Command+Shift+2";
+  const RecordingHotkeyDefaults defaults{"Command+Shift+9", "Command+Shift+8"};
+  const auto resolve = [&] { return recording_hotkey_candidates(settings, f.input_platform, defaults); };
+  HDRSHOT_CHECK((resolve() == std::vector<std::string>{"Command+Shift+9"}));
+  settings.legacy_recording_toggle_hotkey = "Command+Shift+6";
+  HDRSHOT_CHECK((resolve() == std::vector<std::string>{"Command+Shift+6", "Command+Shift+9"}));
+  settings.legacy_recording_panel_hotkey = "Command+Shift+2";
+  HDRSHOT_CHECK(resolve().front() == "Command+Shift+6");
+  settings.legacy_recording_panel_hotkey = defaults.combined;
+  HDRSHOT_CHECK(resolve().front() == "Command+Shift+6");
+  settings.legacy_recording_panel_hotkey = "Command+Shift+4";
+  HDRSHOT_CHECK((resolve() == std::vector<std::string>{"Command+Shift+4", "Command+Shift+6", "Command+Shift+9"}));
+  settings.recording_hotkey = "Shift+Command+3";
+  HDRSHOT_CHECK((resolve() == std::vector<std::string>{"Command+Shift+3"}));
+  settings.recording_hotkey = "invalid";
+  HDRSHOT_CHECK(resolve().front() == "Command+Shift+4");
+  settings.legacy_recording_panel_hotkey.reset();
+  settings.legacy_recording_toggle_hotkey = defaults.legacy_toggle;
+  HDRSHOT_CHECK((resolve() == std::vector<std::string>{"Command+Shift+9", "Command+Shift+8"}));
+  settings.legacy_recording_toggle_hotkey.reset();
+  settings.global_capture_hotkey = defaults.combined;
+  HDRSHOT_CHECK(resolve().empty());
+}
+
+void recording_settings_tabs_preferences_and_hotkey_recovery() {
+  Fixture f; MemoryGlobalHotkey recorder;
+  std::string active;
+  f.window.set_recording_hotkey(recorder, {"Command+Shift+3", "Command+Shift+8"}, {}, [&](const auto& shortcut) { active = shortcut; });
+  f.window.reload_and_show();
+  auto* tabs = f.window.findChild<QTabWidget*>("settingsTabs");
+  HDRSHOT_CHECK(tabs && tabs->count() == 5);
+  HDRSHOT_CHECK(tabs->tabText(0) == "通用" && tabs->tabText(1) == "截图" && tabs->tabText(2) == "录屏" && tabs->tabText(3) == "分析" && tabs->tabText(4) == "贴图");
+  tabs->setCurrentIndex(2); QApplication::processEvents();
+  auto* chroma = f.window.findChild<QComboBox*>("recordingChromaCombo");
+  auto* fps = f.window.findChild<QComboBox*>("recordingFrameRateCombo");
+  auto* quality = f.window.findChild<QComboBox*>("recordingQualityCombo");
+  auto* gamut = f.window.findChild<QComboBox*>("recordingSdrGamutCombo");
+  auto* folder = f.window.findChild<QLabel*>("recordingFolderLabel");
+  HDRSHOT_CHECK(chroma && fps && quality && gamut && folder);
+  auto* file_type = f.window.findChild<QLabel*>("recordingFileTypeLabel");
+  HDRSHOT_CHECK(file_type && file_type->text() == "MP4（H.265 硬编码）");
+  HDRSHOT_CHECK(folder->text() == "/Pictures/SeriousShot/Recordings");
+  chroma->setCurrentIndex(chroma->findData(int(RecordingChromaPreference::prefer_444)));
+  fps->setCurrentIndex(fps->findData(120));
+  quality->setCurrentIndex(quality->findData(int(RecordingQuality::high)));
+  gamut->setCurrentIndex(gamut->findData(int(RecordingSdrGamut::display_p3)));
+  HDRSHOT_CHECK(f.store.snapshot.recording_chroma == RecordingChromaPreference::prefer_444);
+  HDRSHOT_CHECK(f.store.snapshot.recording_frame_rate == RecordingFrameRate::fps_120);
+  HDRSHOT_CHECK(f.store.snapshot.recording_quality == RecordingQuality::high);
+  HDRSHOT_CHECK(f.store.snapshot.recording_sdr_gamut == RecordingSdrGamut::display_p3);
+  f.store.fail_next_save = true;
+  quality->setCurrentIndex(quality->findData(int(RecordingQuality::low)));
+  HDRSHOT_CHECK(f.store.snapshot.recording_quality == RecordingQuality::high);
+  HDRSHOT_CHECK(quality->currentData().toInt() == int(RecordingQuality::high));
+  auto* reset = f.window.findChild<QPushButton*>("resetRecordingHotkeyButton");
+  HDRSHOT_CHECK(reset);
+  recorder.fail_next = true; reset->click();
+  HDRSHOT_CHECK(recorder.active().empty() && !f.store.snapshot.recording_hotkey);
+  f.store.fail_next_save = true; reset->click();
+  HDRSHOT_CHECK(recorder.active().empty() && !f.store.snapshot.recording_hotkey);
+  reset->click();
+  HDRSHOT_CHECK(recorder.active() == "Command+Shift+3" && f.store.snapshot.recording_hotkey == "Command+Shift+3");
+  HDRSHOT_CHECK(active == "Command+Shift+3");
+  HDRSHOT_CHECK(f.window.findChildren<QKeySequenceEdit*>("recordingHotkeyEdit").size() == 1);
+}
+
+void recording_hdr_gamut_is_fixed_below_sdr_gamut() {
+  Fixture f;
+  const bool chinese = Fixture::language_runtime->active_language() == UiLanguage::simplified_chinese;
+  f.window.reload_and_show();
+  auto* tabs = f.window.findChild<QTabWidget*>("settingsTabs");
+  HDRSHOT_CHECK(tabs);
+  tabs->setCurrentIndex(2);
+  QApplication::processEvents();
+
+  auto* sdr_gamut = f.window.findChild<QComboBox*>("recordingSdrGamutCombo");
+  auto* hdr_gamut = f.window.findChild<QLabel*>("recordingHdrGamutLabel");
+  auto* file_type = f.window.findChild<QLabel*>("recordingFileTypeLabel");
+  auto* folder = f.window.findChild<QLabel*>("recordingFolderLabel");
+  HDRSHOT_CHECK(sdr_gamut && hdr_gamut && file_type && folder);
+  HDRSHOT_CHECK(hdr_gamut->isVisible() && file_type->isVisible() && folder->isVisible());
+
+  auto* form = qobject_cast<QFormLayout*>(sdr_gamut->parentWidget()->layout());
+  HDRSHOT_CHECK(form);
+  int sdr_row = -1;
+  QFormLayout::ItemRole sdr_role{};
+  form->getWidgetPosition(sdr_gamut, &sdr_row, &sdr_role);
+  HDRSHOT_CHECK(sdr_row >= 0 && sdr_role == QFormLayout::FieldRole);
+  const auto field_at = [form](int row) {
+    const auto* item = form->itemAt(row, QFormLayout::FieldRole);
+    return item ? item->widget() : nullptr;
+  };
+  HDRSHOT_CHECK(field_at(sdr_row + 1) == hdr_gamut);
+  HDRSHOT_CHECK(field_at(sdr_row + 2) == file_type);
+  HDRSHOT_CHECK(field_at(sdr_row + 3) == folder);
+  auto* label = qobject_cast<QLabel*>(form->labelForField(hdr_gamut));
+  HDRSHOT_CHECK(label && label->text() == (chinese ? QStringLiteral("HDR 色域") : QStringLiteral("HDR gamut")));
+  HDRSHOT_CHECK(hdr_gamut->x() == file_type->x());
+  HDRSHOT_CHECK(hdr_gamut->text() == "BT.2020");
+  HDRSHOT_CHECK(hdr_gamut->textInteractionFlags() == Qt::NoTextInteraction);
+  HDRSHOT_CHECK(hdr_gamut->focusPolicy() == Qt::NoFocus);
+  HDRSHOT_CHECK(file_type->text() == (chinese ? QStringLiteral("MP4（H.265 硬编码）")
+                                             : QStringLiteral("MP4 (H.265 hardware encoding)")));
+  HDRSHOT_CHECK(folder->text() == "/Pictures/SeriousShot/Recordings");
+  HDRSHOT_CHECK(sdr_gamut->count() == 2 && sdr_gamut->currentText() == "BT.709");
+  HDRSHOT_CHECK(f.store.save_attempts == 0);
+
+  for (const auto gamut : {RecordingSdrGamut::display_p3, RecordingSdrGamut::bt709}) {
+    const int index = sdr_gamut->findData(int(gamut));
+    HDRSHOT_CHECK(index >= 0 && index != sdr_gamut->currentIndex());
+    const int saves_before = f.store.save_attempts;
+    sdr_gamut->setCurrentIndex(index);
+    HDRSHOT_CHECK(f.store.snapshot.recording_sdr_gamut == gamut);
+    HDRSHOT_CHECK(f.store.save_attempts == saves_before + 1);
+    HDRSHOT_CHECK(hdr_gamut->text() == "BT.2020");
+
+    f.window.close();
+    f.window.reload_and_show();
+    tabs->setCurrentIndex(2);
+    QApplication::processEvents();
+    HDRSHOT_CHECK(sdr_gamut->currentData().toInt() == int(gamut));
+    HDRSHOT_CHECK(hdr_gamut->isVisible() && hdr_gamut->text() == "BT.2020");
+    HDRSHOT_CHECK(f.store.save_attempts == saves_before + 1);
   }
 }
 
@@ -491,12 +628,13 @@ void general_rows_are_wide_aligned_and_folder_actions_are_explicit() {
   HDRSHOT_CHECK(fixture.window.windowTitle() == QStringLiteral("SeriousShot 设置"));
   const auto title_x = title->mapTo(&fixture.window, QPoint{}).x();
   HDRSHOT_CHECK(general_label->mapTo(&fixture.window, QPoint{}).x() >= title_x);
-  HDRSHOT_CHECK(fixed_label->mapTo(&fixture.window, QPoint{}).x() ==
-      general_label->mapTo(&fixture.window, QPoint{}).x());
+  HDRSHOT_CHECK(tabs->widget(0)->isAncestorOf(general_container));
+  HDRSHOT_CHECK(tabs->widget(1)->isAncestorOf(fixed_container));
   HDRSHOT_CHECK(general_label->font().pointSizeF() == fixture.window.font().pointSizeF());
   HDRSHOT_CHECK(fixed_label->font().pointSizeF() == fixture.window.font().pointSizeF());
   HDRSHOT_CHECK(general_label->geometry().bottom() < general_container->geometry().top());
   HDRSHOT_CHECK(fixed_label->geometry().bottom() < fixed_container->geometry().top());
+  tabs->setCurrentIndex(1); QApplication::processEvents();
   HDRSHOT_CHECK(hotkey->width() >= 160);
   HDRSHOT_CHECK(folder->width() >= 160);
   HDRSHOT_CHECK(
@@ -507,10 +645,7 @@ void general_rows_are_wide_aligned_and_folder_actions_are_explicit() {
       choose->mapTo(&fixture.window, QPoint{}).x());
   HDRSHOT_CHECK(customize->width() == choose->width());
   HDRSHOT_CHECK(reset->width() == open->width());
-  HDRSHOT_CHECK(customize->mapTo(&fixture.window, QPoint{}).x() ==
-                choose->mapTo(&fixture.window, QPoint{}).x());
-  HDRSHOT_CHECK(reset->mapTo(&fixture.window, QPoint{}).x() ==
-                open->mapTo(&fixture.window, QPoint{}).x());
+
   HDRSHOT_CHECK(format->currentText() ==
                 QStringLiteral("PNG（SDR：Display P3 ICC；HDR：Display P3 PQ）"));
   HDRSHOT_CHECK(diffuse_white->currentText() == QStringLiteral("203 nit"));
@@ -765,6 +900,7 @@ void save_format_switches_only_the_relevant_quality_rows() {
   SettingsSnapshot applied = fixture.store.snapshot;
   fixture.window.set_applied([&](const SettingsSnapshot& snapshot) { applied = snapshot; });
   fixture.window.reload_and_show();
+  fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
   QApplication::processEvents();
   QApplication::processEvents();
   auto* format = fixture.window.findChild<QComboBox*>(QStringLiteral("saveFormatCombo"));
@@ -779,8 +915,8 @@ void save_format_switches_only_the_relevant_quality_rows() {
       quality != nullptr);
   const auto png_position = format->mapTo(&fixture.window, QPoint{});
   const auto png_width = format->width();
-  const auto png_viewport_width = fixture.window.findChild<QScrollArea*>("generalSettingsScrollArea")->viewport()->width();
-  auto* format_scroll = fixture.window.findChild<QScrollArea*>("generalSettingsScrollArea");
+  const auto png_viewport_width = fixture.window.findChild<QScrollArea*>("screenshotSettingsScrollArea")->viewport()->width();
+  auto* format_scroll = fixture.window.findChild<QScrollArea*>("screenshotSettingsScrollArea");
 
   format->setCurrentIndex(format->findData(
       static_cast<int>(SaveFormat::ultra_hdr_jpeg)));
@@ -821,6 +957,7 @@ void general_sections_scroll_together_without_overlap() {
   Fixture fixture;
   fixture.window.setMinimumHeight(480);
   fixture.window.reload_and_show();
+  fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
   for (int height : {770, 730, 480}) {
     fixture.window.resize(860, height);
     HDRSHOT_CHECK(fixture.window.height()==height);
@@ -832,9 +969,9 @@ void general_sections_scroll_together_without_overlap() {
       for (bool show_status : {true, false}) {
         status->setVisible(show_status);
         for (int i=0; i<6; ++i) QApplication::processEvents();
-        auto* scroll=fixture.window.findChild<QScrollArea*>("generalSettingsScrollArea");
+        auto* scroll=fixture.window.findChild<QScrollArea*>("screenshotSettingsScrollArea");
         HDRSHOT_CHECK(scroll);
-        auto* general=fixture.window.findChild<QGroupBox*>("generalSettingsContainer");
+        auto* general=fixture.window.findChild<QGroupBox*>("screenshotSettingsContainer");
         auto* fixed=fixture.window.findChild<QGroupBox*>("fixedOperationsContainer");
         auto* label=fixture.window.findChild<QLabel*>("fixedOperationsSectionLabel");
         auto* content=scroll->widget();
@@ -959,7 +1096,7 @@ void pinned_tab_does_not_fill_the_shared_tab_background() {
   f.window.reload_and_show();
   auto* tabs = f.window.findChild<QTabWidget*>("settingsTabs");
   HDRSHOT_CHECK(tabs);
-  tabs->setCurrentIndex(2);
+  tabs->setCurrentIndex(4);
   QApplication::processEvents();
   for (const auto* name : {"generalSettingsScrollArea", "analysisSettingsScrollArea",
                            "pinnedScreenshotSettingsScrollArea"}) {
@@ -995,7 +1132,7 @@ void pinned_tab_native_parent_background_matches_general() {
                                     qRound(point.y() * image.devicePixelRatio())));
     };
     const auto general = background(0, "generalSettingsScrollArea");
-    const auto pinned = background(2, "pinnedScreenshotSettingsScrollArea");
+    const auto pinned = background(4, "pinnedScreenshotSettingsScrollArea");
     std::printf("native settings blank background scheme=%s general=%s pinned=%s\n",
         scheme == Qt::ColorScheme::Light ? "light" : "dark",
         general.name().toUtf8().constData(), pinned.name().toUtf8().constData());
@@ -1009,8 +1146,8 @@ void pinned_tab_copy_and_minimum_layout_match_defaults_contract() {
   Fixture f;
   f.window.reload_and_show();
   auto* tabs = f.window.findChild<QTabWidget*>("settingsTabs");
-  HDRSHOT_CHECK(tabs && tabs->tabText(2) == QStringLiteral("贴图"));
-  tabs->setCurrentIndex(2);
+  HDRSHOT_CHECK(tabs && tabs->tabText(4) == QStringLiteral("贴图"));
+  tabs->setCurrentIndex(4);
   auto* title = f.window.findChild<QLabel*>("pinnedScreenshotSectionTitle");
   auto* group = f.window.findChild<QGroupBox*>("pinnedScreenshotSettingsContainer");
   auto* topmost = f.window.findChild<QCheckBox*>("pinnedScreenshotAlwaysOnTopCheckBox");
@@ -1055,8 +1192,8 @@ void pinned_tab_persists_future_defaults_and_rolls_back_both_controls() {
   f.window.reload_and_show();
   QApplication::processEvents();
   auto* tabs = f.window.findChild<QTabWidget*>("settingsTabs");
-  HDRSHOT_CHECK(tabs && tabs->count() == 3 && tabs->tabText(2) == "贴图");
-  tabs->setCurrentIndex(2);
+  HDRSHOT_CHECK(tabs && tabs->count() == 5 && tabs->tabText(4) == "贴图");
+  tabs->setCurrentIndex(4);
   f.window.resize(f.window.minimumSize());
   QApplication::processEvents();
   auto* topmost = f.window.findChild<QCheckBox*>("pinnedScreenshotAlwaysOnTopCheckBox");
@@ -1100,8 +1237,8 @@ void analysis_tab_defaults_are_shared_independent_and_rollback_immediately() {
   Fixture f;
   f.window.reload_and_show(); QApplication::processEvents();
   auto* tabs=f.window.findChild<QTabWidget*>("settingsTabs");
-  HDRSHOT_CHECK(tabs && tabs->count()==3 && tabs->tabText(0)=="通用" && tabs->tabText(1)=="分析" && tabs->tabText(2)=="贴图");
-  tabs->setCurrentIndex(1); QApplication::processEvents();
+  HDRSHOT_CHECK(tabs && tabs->count()==5 && tabs->tabText(0)=="通用" && tabs->tabText(3)=="分析" && tabs->tabText(4)=="贴图");
+  tabs->setCurrentIndex(3); QApplication::processEvents();
   for(const auto* name : {"analysisHdrSpaceCombo","analysisSdrSpaceCombo","analysisWhiteCombo","analysisBlurCombo","analysisSampleCombo","magnifierZoomCombo"})
     HDRSHOT_CHECK(f.window.findChildren<QComboBox*>(name).size()==1);
   auto* enabled=f.window.findChild<QCheckBox*>("magnifierEnabledCheck");
@@ -1161,7 +1298,7 @@ void analysis_tab_defaults_are_shared_independent_and_rollback_immediately() {
 void reading_selector_blank_area_opens_menu_and_chips_stay_independent() {
   Fixture fixture;
   fixture.window.reload_and_show();
-  fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
+  fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(3);
   QApplication::processEvents();
   const auto press = [](QWidget* widget, QPoint point) {
     const auto global = widget->mapToGlobal(point);
@@ -1509,6 +1646,7 @@ int main(int argc, char** argv) {
   Fixture::language_runtime = &language_runtime;
   if (english_regression) {
     return hdrshot::test::run({
+        {"English recording settings show fixed BT.2020 below SDR gamut", recording_hdr_gamut_is_fixed_below_sdr_gamut},
         {"language buttons keep complete labels and stable state geometry", language_buttons_keep_complete_labels_and_stable_insets_across_states},
         {"restart confirmation uses target language and safe queued callback", language_restart_confirmation_is_queued_targeted_and_recoverable},
         {"partial restart catalog disables action with resource error", incomplete_restart_catalog_disables_action_and_explains_resource_error},
@@ -1558,11 +1696,11 @@ int main(int argc, char** argv) {
     fixture.window.reload_and_show();
     QApplication::processEvents();
     if (qEnvironmentVariableIsSet("HDRSHOT_SETTINGS_PINNED")) {
-      fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(2);
+      fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(4);
       QApplication::processEvents();
     }
     if (qEnvironmentVariableIsSet("HDRSHOT_SETTINGS_ANALYSIS")) {
-      fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
+      fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(3);
       QApplication::processEvents();
     }
     if(qEnvironmentVariableIsSet("HDRSHOT_SETTINGS_ALL_READINGS")){
@@ -1683,6 +1821,9 @@ int main(int argc, char** argv) {
       {"detailed log checkbox autosaves and restores on error", detailed_logging_applies_and_rolls_back_on_failure},
       {"fresh settings opens with either legacy flag and close stays closed", fresh_settings_window_ignores_legacy_presentation_flag_and_close_stays_closed},
       {"settings opens through injected platform activation", every_settings_open_uses_injected_window_activation},
+      {"recording shortcut migration preserves capture", recording_hotkey_migrates_without_displacing_capture},
+      {"recording tabs, field persistence and unbound hotkey recovery", recording_settings_tabs_preferences_and_hotkey_recovery},
+      {"Chinese recording settings show fixed BT.2020 below SDR gamut", recording_hdr_gamut_is_fixed_below_sdr_gamut},
       {"settings reset button applies default", reset_button_restores_default_and_applies_immediately},
       {"hotkey editor requires explicit active focus", editor_records_only_after_explicit_click_focus_and_drops_focus_on_deactivate},
       {"custom button gates hotkey recording", custom_button_is_the_only_entry_to_recording_and_command_round_trips},

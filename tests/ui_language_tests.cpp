@@ -86,6 +86,18 @@ void missing_chinese_catalog_falls_back_wholly_to_english() {
   HDRSHOT_CHECK(runtime.restart_hint(zh) == "Language resources unavailable.");
 }
 
+void recording_range_labels_pair_primaries_and_transfer() {
+  QtUiLanguageRuntime runtime;
+  const auto initialized = runtime.initialize(app(), en, [] { return en; });
+  HDRSHOT_CHECK(initialized && !initialized.value().catalog_error);
+  for (const auto language : {en, zh}) {
+    HDRSHOT_CHECK(runtime.text(language, "recording.hdr") == QStringLiteral("HDR · BT.2020-PQ"));
+    const auto sdr = language == zh ? QStringLiteral("SDR（裁切）· ") : QStringLiteral("SDR (clipped) · ");
+    HDRSHOT_CHECK(runtime.text(language, "recording.sdr_p3") == sdr + QStringLiteral("P3-sRGB"));
+    HDRSHOT_CHECK(runtime.text(language, "recording.sdr_709") == sdr + QStringLiteral("BT.709-sRGB"));
+  }
+}
+
 void missing_english_catalog_refuses_startup() {
   hdrshot::UiLanguageCatalogPaths paths;
   paths.english = QStringLiteral(":/missing-ui-catalog/en.qm");
@@ -104,6 +116,7 @@ int main(int argc, char** argv) {
       {"native language tags and Windows LANGIDs ignore region-only lookalikes", native_language_mapping},
       {"explicit preference bypasses native detection and stays fixed", explicit_preference_bypasses_detector_and_stays_fixed},
       {"automatic Chinese installs application and Qt Chinese resources", automatic_chinese_installs_chinese_and_qt_standard_catalog},
+      {"recording range labels pair primaries and transfer in both languages", recording_range_labels_pair_primaries_and_transfer},
       {"missing Chinese resources fall back wholly to English", missing_chinese_catalog_falls_back_wholly_to_english},
       {"missing English resources refuse startup", missing_english_catalog_refuses_startup},
   });

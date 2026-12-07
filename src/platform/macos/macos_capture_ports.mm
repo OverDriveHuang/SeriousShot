@@ -201,6 +201,7 @@ struct MacCapturePort::State {
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
   };
   mutable std::mutex mutex; bool shutdown{}; std::shared_ptr<Batch> active;
+  HotkeyClock::time_point released_at{};
   void release_if_drained(const std::shared_ptr<Batch>& batch) {
     bool drained{};
     { std::lock_guard lock(batch->mutex);
@@ -208,7 +209,13 @@ struct MacCapturePort::State {
         return screen.drained && screen.task_returned;
       });
     }
-    if (drained) { std::lock_guard lock(mutex); if (active == batch) active.reset(); }
+    if (drained) {
+      std::lock_guard lock(mutex);
+      if (active == batch) {
+        active.reset();
+        released_at = HotkeyClock::now();
+      }
+    }
   }
 };
 MacCapturePort::MacCapturePort(std::shared_ptr<DiagnosticsPort> diagnostics,
@@ -219,7 +226,10 @@ MacCapturePort::MacCapturePort(std::shared_ptr<DiagnosticsPort> diagnostics,
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ task(); });
       }}), diagnostics_(std::move(diagnostics)) {}
 MacCapturePort::~MacCapturePort() { shutdown(); }
-bool MacCapturePort::busy() const { std::lock_guard lock(state_->mutex); return bool(state_->active); }
+bool MacCapturePort::busy(std::optional<HotkeyClock::time_point> pressed) const {
+  std::lock_guard lock(state_->mutex);
+  return state_->active || (pressed && *pressed < state_->released_at);
+}
 void MacCapturePort::shutdown() {
   std::shared_ptr<State::Batch> batch;
   { std::lock_guard lock(state_->mutex); state_->shutdown = true; batch = state_->active; }

@@ -7,7 +7,7 @@
 #include <optional>
 
 namespace hdrshot {
-enum class MacWindowRole { selectable, blocker, ignored };
+enum class MacWindowRole { selectable, blocker, ignored, notification_center_surface };
 // Platform policy: identities are not localized display names or window titles.
 [[nodiscard]] MacWindowRole classify_mac_window(
     std::string_view bundle_identifier, std::string_view executable_path, std::int32_t layer);

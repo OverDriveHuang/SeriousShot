@@ -310,11 +310,7 @@ class QtOverlayHost final : public QWidget {
 
     magnifier_panel_=new CaptureMagnifierPanel(editor_);
     capture_active_ = true;
-    show();
-    window_->configure(*this, true);
-    raise();
-    activateWindow();
-    setFocus();
+    window_->show_for_input(*this);
     editor_->show();
     editor_->raise();
     editor_->setFocus();
@@ -340,7 +336,8 @@ class QtOverlayHost final : public QWidget {
       hide_magnifier();
     if (!capture_active_ || !isVisible() || system_dialog_active_)
       return QWidget::eventFilter(watched, event);
-    if (watched == qApp && event->type() == QEvent::ApplicationDeactivate) {
+    if (watched == qApp && event->type() == QEvent::ApplicationDeactivate &&
+        !window_->observes_native_input_loss()) {
       input_interrupted();
       return false;
     }
