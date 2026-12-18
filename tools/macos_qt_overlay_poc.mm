@@ -347,10 +347,28 @@ class MacApplicationShell final {
     recording_port_ = hdrshot::make_macos_recording_port(*file_store_, &recording_exclusions_);
     recording_ = std::make_unique<hdrshot::RecordingOverlay>(*recording_port_, save_feedback_,
         [this](const hdrshot::RecordingFailure& failure) {
-          hdrshot::record_diagnostic_failure(diagnostics_.get(), "recording", failure.error);
+          // Detailed mode already has one validated result with its attempt,
+          // including the distinction between a saved prefix and a failure.
+          if (!diagnostics_->detailed_logging())
+            hdrshot::record_diagnostic_failure(diagnostics_.get(), "recording", failure.error);
           if (tray_) tray_->showMessage(QStringLiteral("SeriousShot"),
               hdrshot::recording_failure_message(failure), QSystemTrayIcon::Warning);
         }, &recording_activation_, hdrshot::RecordingHotkeyClockSample::now, &recording_windows_);
+    recording_->set_diagnostics(diagnostics_.get());
+    recording_->set_range_confirmed_handler([this](hdrshot::RecordingRange range) {
+      hdrshot::SettingsPatch patch;
+      patch.recording_range = range;
+      const auto saved = settings_store_->save(patch);
+      if (!saved) {
+        hdrshot::record_diagnostic_failure(diagnostics_.get(), "recording.range", saved.error());
+        if (tray_) tray_->showMessage(QStringLiteral("SeriousShot"),
+            qtTrId("settings.recording.save_failed").arg(QString::fromStdString(hdrshot::to_string(saved.error().code))),
+            QSystemTrayIcon::Warning);
+        return;
+      }
+      settings_.recording_range = range;
+      settings_.revision = saved.value().revision;
+    });
     recording_hotkey_.set_timestamped_handler([this](double event_time) {
       const auto press = hdrshot::mac_hotkey_press_time(event_time);
       if (!press || !recording_trigger_allowed(*press)) return;
@@ -427,8 +445,8 @@ class MacApplicationShell final {
           {static_cast<double>(bounds.x()), static_cast<double>(bounds.y()),
            static_cast<double>(bounds.width()), static_cast<double>(bounds.height())},
           native.backingScaleFactor,
-          capture_size, native.maximumExtendedDynamicRangeColorComponentValue > 1.0
-              ? hdrshot::DisplayDynamicRange::hdr : hdrshot::DisplayDynamicRange::sdr}, 0, mode_size,
+          capture_size, hdrshot::RecordingScreen::range_from_current_edr(
+              native.maximumExtendedDynamicRangeColorComponentValue)}, 0, mode_size,
           hdrshot::LogicalRect{quartz_bounds.origin.x, quartz_bounds.origin.y,
                               quartz_bounds.size.width, quartz_bounds.size.height}});
     }
@@ -632,6 +650,7 @@ class MacApplicationShell final {
         settings_ = settings;
         recording_->apply_settings(settings_);
         diagnostics_->set_detailed_logging(settings_.detailed_logging);
+        if (recording_) recording_->set_diagnostics(diagnostics_.get());
         if (capture_) capture_->diagnostic_snapshot();
         if (catalog_) catalog_->diagnostic_snapshot();
         record_runtime_environment();

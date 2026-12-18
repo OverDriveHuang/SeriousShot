@@ -5,6 +5,7 @@
 #include "platform/windows/windows_source_display_binding.hpp"
 #include "platform/windows/windows_pinned_decoration.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
+#include "ui/qt/pinned_screenshot_preview.hpp"
 #include <QApplication>
 #include <QPointer>
 #include <QWindow>
@@ -72,6 +73,12 @@ Result<bool,Error> attach(PinnedScreenshotWindow &window,
   // Standalone hosts/tests may omit the application service. Creation belongs
   // to this UI attachment, never the background image preparation thread.
   if (!displays) displays = std::make_shared<WindowsDisplayStateService>(nullptr,diagnostics);
+  window.preview()->thumbnail_pixel_size = [](std::uintptr_t surface) {
+    RECT client{};
+    if (!GetClientRect(reinterpret_cast<HWND>(surface), &client))
+      return QSize{};
+    return QSize(int(client.right - client.left), int(client.bottom - client.top));
+  };
   const QPointer<PinnedScreenshotWindow> guard(&window);
   return bind_windows_source_display(window,*window.source_view()->presentation_surface(),
       std::move(presenter),std::move(displays),

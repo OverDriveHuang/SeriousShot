@@ -225,9 +225,14 @@ Result<EncodedSnapshotReceipt, Error> encode_snapshot_to_sink(
   }
   const RangeProbeOptimization optimization{
       frame.value().display_dynamic_range == DisplayDynamicRange::sdr};
-  auto range_fit = range_probe != nullptr
-      ? range_probe->probe(frame.value(), pixel_plan.value(), optimization)
-      : SourceRangeProbe::probe(frame.value(), pixel_plan.value(), optimization);
+  std::optional<RangeProbeReadback> readback;
+  auto range_fit = [&]() {
+    if (!range_probe)
+      return SourceRangeProbe::probe(frame.value(), pixel_plan.value(), optimization);
+    if (!pixel_processor)
+      return range_probe->probe(frame.value(), pixel_plan.value(), optimization);
+    return range_probe->probe_with_readback(frame.value(), pixel_plan.value(), optimization, readback);
+  }();
   if (!range_fit) {
     return Result<EncodedSnapshotReceipt, Error>::failure(range_fit.error());
   }
@@ -250,9 +255,15 @@ Result<EncodedSnapshotReceipt, Error> encode_snapshot_to_sink(
   LuminanceClipManifest luminance_clip{};
   std::optional<ExportPixelProcessResult> processed;
   if (pixel_processor != nullptr) {
+    if (readback && !readback->matches(frame.value()))
+      return Result<EncodedSnapshotReceipt, Error>::failure({
+          ErrorCode::state_inconsistent, "ExportWorkflow", Retryability::never,
+          {{"reason", "mismatched_range_readback"}}});
+    const auto input = readback ? FrameCropper::view(readback->frame) : frame.value();
     auto result = pixel_processor->process(ExportPixelProcessRequest{
-        &frame.value(), &pixel_plan.value(), output_plan.value(),
+        &input, &pixel_plan.value(), output_plan.value(),
         snapshot.pq_diffuse_white, snapshot.hdr_pq_precision});
+    readback.reset(); // Release the ROI before compression.
     if (!result) {
       return Result<EncodedSnapshotReceipt, Error>::failure(result.error());
     }

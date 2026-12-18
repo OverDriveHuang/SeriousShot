@@ -150,6 +150,103 @@ struct Fixture {
   }
 };
 
+void history_actions_follow_document(bool keyboard) {
+  const auto invoke = [keyboard](Fixture& fixture, bool undo) {
+    if (keyboard) {
+      QKeyEvent key(QEvent::KeyPress, undo ? Qt::Key_Z : Qt::Key_Y, Qt::ControlModifier);
+      QApplication::sendEvent(&fixture.widget, &key);
+      HDRSHOT_CHECK(key.isAccepted());
+    } else {
+      fixture.button(undo ? "actionUndo" : "actionRedo")->click();
+    }
+  };
+  int unexpected_status = 0;
+  int interrupted = 0;
+  int changed = 0;
+  int wrong_enabled = 0;
+  int unavailable = 0;
+  const auto check_state = [&](Fixture& fixture, bool undo, bool redo) {
+    auto& widget = fixture.widget;
+    const auto before = widget.annotations();
+    const auto plan = widget.annotation_render_plan();
+    HDRSHOT_CHECK(before.undo_available == undo && before.redo_available == redo);
+    HDRSHOT_CHECK(plan && plan->source_document_revision == before.revision);
+    HDRSHOT_CHECK(plan->ordered_layers.size() == before.objects.size());
+    auto* status = widget.findChild<QLabel*>("exportStatus");
+    HDRSHOT_CHECK(status);
+    for (bool is_undo : {true, false}) {
+      const bool available = is_undo ? undo : redo;
+      wrong_enabled += fixture.button(is_undo ? "actionUndo" : "actionRedo")->isEnabled() != available;
+      if (available) continue;
+      ++unavailable;
+      const auto epoch = widget.annotation_preview_epoch();
+      invoke(fixture, is_undo);
+      interrupted += epoch != widget.annotation_preview_epoch();
+      changed += widget.annotations() != before || widget.annotation_render_plan() != plan;
+      unexpected_status += status->isVisible();
+      status->hide();
+    }
+  };
+  {
+    Fixture fixture;
+    auto& widget = fixture.widget;
+    const auto step = [&](bool undo) {
+      const auto revision = widget.annotations().revision;
+      invoke(fixture, undo);
+      HDRSHOT_CHECK(widget.annotations().revision == revision + 1);
+      HDRSHOT_CHECK(!widget.findChild<QLabel*>("exportStatus")->isVisible());
+    };
+    check_state(fixture, false, false);
+    fixture.button("toolRectangle")->click();
+    send_drag(widget, {100, 100}, {300, 200});
+    const auto original = widget.annotations().objects;
+    HDRSHOT_CHECK(original.size() == 1 && widget.annotations().selected_object_id);
+    check_state(fixture, true, false);
+    fixture.button("toolSelect")->click();
+    send_drag(widget, {600, 300}, {600, 300});
+    HDRSHOT_CHECK(!widget.annotations().selected_object_id);
+    check_state(fixture, true, false);
+    step(true);
+    HDRSHOT_CHECK(widget.annotations().objects.empty());
+    check_state(fixture, false, true);
+    step(false);
+    HDRSHOT_CHECK(widget.annotations().objects == original);
+    check_state(fixture, true, false);
+    step(true);
+    fixture.button("toolEllipse")->click();
+    send_drag(widget, {310, 200}, {510, 300});
+    HDRSHOT_CHECK(widget.annotations().objects.size() == 1);
+    HDRSHOT_CHECK(widget.annotations().objects.front().kind == AnnotationKind::ellipse);
+    check_state(fixture, true, false);
+  }
+  Fixture reopened;
+  check_state(reopened, false, false);
+  std::cout << "history input=" << (keyboard ? "key" : "button")
+            << " unavailable=" << unavailable << " interrupted=" << interrupted
+            << " changed=" << changed << " unexpected_status=" << unexpected_status
+            << " wrong_enabled=" << wrong_enabled << '\n';
+  HDRSHOT_CHECK(unavailable == 9);
+  HDRSHOT_CHECK(unexpected_status == 0 && interrupted == 0 && changed == 0 && wrong_enabled == 0);
+}
+
+void text_undo_stays_in_editor() {
+  Fixture fixture;
+  fixture.button("toolRectangle")->click();
+  send_drag(fixture.widget, {100, 100}, {300, 200});
+  fixture.button("toolText")->click();
+  send_drag(fixture.widget, {400, 300}, {650, 380});
+  auto* input = fixture.widget.findChild<QLineEdit*>("annotationTextEditor");
+  HDRSHOT_CHECK(input);
+  const auto before = fixture.widget.annotations();
+  HDRSHOT_CHECK(before.undo_available);
+  input->insert("text");
+  HDRSHOT_CHECK(input->isUndoAvailable());
+  QKeyEvent undo(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier);
+  QApplication::sendEvent(input, &undo);
+  HDRSHOT_CHECK(input->text().isEmpty() && input->isRedoAvailable());
+  HDRSHOT_CHECK(fixture.widget.annotations() == before);
+}
+
 void brush_preserves_all_events_and_final_double_coordinates() {
   Fixture fixture;
   fixture.widget.set_annotation_preview_coalescing(true);
@@ -275,7 +372,7 @@ void brush_actions_and_interruptions() {
     fixture.button(action)->click();
     HDRSHOT_CHECK(calls == 1);
   }
-  for (int interruption = 0; interruption < 5; ++interruption) {
+  for (int interruption = 0; interruption < 8; ++interruption) {
     Fixture fixture;
     fixture.widget.set_annotation_preview_coalescing(true);
     fixture.button("toolBrush")->click();
@@ -286,9 +383,16 @@ void brush_actions_and_interruptions() {
     QApplication::sendEvent(&fixture.widget, &press);
     QApplication::sendEvent(&fixture.widget, &move);
     const auto epoch = fixture.widget.annotation_preview_epoch();
+    const auto before = fixture.widget.annotations();
     if (interruption == 0)
       fixture.button("actionUndo")->click();
-    else if (interruption == 1)
+    else if (interruption == 5)
+      fixture.button("actionRedo")->click();
+    else if (interruption >= 6) {
+      QKeyEvent event(QEvent::KeyPress, interruption == 6 ? Qt::Key_Z : Qt::Key_Y,
+                      Qt::ControlModifier);
+      QApplication::sendEvent(&fixture.widget, &event);
+    } else if (interruption == 1)
       fixture.button("toolLine")->click();
     else {
       QEvent event(interruption == 2   ? QEvent::WindowDeactivate
@@ -299,6 +403,35 @@ void brush_actions_and_interruptions() {
     QApplication::processEvents();
     HDRSHOT_CHECK(fixture.widget.annotations().objects.empty());
     HDRSHOT_CHECK(fixture.widget.annotation_preview_epoch() > epoch);
+    HDRSHOT_CHECK(fixture.widget.annotations() == before);
+    HDRSHOT_CHECK(!fixture.button("actionUndo")->isEnabled());
+    HDRSHOT_CHECK(!fixture.button("actionRedo")->isEnabled());
+    HDRSHOT_CHECK(!fixture.widget.findChild<QLabel*>("exportStatus")->isVisible());
+  }
+}
+
+void active_brush_also_steps_committed_history() {
+  Fixture fixture;
+  auto& widget = fixture.widget;
+  fixture.button("toolBrush")->click();
+  send_drag(widget, {100, 100}, {180, 140});
+  const auto original = widget.annotations().objects;
+  HDRSHOT_CHECK(original.size() == 1);
+  HDRSHOT_CHECK(!fixture.button("actionRedo")->isEnabled());
+  for (bool undo : {true, false}) {
+    QMouseEvent press(QEvent::MouseButtonPress, {200, 200}, {200, 200},
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&widget, &press);
+    const auto revision = widget.annotations().revision;
+    fixture.button(undo ? "actionUndo" : "actionRedo")->click();
+    HDRSHOT_CHECK(widget.annotations().revision == revision + 1);
+    if (undo)
+      HDRSHOT_CHECK(widget.annotations().objects.empty());
+    else
+      HDRSHOT_CHECK(widget.annotations().objects == original);
+    HDRSHOT_CHECK(fixture.button("actionUndo")->isEnabled() == !undo);
+    HDRSHOT_CHECK(fixture.button("actionRedo")->isEnabled() == undo);
+    HDRSHOT_CHECK(!widget.findChild<QLabel*>("exportStatus")->isVisible());
   }
 }
 
@@ -415,6 +548,7 @@ void explicit_completion_commits_text_and_failure_preserves_input() {
     fixture.text_rasterizer.fail = true;
     fixture.button(action)->click();
     HDRSHOT_CHECK(completions == 0);
+    HDRSHOT_CHECK(fixture.widget.findChild<QLabel*>("exportStatus")->isVisible());
     HDRSHOT_CHECK(fixture.widget.annotations().objects.empty());
     HDRSHOT_CHECK(input->text() == "new text");
     fixture.text_rasterizer.fail = false;
@@ -1301,6 +1435,59 @@ void leaving_candidate_clears_preview_without_touching_selection() {
   QApplication::sendEvent(&fixture.widget, &enter);
   HDRSHOT_CHECK(!fixture.widget.initial_highlight().rect.empty());
 }
+void history_keys_cancel_annotation_drags() {
+  int unintended_commits = 0;
+  for (bool undo : {true, false}) {
+    for (const auto* tool : {"toolRectangle", "toolLine", "toolSelect"}) {
+      std::shared_ptr<const AnnotationRenderPlan> latest;
+      Fixture fixture;
+      auto& widget = fixture.widget;
+      const bool transform = std::string_view(tool) == "toolSelect";
+      if (transform) {
+        fixture.button("toolRectangle")->click();
+        send_drag(widget, {100, 100}, {300, 200});
+      }
+      fixture.button(tool)->click();
+      widget.setFocus();
+      widget.set_clean_content_presented(true);
+      widget.set_annotation_preview_coalescing(true);
+      widget.set_preview_changed([&](const auto&, const auto&, auto plan) {
+        latest = std::move(plan);
+      });
+      const auto before = widget.annotations();
+      auto *remove = fixture.button("deleteSelectedAnnotation");
+      const auto original_position = remove->pos();
+      const auto plan = widget.annotation_render_plan();
+      send_button(widget, QEvent::MouseButtonPress, {100, 100});
+      QMouseEvent move(QEvent::MouseMove, {150, 135}, {150, 135},
+                       Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(&widget, &move);
+      QApplication::processEvents();
+      HDRSHOT_CHECK(latest && latest != plan);
+      HDRSHOT_CHECK(widget.annotations() == before);
+      HDRSHOT_CHECK(fixture.button("actionUndo")->isEnabled() == transform);
+      HDRSHOT_CHECK(!fixture.button("actionRedo")->isEnabled());
+      QKeyEvent key(QEvent::KeyPress, undo ? Qt::Key_Z : Qt::Key_Y, Qt::ControlModifier);
+      QApplication::sendEvent(&widget, &key);
+      HDRSHOT_CHECK(key.isAccepted());
+      send_button(widget, QEvent::MouseButtonRelease, {170, 155});
+      QApplication::processEvents();
+      HDRSHOT_CHECK(!widget.findChild<QLabel*>("exportStatus")->isVisible());
+      HDRSHOT_CHECK(latest == widget.annotation_render_plan());
+      if (transform && undo) {
+        HDRSHOT_CHECK(widget.annotations().revision == before.revision + 1);
+        HDRSHOT_CHECK(widget.annotations().objects.empty() && widget.annotations().redo_available);
+      } else {
+        unintended_commits += widget.annotations() != before || latest != plan;
+        if (transform)
+          HDRSHOT_CHECK(remove->isVisible() && remove->pos() == original_position);
+      }
+    }
+  }
+  std::cout << "history interrupted_drags=6 unintended_commits=" << unintended_commits << '\n';
+  HDRSHOT_CHECK(unintended_commits == 0);
+}
+
 void annotation_moves_coalesce_and_release_keeps_final_coordinate() {
   TestInputPlatformAdapter input;
   SolidTextRasterizer text;
@@ -1358,8 +1545,11 @@ void trial_brush_cursor_area_and_cleanup() {
   auto* line = widget.findChild<QToolButton*>("toolLine");
   brush->click();
   send_move(widget, {650, 200});
-  const auto clear = widget.grab().toImage().copy(180, 180, 40, 40);
-  const auto erased = [&] { return widget.grab().toImage().copy(180, 180, 40, 40) == clear; };
+  // Keep the original 40 DIP sample centered on the 200 DIP pointer.
+  // QImage::copy addresses physical pixels, unlike QWidget::grab(QRect).
+  const auto cursor_area = [&] { return widget.grab(QRect(180, 180, 40, 40)).toImage(); };
+  const auto clear = cursor_area();
+  const auto erased = [&] { return cursor_area() == clear; };
   send_move(widget, {200, 200});
   HDRSHOT_CHECK(widget.cursor().shape() == Qt::CrossCursor);
   HDRSHOT_CHECK(!erased());
@@ -1690,6 +1880,9 @@ int main(int argc, char** argv) {
   }
   return hdrshot::test::run({
       {"approved closed picker paint and state recovery", closed_picker_approved_paint_and_state_recovery},
+      {"history toolbar follows document", [] { history_actions_follow_document(false); }},
+      {"history keys follow document", [] { history_actions_follow_document(true); }},
+      {"text undo stays in editor", text_undo_stays_in_editor},
       {"brush cursor area and cleanup", trial_brush_cursor_area_and_cleanup},
       {"folded toolbar combo fits fractional text advance", folded_toolbar_combo_fits_fractional_text_advance},
       {"popup width and existing keyboard/mouse selection", trial_popup_width_and_input},
@@ -1698,6 +1891,8 @@ int main(int argc, char** argv) {
       {"fractional capture scale preserves same-pixel samples",
        fractional_capture_scale_preserves_subpixel_samples},
       {"three DIP size groups retain independent values",three_dip_size_groups_and_palette_are_independent},
+      {"active brush also steps committed history", active_brush_also_steps_committed_history},
+      {"history keys cancel annotation drags", history_keys_cancel_annotation_drags},
       {"brush precise transform undo", brush_transform_is_exact_and_undoable},
       {"brush actions and interruption cleanup",
        brush_actions_and_interruptions},

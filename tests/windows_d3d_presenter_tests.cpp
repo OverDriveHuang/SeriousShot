@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <future>
+#include <iostream>
+#include <string_view>
 #include <limits>
 #include <mutex>
 #define NOMINMAX
@@ -39,6 +41,31 @@ std::shared_ptr<WindowsD3DPreviewPresenter> presenter(WindowsSourceWhite white={
   display.source_white=white;display.advanced_color_mode=white.hdr_active?2:1;
   auto result=WindowsD3DPreviewPresenter::create(nullptr,display);
   HDRSHOT_CHECK(result.has_value());return result.value();
+}
+void large_empty_preview() {
+  constexpr int width=5000,height=2900;
+  WindowsDisplayInfo display;
+  display.snapshot.id=DisplayId{1}; display.snapshot.capture_size_px={width,height};
+  display.source_white={false,80}; display.advanced_color_mode=1;
+  auto p=WindowsD3DPreviewPresenter::create(nullptr,display);
+  HDRSHOT_CHECK(p.has_value());
+  auto r=request();
+  auto frame=std::make_shared<FrozenDesktop>(*r.model.frozen_desktop);
+  auto& segment=frame->canonical_segments.front();
+  segment.size_px={width,height};
+  segment.rgba_half.assign(4ULL*width*height,0x3800);
+  r.model.frozen_desktop=frame;
+  r.model.selection.desktop_rect={0,0,width,height};
+  for (int i=0; i<2; ++i) {
+    auto result=p.value()->render_offscreen(r);
+    HDRSHOT_CHECK(result && result.value().size()==4ULL*width*height);
+    for(std::size_t k=0;k<result.value().size();k+=4)
+      HDRSHOT_CHECK(result.value()[k]==0x3800);
+  }
+  const auto counters=p.value()->resource_counters();
+  HDRSHOT_CHECK(counters.clean_index_bytes==4 && counters.clean_content_uploads==1);
+  std::cout<<"empty_5k preview_indices_bytes="<<counters.clean_index_bytes
+           <<" renders=2 pixels="<<width*height<<'\n';
 }
 void linear_mask_and_extended_values() {
   auto p=presenter();const auto result=p->render_offscreen(request());
@@ -288,6 +315,8 @@ void magnifier_uses_unannotated_undimmed_source() {
   auto clean=std::make_shared<CleanContentSnapshot>();
   clean->source=r.model.frozen_desktop; clean->display_id=DisplayId{1}; clean->content_revision=99;
   clean->owned.push_back({61,63,1,ObjectId{99},0xff0000,{{10.F,0.F,0.F,0.F}},true});
+  auto blank=p->render_offscreen(r);
+  HDRSHOT_CHECK(blank && p->resource_counters().clean_index_bytes==4);
   r.model.clean_content=clean;
   r.model.selection.desktop_rect={0,0,128,112};
   auto output=p->render_offscreen(r); HDRSHOT_CHECK(output.has_value());
@@ -306,7 +335,24 @@ void magnifier_uses_unannotated_undimmed_source() {
   output=p->render_offscreen(r); HDRSHOT_CHECK(output.has_value());
   check_pixel(output.value(),63,61,display_oracle({2.5,0,0},2));
   const auto counters=p->resource_counters();
-  HDRSHOT_CHECK(counters.source_texture_uploads==1 && counters.clean_content_uploads==1);
+  HDRSHOT_CHECK(counters.source_texture_uploads==1 && counters.clean_content_uploads==2);
+  HDRSHOT_CHECK(counters.clean_index_bytes == 4+128U*112U*sizeof(std::uint32_t));
+  // Undo to empty (including a valid empty snapshot), then redo. Re-render
+  // each state so the retained SRVs are tested as well as the transition.
+  auto empty = std::make_shared<CleanContentSnapshot>();
+  empty->source=clean->source; empty->display_id=clean->display_id;
+  empty->content_revision=100;
+  r.model.clean_content=empty;
+  for (int i=0; i<2; ++i) {
+    output=p->render_offscreen(r); HDRSHOT_CHECK(output.has_value());
+    const auto raw=fixture_pixel(63,61);
+    check_pixel(output.value(),63,61,display_oracle({raw[0]*.25,raw[1]*.25,raw[2]*.25},2));
+  }
+  HDRSHOT_CHECK(p->resource_counters().clean_index_bytes==counters.clean_index_bytes+4);
+  r.model.clean_content=clean;
+  output=p->render_offscreen(r); HDRSHOT_CHECK(output.has_value());
+  check_pixel(output.value(),63,61,display_oracle({2.5,0,0},2));
+  HDRSHOT_CHECK(p->resource_counters().clean_index_bytes==2*counters.clean_index_bytes);
 }
 class CountingSource final:public LinearSource {
  public:
@@ -340,6 +386,7 @@ void magnifier_native_cache_readback_and_frame_replacement() {
   HDRSHOT_CHECK(p->render_offscreen(r).has_value());
   const auto baseline=p->resource_counters();
   HDRSHOT_CHECK(baseline.source_texture_uploads==1 && baseline.clean_content_uploads==1);
+  HDRSHOT_CHECK(baseline.clean_index_bytes==sizeof(std::uint32_t));
   HDRSHOT_CHECK((counting->reads()==std::vector<PixelRect>{{0,0,128,112}}));
   for(int i=0;i<20;++i) {
     r.model.magnifier={true,{i,111-i},{7,11,40,40},8,static_cast<std::uint64_t>(i+1)};
@@ -477,7 +524,10 @@ void background_pressure_cannot_starve_card_and_invalidation_completes() {
 }
 
 }
-int main() {return test::run({
+int main(int argc, char **argv) {
+  if (argc==2 && std::string_view(argv[1])=="--empty-5k")
+    return test::run({{"5K empty preview and reuse",large_empty_preview}});
+  return test::run({
     {"card local pixels/UI and shared background resources",card_local_pixels_ui_and_background_resource_isolation},
     {"background pressure preserves card progress and stale generation cancels",background_pressure_cannot_starve_card_and_invalidation_completes},{"FP16 linear mask and extended values",linear_mask_and_extended_values},
     {"HDR white units and P3 primaries",white_and_primary_matrix},{"frame contract and cancellation",frame_contract_and_cancellation},

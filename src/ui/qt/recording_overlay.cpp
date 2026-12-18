@@ -55,6 +55,10 @@ constexpr auto passive_flags = overlay_flags | Qt::WindowDoesNotAcceptFocus |
     Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint;
 constexpr auto action_flags = overlay_flags | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint;
 const QColor stop_red("#D32F2F");
+#ifdef _WIN32
+// Zero-alpha pixels in a layered HWND pass pointer input to the window below.
+const QColor windows_hit_fill(0, 0, 0, 1);
+#endif
 
 void prepare(QWidget& widget) {
   widget.setAttribute(Qt::WA_QuitOnClose, false);
@@ -102,9 +106,25 @@ QString audio_summary(RecordingAudioSelection audio) {
   return qtTrId("recording.audio.none");
 }
 
+QString widest_audio_summary(const QFontMetrics& metrics) {
+  // A single source can be wider than the translated combination (or its ID).
+  const std::array labels{audio_summary({}), audio_summary({true, false}),
+                          audio_summary({false, true}), audio_summary({true, true})};
+  return *std::ranges::max_element(labels, {}, [&](const QString& label) {
+    return metrics.horizontalAdvance(label);
+  });
+}
+
 bool microphone_permission_error(const Error& error) {
   return has_reason(error, "microphone_permission_required") ||
       has_reason(error, "microphone_permission_denied") || has_reason(error, "audio_source_permission");
+}
+
+std::optional<RecordingAudioSource> audio_error_source(const Error& error) {
+  if (microphone_permission_error(error) || has_reason(error, "microphone_input"))
+    return RecordingAudioSource::microphone;
+  if (has_reason(error, "system_audio_input")) return RecordingAudioSource::system;
+  return std::nullopt;
 }
 
 QRectF map_physical(PixelRect area, QSize size, PixelSize physical) {
@@ -184,6 +204,10 @@ QString error_label(const Error& error) {
       //% "The display changed. Select a recording area again."
       return qtTrId("recording.display_changed");
     case ErrorCode::unsupported_encoding:
+      if (has_reason(error, "intel_hevc_unavailable")) {
+        //% "Intel hardware H.265 encoding is unavailable for this display. Check the Intel graphics driver or select another display."
+        return qtTrId("recording.intel_unavailable");
+      }
       if (auto reason = error.safe_context.find("reason");
           reason != error.safe_context.end() && reason->second == "hardware_hevc_unavailable") {
         //% "No H.265 hardware encoder is available on this computer."
@@ -365,10 +389,23 @@ class RecordingMeter final : public QWidget {
     setAccessibleName(audio_source_name(source));
     setFixedSize(15, toolbar_style::button_size);
     setAttribute(Qt::WA_TransparentForMouseEvents);
+    hold_.setSingleShot(true);
+    hold_.setTimerType(Qt::PreciseTimer);
+    connect(&hold_, &QTimer::timeout, this, [this] { set_state(latest_, paused_, dark_); });
   }
   void set_state(const std::optional<RecordingAudioLevel>& level, bool paused, bool dark) {
-    const auto status = level ? std::optional{level->status} : std::nullopt;
-    const int segments = level ? static_cast<int>(std::ceil(level->peak * 5)) : 0;
+    latest_ = level;
+    auto status = level ? std::optional{level->status} : std::nullopt;
+    if (!level || paused) {
+      awaiting_paint_ = false;
+      hold_.stop();
+    } else if (status != RecordingAudioStatus::available) {
+      if (!failed()) awaiting_paint_ = true;
+    } else if (awaiting_paint_ || hold_.isActive()) {
+      status = status_;
+    }
+    const int segments = status == RecordingAudioStatus::available
+        ? static_cast<int>(std::ceil(level->peak * 5)) : 0;
     if (status_ == status && segments_ == segments && paused_ == paused && dark_ == dark) return;
     status_ = status;
     segments_ = segments;
@@ -389,27 +426,42 @@ class RecordingMeter final : public QWidget {
     update();
   }
  private:
+  bool failed() const { return status_ && status_ != RecordingAudioStatus::available; }
+
   void paintEvent(QPaintEvent*) override {
+    // A fault and its recovery can both arrive before Qt repaints the HUD.
+    // Start the one-sample hold on the first actual paint of this meter.
+    if (awaiting_paint_) {
+      awaiting_paint_ = false;
+      hold_.start(100);
+    }
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(Qt::NoPen);
-    const QColor unlit(dark_ ? "#44484F" : "#D5D8DD");
+    QColor unlit(dark_ ? "#44484F" : "#D5D8DD");
+    if (failed()) {
+      unlit = stop_red;
+      unlit.setAlphaF(.32F);
+    }
     const QColor filled(paused_ ? (dark_ ? "#A8ADB5" : "#747983")
                                : (dark_ ? "#82CFA7" : "#217451"));
     for (int level = 0; level < 5; ++level) {
       painter.setBrush(level < segments_ ? filled : unlit);
       painter.drawRoundedRect(QRectF(3, 20 - 4 * level, 9, 3), .85, .85);
     }
-    if (status_ && status_ != RecordingAudioStatus::available) {
+    if (failed()) {
       painter.setPen(QPen(stop_red, 1.5, Qt::SolidLine, Qt::RoundCap));
       painter.drawLine(QPointF(7.5, 8), QPointF(7.5, 15));
       painter.drawPoint(QPointF(7.5, 18));
     }
     const auto icon = source_ == RecordingAudioSource::system ? Icon::speaker : Icon::microphone;
-    draw_icon(painter, icon, QPointF(width() * .5, 30), toolbar_ink(dark_));
+    draw_icon(painter, icon, QPointF(width() * .5, 30), failed() ? stop_red : toolbar_ink(dark_));
   }
 
   RecordingAudioSource source_;
+  QTimer hold_;
+  bool awaiting_paint_{};
+  std::optional<RecordingAudioLevel> latest_;
   std::optional<RecordingAudioStatus> status_;
   int segments_{};
   bool paused_{};
@@ -735,6 +787,11 @@ class RecordingOverlay::Surface final : public QWidget {
       painter.setClipRegion(QRegion(rect()).subtracted(QRegion(box)));
       painter.fillRect(rect(), QColor(0, 0, 0, 86));
       painter.setClipping(false);
+#ifdef _WIN32
+      // Keep the interactive opening hittable. Otherwise revealing the window
+      // triggers Leave, clearing the highlight until the next mouse move.
+      if (!box.isEmpty()) painter.fillRect(box, windows_hit_fill);
+#endif
     }
     if (box.isEmpty()) return;
     paint_outline(painter, size(), target.display.capture_size_px, paint_area, false);
@@ -832,11 +889,23 @@ class RecordingOverlay::Border final : public QWidget {
   bool can_exclude_;
 };
 
+class RecordingActionWindow final : public QWidget {
+ public:
+  RecordingActionWindow() : QWidget(nullptr, action_flags) {}
+
+#ifdef _WIN32
+ private:
+  void paintEvent(QPaintEvent*) override {
+    // Include the space between the pause bars.
+    QPainter(this).fillRect(rect(), windows_hit_fill);
+  }
+#endif
+};
+
 // The passive background and the two interactive rectangles use fixed native windows.
 class RecordingOverlay::Hud final : public QWidget {
  public:
-  Hud() : QWidget(nullptr, passive_flags),
-      stop_window(nullptr, action_flags), pause_window(nullptr, action_flags) {
+  Hud() : QWidget(nullptr, passive_flags) {
     prepare(*this);
     setObjectName(QStringLiteral("recordingStatusWindow"));
     auto* shell = new QVBoxLayout(this);
@@ -962,8 +1031,8 @@ class RecordingOverlay::Hud final : public QWidget {
   RecordingMeter* microphone;
   QWidget* stop_slot;
   QWidget* pause_slot;
-  QWidget stop_window;
-  QWidget pause_window;
+  RecordingActionWindow stop_window;
+  RecordingActionWindow pause_window;
   RecordingButton* stop;
   RecordingPauseButton* pause;
 
@@ -1056,6 +1125,7 @@ RecordingOverlay::RecordingOverlay(
   stack->addLayout(layout);
   layout->setSpacing(toolbar_style::spacing);
   summary_ = new QLabel(toolbar_panel_);
+  summary_->setObjectName(QStringLiteral("recordingSummary"));
   mode_ = new ToolbarComboBox(toolbar_panel_);
   mode_->setObjectName(QStringLiteral("recordingRange"));
   mode_->setMinimumHeight(toolbar_style::button_size);
@@ -1107,6 +1177,13 @@ RecordingOverlay::RecordingOverlay(
   layout->addWidget(audio_);
   layout->addWidget(action_);
   layout->addWidget(close_separator_);
+  //% "Waiting"
+  waiting_ = new QLabel(qtTrId("recording.starting"), toolbar_panel_);
+  waiting_->setObjectName(QStringLiteral("recordingWaiting"));
+  waiting_->setAlignment(Qt::AlignCenter);
+  waiting_->setMinimumWidth(58);
+  waiting_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  layout->addWidget(waiting_);
   layout->addWidget(close_);
   summary_->setAlignment(Qt::AlignHCenter);
   notice_->setAlignment(Qt::AlignHCenter);
@@ -1143,9 +1220,22 @@ RecordingOverlay::RecordingOverlay(
     if (selecting()) session_.dismiss();
     else toggle(close_timestamp->pressed_at());
   });
+  mode_->set_commit_guard([this] {
+    return selecting() && !selection_suspended() && session_.state().selection && refresh_selected_screen();
+  });
   QObject::connect(mode_, &QComboBox::currentIndexChanged, toolbar_, [this](int index) {
+    if (!mode_available(index)) {
+      const QSignalBlocker block(mode_);
+      mode_->setCurrentIndex(format_.range == RecordingRange::hdr ? 0 : 1);
+      return;
+    }
     format_.range = index == 0 ? RecordingRange::hdr : RecordingRange::sdr;
-    if (selected_) set_selection(*selected_, selected_->area, true);
+    session_.set_format(format_);
+  });
+  QObject::connect(mode_, &QComboBox::activated, toolbar_, [this](int index) {
+    if (index != mode_->currentIndex() || !mode_available(index)) return;
+    preferred_range_ = format_.range;
+    if (range_confirmed_) range_confirmed_(format_.range);
   });
   QObject::connect(&timer_, &QTimer::timeout, toolbar_, [this] { update_timer(); });
   startup_.setSingleShot(true);
@@ -1180,14 +1270,39 @@ void RecordingOverlay::activate(QWidget& window) {
   else window.activateWindow();
 }
 
+DisplayDynamicRange RecordingScreen::range_from_current_edr(double edr) {
+  if (!std::isfinite(edr) || edr < 1.) return DisplayDynamicRange::unknown;
+  return edr == 1. ? DisplayDynamicRange::sdr : DisplayDynamicRange::hdr;
+}
+
+void RecordingOverlay::set_range_confirmed_handler(std::function<void(RecordingRange)> handler) {
+  range_confirmed_ = std::move(handler);
+}
+
+bool RecordingOverlay::mode_available(int row) const {
+  return selecting() && !selection_suspended() && selected_ && selected_->valid &&
+      selected_->target.screen && session_.state().selection &&
+      (row == 1 || (row == 0 && selected_->target.display.dynamic_range != DisplayDynamicRange::sdr));
+}
+
+void RecordingOverlay::apply_target_range(DisplayDynamicRange range) {
+  const bool sdr_only = range == DisplayDynamicRange::sdr;
+  format_.range = sdr_only ? RecordingRange::sdr : preferred_range_.value_or(initial_recording_range);
+  const QSignalBlocker block(mode_);
+  auto* hdr = static_cast<QStandardItemModel*>(mode_->model())->item(0);
+  hdr->setEnabled(!sdr_only);
+  hdr->setSelectable(!sdr_only);
+  mode_->setCurrentIndex(format_.range == RecordingRange::hdr ? 0 : 1);
+}
+
 void RecordingOverlay::open(std::vector<RecordingScreen> screens, const SettingsSnapshot& prefs,
                             RecordingWindowSelectionContext selection_context) {
   if (busy() || screens.empty()) return;
   retry_notice_.clear();
-  format_.range = initial_recording_range;
+  retry_source_.reset();
+  preferred_range_ = prefs.recording_range;
+  apply_target_range(DisplayDynamicRange::unknown);
   apply_settings(prefs);
-  const QSignalBlocker block_mode(mode_);
-  mode_->setCurrentIndex(format_.range == RecordingRange::sdr ? 1 : 0);
   for (auto& info : screens) {
     if (info.screen && info.display.capture_size_px.width > 0 && info.display.capture_size_px.height > 0)
       surfaces_.push_back(std::make_unique<Surface>(*this, std::move(info)));
@@ -1196,7 +1311,6 @@ void RecordingOverlay::open(std::vector<RecordingScreen> screens, const Settings
   selection_context_ = std::move(selection_context);
   ++catalog_generation_;
   if (session_.open()) {
-    session_.set_audio({});
     focus_selection();
     refresh_catalog();
   }
@@ -1346,8 +1460,11 @@ void RecordingOverlay::set_selection(Surface& surface, PixelRect area, bool comp
   surface.area = area;
   surface.QWidget::update();
   std::optional<RecordingSelection> selection;
-  if (completed && !area.empty())
+  if (completed && !area.empty()) {
+    if (!refresh_selected_screen()) return;
+    apply_target_range(surface.target.display.dynamic_range);
     selection = RecordingSelection{surface.target.display, surface.target.generation, area};
+  }
   session_.select(selection, format_);
   if (!completed || area.empty()) toolbar_->hide();
 }
@@ -1426,7 +1543,7 @@ void RecordingOverlay::toggle(RecordingClock::time_point at) {
 }
 
 void RecordingOverlay::start_recording(OperationId query) {
-  if (!can_start() || session_.state().capability_query != query) return;
+  if (!can_start() || session_.state().capability_query != query || !refresh_selected_screen()) return;
   const auto dir = QDir(QString::fromStdString(save_folder_))
       .filePath(QString::fromLatin1(recording_subdirectory));
   if (dir.isEmpty()) return;
@@ -1434,6 +1551,7 @@ void RecordingOverlay::start_recording(OperationId query) {
   toolbar_anchor_ = QPoint(toolbar_panel_frame_.center().x(), toolbar_panel_frame_.top()) - selected_->pos();
   feedback_anchor_ = SaveSuccessFeedback::capture(toolbar_);
   retry_notice_.clear();
+  retry_source_.reset();
   starting_with_full_chroma_ = session_.state().resolved->chroma == RecordingChroma::yuv444;
   startup_deadline_ = RecordingClock::now() + recording_first_frame_timeout;
   startup_.start(recording_first_frame_timeout);
@@ -1457,6 +1575,30 @@ void RecordingOverlay::interrupt(RecordingClock::time_point at, RecordingStopRea
   }
 }
 
+bool RecordingOverlay::refresh_selected_screen() {
+  if (!selected_ || !selected_->valid || !selected_->target.screen) return false;
+  // A display notification can trail the native change. Never carry a user
+  // action over to a newly resolved target, even with a synchronous backend.
+  const auto revision = shortcut_revision_;
+  if (selection_context_.current_screens)
+    update_displays(selection_context_.current_screens(), RecordingClock::now());
+  else
+    reconcile_target_range();
+  return selected_ && selected_->valid && revision == shortcut_revision_;
+}
+
+void RecordingOverlay::reconcile_target_range() {
+  const auto& selection = session_.state().selection;
+  if (!selecting() || !selected_ || !selected_->valid || selected_->dragging || !selection) return;
+  const auto range = selected_->target.display.dynamic_range;
+  if (selection->display.dynamic_range == range) return;
+  dismiss_toolbar_menu();
+  auto updated = *selection;
+  updated.display.dynamic_range = range;
+  apply_target_range(range);
+  session_.select(updated, format_);
+}
+
 void RecordingOverlay::update_displays(std::span<const RecordingScreen> current, RecordingClock::time_point at) {
   Surface* invalid_selection = nullptr;
   bool topology_changed = false;
@@ -1478,6 +1620,7 @@ void RecordingOverlay::update_displays(std::span<const RecordingScreen> current,
         match->display.point_pixel_scale != target.display.point_pixel_scale ||
         match->catalog_frame_points != target.catalog_frame_points;
     target.catalog_frame_points = match->catalog_frame_points;
+    target.display.dynamic_range = match->display.dynamic_range;
     if (!selected_) {
       target.display.desktop_frame_points = match->display.desktop_frame_points;
       target.display.point_pixel_scale = match->display.point_pixel_scale;
@@ -1492,6 +1635,7 @@ void RecordingOverlay::update_displays(std::span<const RecordingScreen> current,
     }
   }
   if (invalid_selection) invalid_selection->invalidate(at);
+  else reconcile_target_range();
   if (selecting() && selection_context_.catalog && !selection_confirmed_) {
     for (const auto& screen : current) {
       if (!screen.screen || screen.display.capture_size_px.width <= 0 ||
@@ -1559,16 +1703,60 @@ bool RecordingOverlay::busy(std::optional<HotkeyClock::time_point> pressed) cons
 bool RecordingOverlay::selecting() const { return session_.state().phase == RecordingPhase::selecting; }
 bool RecordingOverlay::recording() const { return session_.state().phase == RecordingPhase::recording; }
 
+void RecordingOverlay::update_selection_feedback(const RecordingSessionState& state) {
+  const bool selecting = state.phase == RecordingPhase::selecting;
+  if (!selecting || !state.selection || !selected_ || selected_->dragging || !selected_->valid ||
+      state.selection != summary_selection_ || format_ != summary_format_) {
+    summary_selection_.reset();
+    summary_fallback_ = false;
+    selection_issue_.clear();
+  }
+  // A failed probe may report just the first failing source. Keep outstanding
+  // issues for the other selected source until a successful probe or removal.
+  if (!selecting || state.resolved || !state.audio.microphone ||
+      state.requesting_permission == RecordingAudioSource::microphone)
+    microphone_issue_.reset();
+  if (!selecting || state.resolved || !state.audio.system) system_issue_.reset();
+  if (selecting && retry_source_ && (!state.audio.includes(*retry_source_) ||
+      (retry_permission_ && (state.resolved || state.requesting_permission == *retry_source_)))) {
+    retry_notice_.clear();
+    retry_source_.reset();
+  }
+  if (state.resolved || state.capability_error) selection_issue_.clear();
+  if (!selecting || !state.capability_error) return;
+  const auto& facts = state.capability_error->safe_context;
+  if (facts.contains("systemAudioAvailable")) system_issue_.reset();
+  if (facts.contains("microphoneAvailable")) microphone_issue_.reset();
+  auto source = audio_error_source(*state.capability_error);
+  if (state.audio_permission && has_reason(*state.capability_error, "audio_source_unavailable"))
+    source = state.audio_permission->source;
+  if (source == RecordingAudioSource::microphone && state.audio.microphone)
+    microphone_issue_ = state.capability_error;
+  if (source == RecordingAudioSource::system && state.audio.system)
+    system_issue_ = state.capability_error;
+  if (!source && !has_reason(*state.capability_error, "audio_source_unsupported"))
+    selection_issue_ = error_label(*state.capability_error);
+}
+
 void RecordingOverlay::update(const RecordingSessionState& state) {
-  if (shortcut_phase_ != state.phase || shortcut_audio_ != state.audio) {
+  update_selection_feedback(state);
+  const bool selecting = state.phase == RecordingPhase::selecting;
+  const bool retry = selecting && shortcut_phase_ != state.phase && state.selection;
+  const auto target = state.selection ? std::optional{state.selection->display.id} : std::nullopt;
+  const auto range = state.selection ? state.selection->display.dynamic_range : DisplayDynamicRange::unknown;
+  if (shortcut_phase_ != state.phase || shortcut_audio_ != state.audio ||
+      (selecting && (shortcut_target_ != target || shortcut_display_range_ != range ||
+                     shortcut_range_ != format_.range))) {
     shortcut_phase_ = state.phase;
     shortcut_audio_ = state.audio;
+    shortcut_target_ = target;
+    shortcut_display_range_ = range;
+    shortcut_range_ = format_.range;
     const auto sample = hotkey_clock_();
     shortcut_phase_entered_at_ = sample.uptime;
     if (state.phase == RecordingPhase::starting) shortcut_attempt_started_at_ = sample;
     ++shortcut_revision_;
   }
-  const bool selecting = state.phase == RecordingPhase::selecting;
   const bool starting = state.phase == RecordingPhase::starting;
   const bool recording = state.phase == RecordingPhase::recording;
   const bool saving = state.phase == RecordingPhase::saving;
@@ -1612,6 +1800,7 @@ void RecordingOverlay::update(const RecordingSessionState& state) {
     shortcut_phase_entered_at_ = hotkey_clock_().uptime;
     return;
   }
+  if (retry && selected_ && selected_->valid && !refresh_selected_screen()) return;
   if (selection_suspended() && (selecting || starting || saving)) {
     overlay_has_focus_ = false;
     was_starting_ = false;
@@ -1691,7 +1880,12 @@ void RecordingOverlay::update(const RecordingSessionState& state) {
         .arg(state.resolved->chroma == RecordingChroma::yuv444 ? QStringLiteral("4:4:4") : QStringLiteral("4:2:0"),
              quality).arg(static_cast<int>(format.frame_rate));
   }
-  summary_->setText(caption);
+  if (state.resolved || !summary_selection_) summary_->setText(caption);
+  if (selecting) {
+    summary_selection_ = state.selection;
+    summary_format_ = format_;
+    if (state.resolved) summary_fallback_ = state.resolved->fallback.has_value();
+  }
   summary_->setVisible(selecting);
   mode_->setVisible(selecting);
   const auto support = state.capabilities.audio;
@@ -1705,46 +1899,50 @@ void RecordingOverlay::update(const RecordingSessionState& state) {
       item->setCheckable(true);
       item->setEnabled(support.includes(source));
     }
-    audio_->set_check_summary(audio_summary(state.audio), audio_summary({true, true}));
+    audio_->set_check_summary(audio_summary(state.audio), widest_audio_summary(audio_->fontMetrics()));
   }
   close_->setVisible(selecting || starting);
-  close_separator_->setVisible(selecting || starting);
+  close_separator_->setVisible(selecting);
+  waiting_->setVisible(starting && !state.startup_wait_expired);
   action_->setVisible(selecting);
   action_->setEnabled(can_start());
   const bool permission_pending = state.requesting_permission == RecordingAudioSource::microphone;
-  const bool permission_issue = state.capability_error && microphone_permission_error(*state.capability_error);
+  const bool permission_issue = microphone_issue_ && microphone_permission_error(*microphone_issue_);
   const bool authorization_available = selecting && support.microphone && state.audio.microphone &&
-      (permission_pending || permission_issue || (!state.resolved && !state.capability_error));
+      (permission_pending || permission_issue);
   microphone_permission_->setVisible(authorization_available);
   microphone_permission_->setEnabled(!permission_pending);
   //% "Allow microphone access"
   const auto allow = qtTrId("recording.audio.allow_microphone");
   //% "Check microphone access again"
   const auto check = qtTrId("recording.audio.check_microphone");
-  microphone_permission_->setText(permission_issue && !has_reason(*state.capability_error, "microphone_permission_required")
+  microphone_permission_->setText(permission_issue && !has_reason(*microphone_issue_, "microphone_permission_required")
       ? check : allow);
   microphone_permission_->setAccessibleName(microphone_permission_->text());
-  notice_->setVisible(starting || (selecting && (permission_pending || state.capability_error ||
-      !retry_notice_.isEmpty() || (state.resolved && state.resolved->fallback))));
-  if (starting) {
-    notice_->setText(state.startup_wait_expired
-        //% "Timed out waiting for the first frame. Try recording again."
-        ? qtTrId("recording.first_frame_timeout")
-        //% "Waiting for the first frame…"
-        : qtTrId("recording.starting"));
-  } else if (permission_pending) {
-    //% "Waiting for microphone permission…"
-    notice_->setText(qtTrId("recording.audio.waiting_permission"));
-  } else if (state.capability_error) {
-    notice_->setText(error_label(*state.capability_error));
-  } else if (selecting && !retry_notice_.isEmpty()) {
-    notice_->setText(retry_notice_);
-  } else if (state.resolved && state.resolved->fallback) {
-    //% "4:4:4 unavailable for this recording"
-    notice_->setText(qtTrId("recording.chroma_fallback"));
+  QStringList messages;
+  bool notice_error = false;
+  if (starting && state.startup_wait_expired) {
+    //% "Timed out waiting for the first frame. Try recording again."
+    messages << qtTrId("recording.first_frame_timeout");
+    notice_error = true;
+  } else if (selecting) {
+    if (state.capability_error) messages << error_label(*state.capability_error);
+    else if (!selection_issue_.isEmpty()) messages << selection_issue_;
+    if (system_issue_) messages << error_label(*system_issue_);
+    if (microphone_issue_) messages << error_label(*microphone_issue_);
+    messages.removeDuplicates();
+    if (messages.isEmpty() && !permission_pending && !retry_notice_.isEmpty()) messages << retry_notice_;
+    notice_error = !messages.isEmpty();
+    if (permission_pending) {
+      //% "Waiting for microphone permission…"
+      messages << qtTrId("recording.audio.waiting_permission");
+    } else if (messages.isEmpty() && summary_fallback_) {
+      //% "4:4:4 unavailable for this recording"
+      messages << qtTrId("recording.chroma_fallback");
+    }
   }
-  const bool notice_error = starting ? state.startup_wait_expired :
-      !permission_pending && (state.capability_error || !retry_notice_.isEmpty());
+  notice_->setVisible(!messages.isEmpty());
+  notice_->setText(messages.join(QLatin1Char('\n')));
   style_recording_notice(*notice_, selected_->palette(), notice_error);
   if (!place_toolbar()) return;
   if (windows_ && state.capabilities.window_protection && !held_protection_)
@@ -1978,6 +2176,8 @@ void RecordingOverlay::place_hud_actions(const QPoint& hud_origin) {
 }
 
 void RecordingOverlay::hide_hud() {
+  hud_->system->set_state({}, false, hud_dark_);
+  hud_->microphone->set_state({}, false, hud_dark_);
   hud_->stop_window.hide();
   hud_->pause_window.hide();
   hud_->clear_action_feedback();
@@ -2061,7 +2261,13 @@ QRect RecordingOverlay::place_panel(QWidget& host, QFrame& panel, QLabel& notice
   if (!target_available && session_.state().phase != RecordingPhase::saving) return {};
   auto* screen = target_available ? selected_->target.screen.data() : QGuiApplication::primaryScreen();
   if (!screen) return {};
-  const auto available = screen->availableGeometry().adjusted(5, 5, -5, -5);
+  auto work_area = screen->availableGeometry();
+#ifdef _WIN32
+  // A top or left taskbar can offset Qt's scaled work area beyond the
+  // physical screen. Keep both the panel and its embedded menu on screen.
+  work_area = work_area.intersected(screen->geometry());
+#endif
+  const auto available = work_area.adjusted(5, 5, -5, -5);
   if (!available.isValid()) return {};
   const auto palette = selected_->palette();
   const bool dark = palette.color(QPalette::Window).lightness() < 128;
@@ -2077,9 +2283,17 @@ QRect RecordingOverlay::place_panel(QWidget& host, QFrame& panel, QLabel& notice
     if (hud_->stop_window.styleSheet() != stop_style) hud_->stop_window.setStyleSheet(stop_style);
   } else {
     close_->setProperty("darkTheme", dark);
+    if (!waiting_->isHidden()) {
+      const auto ink = QStringLiteral("QLabel { color: %1; font-weight: 600; padding: 0 5px; }")
+          .arg(toolbar_ink(dark).name());
+      if (waiting_->styleSheet() != ink) waiting_->setStyleSheet(ink);
+    }
   }
   host.setMaximumWidth(available.width());
-  notice.setMaximumWidth(std::clamp(available.width() - 2 * toolbar_style::horizontal_margin, 1, 440));
+  // On wider translated toolbars, let an error span the entire controls row.
+  const int notice_limit = &host == toolbar_ && selecting()
+      ? std::max(440, panel.layout()->itemAt(0)->sizeHint().width()) : 440;
+  notice.setMaximumWidth(std::clamp(available.width() - 2 * toolbar_style::horizontal_margin, 1, notice_limit));
   host.winId();
   if (host.windowHandle()->screen() != screen) host.windowHandle()->setScreen(screen);
   const bool recording_toolbar = &host == toolbar_;
@@ -2119,7 +2333,7 @@ QRect RecordingOverlay::place_panel(QWidget& host, QFrame& panel, QLabel& notice
     toolbar_panel_frame_ = QRect(position, size);
     if (toolbar_menu_) {
       if (toolbar_available_ != available) menu_anchor_ = position;
-      // A permission row can transiently grow the panel during an audio query.
+      // A confirmed permission issue can grow the panel.
       // Clamp against the original anchor so removing that row restores it.
       toolbar_panel_frame_.moveTopLeft({
           std::clamp(menu_anchor_.x(), available.left(), available.right() - size.width() + 1),
@@ -2178,7 +2392,11 @@ void RecordingOverlay::finish(const RecordingEvent& event) {
       report_({std::move(error), {}});
     }
   } else if (const auto* failure = std::get_if<RecordingFailure>(&event)) {
-    if (!session_.state().first_frame) retry_notice_ = recording_failure_message(*failure);
+    if (!session_.state().first_frame) {
+      retry_notice_ = recording_failure_message(*failure);
+      retry_source_ = failure->recovery_path ? std::nullopt : audio_error_source(failure->error);
+      retry_permission_ = microphone_permission_error(failure->error);
+    }
     if (report_) report_(*failure);
   }
 }

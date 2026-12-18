@@ -1,5 +1,7 @@
 #include "platform/macos/macos_recording_audio.hpp"
 
+#include "application/recording_mix.hpp"
+
 #include <QFile>
 
 #include <algorithm>
@@ -81,9 +83,11 @@ std::optional<Time> media_time(CMTime time) {
 
 CMTime core_media_time(Time time) { return CMTimeMake(time.count(), 1000000000); }
 
-std::optional<NativeAudioPacket> read_system_audio(CMSampleBufferRef sample) {
+std::optional<NativeAudioPacket> read_system_audio(CMSampleBufferRef sample, AudioIssue* issue) {
+  if (issue) *issue = {"packet_not_ready"};
   if (!sample || !CMSampleBufferDataIsReady(sample)) return std::nullopt;
   const auto start = media_time(CMSampleBufferGetPresentationTimeStamp(sample));
+  if (issue) *issue = {start ? "packet_format" : "packet_time"};
   const auto format_description = CMSampleBufferGetFormatDescription(sample);
   if (!start || !format_description ||
       CMFormatDescriptionGetMediaType(format_description) != kCMMediaType_Audio) return std::nullopt;
@@ -98,32 +102,60 @@ std::optional<NativeAudioPacket> read_system_audio(CMSampleBufferRef sample) {
                                            frameCapacity:static_cast<AVAudioFrameCount>(frames)];
   if (!buffer) return std::nullopt;
   buffer.frameLength = static_cast<AVAudioFrameCount>(frames);
-  if (CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, 0, static_cast<std::int32_t>(frames),
-                                                   buffer.mutableAudioBufferList)) return std::nullopt;
+  const auto status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
+      sample, 0, static_cast<std::int32_t>(frames), buffer.mutableAudioBufferList);
+  if (status) {
+    if (issue) *issue = {.reason = "pcm_copy", .native_code = status};
+    return std::nullopt;
+  }
   return read_pcm(buffer, *start, std::nullopt, 2);
 }
 
-std::optional<NativeAudioPacket> read_microphone_audio(AVAudioPCMBuffer* buffer, AVAudioTime* timestamp) {
+std::optional<NativeAudioPacket> read_microphone_audio(AVAudioPCMBuffer* buffer, AVAudioTime* timestamp,
+                                                       AudioIssue* issue) {
+  if (issue) *issue = {"packet_time"};
   if (!timestamp.hostTimeValid || !timestamp.sampleTimeValid || timestamp.sampleTime < 0)
     return std::nullopt;
   const auto start = media_time(CMClockMakeHostTimeFromSystemUnits(timestamp.hostTime));
+  if (issue && start) *issue = {"packet_format"};
   if (!start || timestamp.sampleRate != buffer.format.sampleRate) return std::nullopt;
   return read_pcm(buffer, *start, static_cast<FrameIndex>(timestamp.sampleTime), 1);
 }
 
 RecordingAudioClock::Update RecordingAudioClock::observe(NativeAudioPacket packet) {
+  // Do not let an unreadable packet serve even as the following clock anchor.
+  if (!packet.channels || packet.channels > max_channels || packet.sample_rate < 8000 ||
+      packet.sample_rate > 384000 || packet.first_device_frame.value_or(0) > INT64_MAX ||
+      packet.interleaved.empty() || packet.interleaved.size() % packet.channels ||
+      packet.interleaved.size() / packet.channels > max_packet_frames || packet.start < 0ns) {
+    previous_.reset();
+    return {{}, true, {"packet_format"}};
+  }
+  if (!std::ranges::all_of(packet.interleaved, [](float value) { return std::isfinite(value); })) {
+    previous_.reset();
+    return {{}, true, {"nonfinite"}};
+  }
+  if (previous_ && packet.start <= previous_->start) {
+    const auto delta = packet.start - previous_->start;
+    previous_.reset();
+    return {{}, true, {"clock_regression", delta.count()}};
+  }
   auto previous = std::exchange(previous_, std::move(packet));
   if (!previous) return {};
   const auto& next = *previous_;
   const auto& prior = *previous;
-  if (prior.channels == 0 || prior.sample_rate == 0 || prior.interleaved.empty() ||
-      prior.interleaved.size() % prior.channels != 0 || next.channels != prior.channels ||
-      next.sample_rate != prior.sample_rate) return {{}, true};
+  if (next.channels != prior.channels || next.sample_rate != prior.sample_rate)
+    return {{}, true, {"packet_format"}};
   const FrameIndex frames = prior.interleaved.size() / prior.channels;
   const auto first = prior.first_device_frame.value_or(0);
-  if (frames > std::numeric_limits<FrameIndex>::max() - first || next.start <= prior.start ||
-      next.first_device_frame.has_value() != prior.first_device_frame.has_value() ||
-      next.first_device_frame.value_or(first + frames) != first + frames) return {{}, true};
+  if (frames > std::numeric_limits<FrameIndex>::max() - first ||
+      next.first_device_frame.has_value() != prior.first_device_frame.has_value())
+    return {{}, true, {"device_position"}};
+  if (next.first_device_frame && *next.first_device_frame != first + frames) {
+    const auto step = static_cast<std::int64_t>(*next.first_device_frame) - static_cast<std::int64_t>(first);
+    if (step <= 0) previous_.reset();
+    return {{}, true, {"device_position", step, frames}};
+  }
 
   const auto span = next.start - prior.start;
   const auto nominal = Time{static_cast<Time::rep>(frames * 1000000000 / prior.sample_rate)};
@@ -133,7 +165,8 @@ RecordingAudioClock::Update RecordingAudioClock::observe(NativeAudioPacket packe
   const auto tolerance = prior.first_device_frame
       ? std::min(2ms + 0ns, nominal / 20)
       : Time{1000000000 / prior.sample_rate + 1};
-  if (std::chrono::abs(span - nominal) > tolerance) return {{}, true};
+  if (std::chrono::abs(span - nominal) > tolerance)
+    return {{}, true, {"clock_delta", span.count(), nominal.count(), tolerance.count()}};
   const recording_media::Interval interval{prior.start, next.start};
   const recording_media::DevicePacketTiming timing{{first, first + frames, interval}, first};
   return {recording_media::PcmBlock{interval, std::move(previous->interleaved), timing}, false};
@@ -149,6 +182,7 @@ void RecordingPcmSpool::close() {
   if (file_) std::fclose(std::exchange(file_, nullptr));
   written_ = read_ = 0;
   channels_.clear();
+  rebuild_mix_ = false;
 }
 
 bool RecordingPcmSpool::open(const QString& movie_path, std::span<const recording_media::Track> tracks) {
@@ -173,6 +207,11 @@ bool RecordingPcmSpool::open(const QString& movie_path, std::span<const recordin
     return false;
   }
   for (const auto& track : tracks) channels_.push_back(track.channels);
+  using recording_media::TrackKind;
+  rebuild_mix_ = tracks.size() == 3 &&
+      tracks[0].kind == TrackKind::mix && tracks[0].channels == 2 &&
+      tracks[1].kind == TrackKind::system && tracks[1].channels == 2 &&
+      tracks[2].kind == TrackKind::microphone && tracks[2].channels == 1;
   return true;
 }
 
@@ -182,9 +221,11 @@ bool RecordingPcmSpool::append(const recording_media::Batch& batch) {
   if (batch.frame_count == 0 || batch.frame_count > 1024) return false;
   for (std::size_t track = 0; track < channels_.size(); ++track)
     if (batch.interleaved[track].size() != batch.frame_count * channels_[track]) return false;
+  // Keep the complete writer layout in memory, but omit the derived stereo pair on disk.
+  const std::size_t first_track = rebuild_mix_ ? 1 : 0;
   std::size_t size = 0;
   for (std::size_t frame = 0; frame < batch.frame_count; ++frame) {
-    for (std::size_t track = 0; track < channels_.size(); ++track) {
+    for (std::size_t track = first_track; track < channels_.size(); ++track) {
       const auto channels = channels_[track];
       for (unsigned channel = 0; channel < channels; ++channel)
         ordered[size++] = batch.interleaved[track][frame * channels + channel];
@@ -208,17 +249,25 @@ std::optional<recording_media::Batch> RecordingPcmSpool::read(std::size_t frames
   for (std::size_t track = 0; track < channels_.size(); ++track)
     batch.interleaved[track].resize(frames * channels_[track]);
 
+  const std::size_t first_track = rebuild_mix_ ? 1 : 0;
   unsigned width = 0;
-  for (const auto channels : channels_) width += channels;
+  for (std::size_t track = first_track; track < channels_.size(); ++track) width += channels_[track];
   std::array<float, 5 * 1024> ordered;
   const auto size = width * frames;
   if (std::fread(ordered.data(), sizeof(float), size, file_) != size) return std::nullopt;
   std::size_t offset = 0;
   for (std::size_t frame = 0; frame < frames; ++frame) {
-    for (std::size_t track = 0; track < channels_.size(); ++track) {
+    for (std::size_t track = first_track; track < channels_.size(); ++track) {
       const auto channels = channels_[track];
       for (unsigned channel = 0; channel < channels; ++channel)
         batch.interleaved[track][frame * channels + channel] = ordered[offset++];
+    }
+    if (rebuild_mix_) {
+      const auto& system = batch.interleaved[1];
+      const auto mixed = recording_media::detail::mix(
+          {system[2 * frame], system[2 * frame + 1]}, batch.interleaved[2][frame]);
+      batch.interleaved[0][2 * frame] = mixed[0];
+      batch.interleaved[0][2 * frame + 1] = mixed[1];
     }
   }
   read_ += frames;

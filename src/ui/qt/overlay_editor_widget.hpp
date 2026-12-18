@@ -158,6 +158,7 @@ class OverlayEditorWidget final : public QWidget {
                             const AnnotationCoverageLayer &layer) const;
    void notify_preview_changed();
    void layout_controls();
+   void update_history_controls();
    void update_property_controls();
    void update_pending_text_editor_style();
    bool finish_pending_text_edit();

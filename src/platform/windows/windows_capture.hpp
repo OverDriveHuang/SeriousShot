@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/windows/windows_color.hpp"
+#include "platform/hotkey_clock.hpp"
 #include "platform/windows/windows_capture_policy.hpp"
 #include "platform/windows/windows_display_mode.hpp"
 #include "ports/capture_preview_ports.hpp"
@@ -7,6 +8,7 @@
 #include "platform/windows/windows_capture_work.hpp"
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -16,10 +18,13 @@ class WindowsIccProfile;
 class CaptureInFlightDiagnostics;
 struct WindowsCaptureNativeCalls;
 struct WindowsBorderlessAccess {
+  // AsyncStatus and AppCapabilityAccessStatus have overlapping values.
+  enum class Source { unmatched, unavailable, capability, async_status, timeout, hresult, exception };
   bool allowed{};
   std::uint32_t native_code{};
   const char* reason{"bordered_fallback"};
   std::optional<Error> error;
+  Source source{Source::unmatched};
 };
 WindowsBorderlessAccess windows_prepare_borderless_access();
 struct WindowsCaptureHooks {
@@ -77,6 +82,9 @@ Result<std::vector<WindowsDisplayInfo>, Error> windows_enumerate_displays(
     DiagnosticsPort* diagnostics = nullptr);
 Result<WindowsDisplayInfo, Error> windows_query_display_state(
     std::uintptr_t monitor, DiagnosticsPort* diagnostics = nullptr);
+// Lightweight per-enumeration picker snapshot, keyed by GDI source name.
+std::map<std::string, DisplayDynamicRange> windows_recording_display_ranges();
+Result<WindowsDisplayInfo, Error> windows_query_recording_display(std::uintptr_t monitor);
 // Read-only profile lookup, independent of the current HDR/ACM mode. Explicit
 // WCS scope selection is authoritative; an unconfigured profile uses the DC's
 // Windows default (which may be sRGB), never a hard-coded profile filename.
@@ -116,7 +124,7 @@ class WindowsCapturePort final : public CapturePort {
   void set_capture_options(WindowsCaptureOptions options);
   void capture(const CaptureBatchRequest& request, Completion completion) override;
   void cancel(SessionId session_id, OperationId operation_id) override;
-  bool busy() const;
+  bool busy(std::optional<HotkeyClock::time_point> pressed = {}) const;
   void shutdown();
   void diagnostic_snapshot();
   void set_displays(std::shared_ptr<const std::vector<WindowsDisplayInfo>> displays,

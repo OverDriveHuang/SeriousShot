@@ -1670,6 +1670,10 @@ Details: %1</translation>
             <source>No H.265 hardware encoder is available on this computer.</source>
             <translation>No H.265 hardware encoder is available on this computer.</translation>
         </message>
+        <message id="recording.intel_unavailable">
+            <source>Intel hardware H.265 encoding is unavailable for this display. Check the Intel graphics driver or select another display.</source>
+            <translation>Intel hardware H.265 encoding is unavailable for this display. Check the Intel graphics driver or select another display.</translation>
+        </message>
         <message id="recording.format_unavailable">
             <source>The selected recording format is unavailable.</source>
             <translation>The selected recording format is unavailable.</translation>
@@ -1717,8 +1721,8 @@ Details: %1</translation>
             <translation>High</translation>
         </message>
         <message id="recording.starting">
-            <source>Waiting for the first frame…</source>
-            <translation>Waiting for the first frame…</translation>
+            <source>Waiting</source>
+            <translation>Waiting</translation>
         </message>
         <message id="recording.chroma_fallback">
             <source>4:4:4 unavailable for this recording</source>

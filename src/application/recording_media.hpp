@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -112,6 +113,16 @@ struct MissingSample {
   Time source_time;
 };
 
+enum class GapReason { expired, capacity, final };
+
+struct Gap {
+  Source source;
+  GapReason reason;
+  Interval source_time;  // missing input in host time, excluding paused intervals
+  FrameIndex first_frame;
+  FrameIndex end_frame;  // exclusive, on the effective output grid
+};
+
 struct Batch {
   FrameIndex first_frame;  // effective PTS = first_frame / configured sample rate
   std::size_t frame_count;
@@ -122,6 +133,9 @@ struct Batch {
   // By source (System, Microphone): zero-valued grid points before the first
   // eligible native tap of an active segment. These require proved coverage.
   std::array<std::size_t, 2> alignment_padding{};
+  // Only the zero-filled output range in this batch. Report after successful
+  // submission and clip to the final playable frame count on a revised stop.
+  std::vector<Gap> gaps{};
 };
 
 // Owned by one serial media thread for one attempt. Capture callbacks transfer
@@ -142,6 +156,18 @@ class Audio {
   [[nodiscard]] std::size_t queued_blocks(Source) const;
 
   PushResult push(std::uint64_t attempt, Source, const Timeline&, PcmBlock);
+  // Opt-in recovery path. Retain uncovered windows on their original clock.
+  // On full, the caller still owns the payload and may retry the same packet.
+  // An accepted clock window can contain alignment padding alone. Only
+  // eligible native taps (including actual silence) allow a meter to recover.
+  PushResult push_recovering(std::uint64_t attempt, Source, const Timeline&, PcmBlock&&,
+                             bool* has_native_sample = nullptr);
+  // Count packets discarded wholly or partly by the recovery path.
+  [[nodiscard]] std::size_t clipped_packets(Source) const;
+  // Earliest boundary that would free the requested space. No boundary if
+  // already available or if the reservation itself exceeds the queue limits.
+  [[nodiscard]] std::optional<Time> release_through(Source, std::size_t reserve_frames,
+                                                    std::size_t reserve_blocks = 1) const;
   // Submit proven silence separately from a missing block or clock/endpoint
   // interruption. Status changes never manufacture coverage.
   PushResult prove_silence(std::uint64_t attempt, Source, const Timeline&, Interval, Time observed_through);
@@ -149,6 +175,11 @@ class Audio {
   // watermark. Submit overlapping boundary packets in full before settling;
   // observing a later PCM block cannot settle a source.
   bool settle(std::uint64_t attempt, Source, Time through);
+  // Instead of settle: consume contiguous input up to closed_through and
+  // commit missing ranges only up to expired_through. True iff a gap was
+  // newly committed, which does not imply that the source is still down.
+  bool advance_gaps(std::uint64_t attempt, Source, const Timeline&, Time closed_through,
+                    Time expired_through, GapReason);
   bool set_state(std::uint64_t attempt, Source, SourceState);
   bool seal(std::uint64_t attempt);
 
@@ -167,11 +198,29 @@ class Audio {
   [[nodiscard]] FrameIndex target_frames(const Timeline&, Time through) const;
 
  private:
+  struct Window {
+    Interval source_time;
+    std::shared_ptr<const PcmBlock> packet;
+  };
+
+  struct GapSpan {
+    Time end;
+    GapReason reason;
+  };
+
+  struct Expiry {
+    Time through;
+    GapReason reason;
+    bool added{};
+  };
+
   struct Input {
     std::size_t channels{};
     Level level;
-    std::map<Time, PcmBlock> blocks;
+    std::map<Time, Window> blocks;
+    std::map<Time, GapSpan> gaps;
     std::size_t queued_frames{};
+    std::size_t clipped_packets{};
     std::optional<Interval> metered;  // active-segment origin and latest observed packet end
     std::optional<Time> settled_through;
     std::optional<Time> covered_through;
@@ -185,10 +234,12 @@ class Audio {
   };
 
   [[nodiscard]] bool current(std::uint64_t attempt) const { return attempt == attempt_ && !sealed_; }
-  PushResult enqueue(Source, const Timeline&, PcmBlock, std::size_t frames);
-  [[nodiscard]] Time coverage(Input&, const std::vector<Interval>&);
+  PushResult push_packet(std::uint64_t attempt, Source, const Timeline&, PcmBlock&&, bool* has_native_sample);
+  PushResult enqueue(Source, const Timeline&, PcmBlock&&, std::size_t frames, bool* has_native_sample);
+  Time coverage(Input&, const std::vector<Interval>&, Expiry* = nullptr);
   [[nodiscard]] Progress progress(const std::vector<Interval>&);
-  bool observe_level(Input&, const PcmBlock&, Time active_begin);
+  bool observe_level(Input&, const Window&, Time active_begin);
+  void describe_gaps(Batch&, Source, Interval, Time effective_begin) const;
   // Causal zero-order hold on the common grid. No lookahead or fixed delay:
   // one source tap is held until the next, within the same active segment.
   [[nodiscard]] std::optional<Sample> sample(const Input&, Time active_begin, Time source_time) const;

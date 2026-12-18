@@ -26,6 +26,8 @@ struct RecordingScreen {
   PixelSize native_mode_size_px{};
   // Window-catalog coordinates may be measured independently of Qt placement.
   std::optional<LogicalRect> catalog_frame_points{};
+
+  [[nodiscard]] static DisplayDynamicRange range_from_current_edr(double edr);
 };
 
 struct RecordingWindowSelectionContext {
@@ -60,6 +62,7 @@ class RecordingOverlay {
 
   void open(std::vector<RecordingScreen>, const SettingsSnapshot&, RecordingWindowSelectionContext = {});
   void apply_settings(const SettingsSnapshot&);
+  void set_range_confirmed_handler(std::function<void(RecordingRange)> handler);
   void toggle(RecordingClock::time_point at);
   // Native entry points defer UI changes until input/menu dispatch unwinds.
   [[nodiscard]] std::function<void()> prepare_panel_request(
@@ -78,6 +81,7 @@ class RecordingOverlay {
   [[nodiscard]] bool selecting() const;
   [[nodiscard]] bool recording() const;
   [[nodiscard]] bool busy(std::optional<HotkeyClock::time_point> pressed = {}) const;
+  void set_diagnostics(DiagnosticsPort* port) { session_.set_diagnostics(port); }
 
  private:
   class Surface;
@@ -97,7 +101,12 @@ class RecordingOverlay {
   void accept_catalog(SessionId, OperationId, DisplayGeneration, Result<WindowSnapshot, Error>);
   void install_pending_catalog();
   void set_selection(Surface&, PixelRect, bool completed);
+  void apply_target_range(DisplayDynamicRange);
+  [[nodiscard]] bool refresh_selected_screen();
+  void reconcile_target_range();
+  [[nodiscard]] bool mode_available(int row) const;
   void update(const RecordingSessionState&);
+  void update_selection_feedback(const RecordingSessionState&);
   void finish(const RecordingEvent&);
   bool place_toolbar();
   QRect place_panel(QWidget&, QFrame&, QLabel&, bool active_hud);
@@ -157,6 +166,7 @@ class RecordingOverlay {
   ToolbarComboBox* audio_{};
   QToolButton* microphone_permission_{};
   QLabel* summary_{};
+  QLabel* waiting_{};
   QLabel* notice_{};
   QToolButton* action_{};
   QToolButton* close_{};
@@ -166,6 +176,9 @@ class RecordingOverlay {
   RecordingHotkeyClockSample shortcut_attempt_started_at_{};
   std::uint64_t shortcut_revision_{};
   RecordingAudioSelection shortcut_audio_{};
+  std::optional<DisplayId> shortcut_target_;
+  DisplayDynamicRange shortcut_display_range_{DisplayDynamicRange::unknown};
+  RecordingRange shortcut_range_{initial_recording_range};
   std::optional<SessionId> protection_attempt_;
   std::optional<HeldProtection> held_protection_;
   bool was_starting_{};
@@ -176,12 +189,23 @@ class RecordingOverlay {
   QTimer timer_;
   QTimer startup_;
   RecordingClock::time_point startup_deadline_;
+  // Display only. Starting a recording always requires the current resolved query.
+  std::optional<RecordingSelection> summary_selection_;
+  RecordingFormat summary_format_;
+  bool summary_fallback_{};
+  QString selection_issue_;
+  std::optional<Error> microphone_issue_;
+  std::optional<Error> system_issue_;
   QString retry_notice_;
+  std::optional<RecordingAudioSource> retry_source_;
+  bool retry_permission_{};
   QTimer save_indicator_;
   SaveFeedbackAnchor feedback_anchor_;
   std::optional<QPoint> toolbar_anchor_;
   std::string save_folder_;
   RecordingFormat format_;
+  std::optional<RecordingRange> preferred_range_;
+  std::function<void(RecordingRange)> range_confirmed_;
 };
 
 }  // namespace hdrshot

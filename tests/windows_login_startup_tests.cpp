@@ -62,6 +62,21 @@ int run(int argc,char** argv) {
   // Native locked replace preserves old bytes; stale target repair is explicit.
   const auto moved=executable+".old";HDRSHOT_CHECK(QFile::rename(executable,moved));
   HDRSHOT_CHECK(QFile::copy(app.applicationFilePath(),executable));
+  // Same-path upgrade with the exact StartupFolder record seen on Windows 11.
+  const auto upgraded_link = bytes(item);
+  approval = classify_windows_startup_approval_read(
+      ERROR_SUCCESS, REG_BINARY, QByteArray::fromHex("020000000000000000000000"));
+  HDRSHOT_CHECK(port.query().value().state == LoginStartupState::enabled);
+  const auto already_enabled = workflow.change_enabled(true);
+  HDRSHOT_CHECK(!already_enabled.query_error && !already_enabled.operation_error);
+  HDRSHOT_CHECK(already_enabled.snapshot.state == LoginStartupState::enabled && bytes(item) == upgraded_link);
+  approval = classify_windows_startup_approval_read(
+      ERROR_SUCCESS, REG_BINARY, QByteArray::fromHex("03000000723c80b19068dd01"));
+  HDRSHOT_CHECK(port.query().value().state == LoginStartupState::blocked);
+  const auto denied = workflow.change_enabled(true);
+  HDRSHOT_CHECK(!denied.query_error && denied.operation_error);
+  HDRSHOT_CHECK(denied.snapshot.state == LoginStartupState::blocked && bytes(item) == upgraded_link);
+  approval = WindowsStartupApproval::enabled;
   // Different directory forces an actual stale shortcut rather than same-path replacement.
   const auto new_exe=root.path()+"/stable/SeriousShot.exe";HDRSHOT_CHECK(QDir().mkpath(QFileInfo(new_exe).absolutePath()));
   HDRSHOT_CHECK(QFile::copy(app.applicationFilePath(),new_exe));
@@ -102,11 +117,33 @@ int run(int argc,char** argv) {
   for(const auto error:{ERROR_ACCESS_DENIED,ERROR_PATH_NOT_FOUND,ERROR_MORE_DATA})
     HDRSHOT_CHECK(classify_windows_startup_approval_read(error,REG_BINARY,QByteArray(12,0))==WindowsStartupApproval::unknown);
   HDRSHOT_CHECK(classify_windows_startup_approval_read(ERROR_SUCCESS,REG_BINARY,{})==WindowsStartupApproval::unknown);
-  HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,QByteArray(12,0))==WindowsStartupApproval::enabled);
-  auto blob=QByteArray(12,0);blob[0]=1;blob[11]=42;
-  HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,blob)==WindowsStartupApproval::blocked);
-  for(char state:{2,3,4}){blob[0]=state;HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,blob)==WindowsStartupApproval::unknown);}
-  blob=QByteArray(12,0);blob[11]=1;HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,blob)==WindowsStartupApproval::unknown);
+  for (char state : {0, 2, 6}) {
+    QByteArray blob(12, 0);
+    blob[0] = state;
+    HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::enabled);
+    for (int i = 1; i < 12; ++i) {
+      blob[i] = 1;
+      HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::unknown);
+      blob[i] = 0;
+    }
+  }
+  for (char state : {1, 3, 7}) {
+    QByteArray blob(12, 0);
+    blob[0] = state;
+    HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::blocked);
+    blob[11] = 42;
+    HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::blocked);
+    blob[1] = 1;
+    HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::unknown);
+  }
+  for (char state : {4, 5, 8, 9}) {
+    QByteArray blob(12, 0);
+    blob[0] = state;
+    HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::unknown);
+    blob[11] = 42;
+    HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY, blob) == WindowsStartupApproval::unknown);
+  }
+  HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,QByteArray(13,0))==WindowsStartupApproval::unknown);
   HDRSHOT_CHECK(decode_windows_startup_approval(REG_SZ,QByteArray(12,0))==WindowsStartupApproval::unknown);
   HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,QByteArray(11,0))==WindowsStartupApproval::unknown);
   HDRSHOT_CHECK(decode_windows_startup_approval(REG_BINARY,{})==WindowsStartupApproval::unknown);

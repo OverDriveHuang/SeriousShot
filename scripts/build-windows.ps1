@@ -57,6 +57,7 @@ try {
         Copy-Item -LiteralPath 'assets/licenses/Qt-Translations-BSD-3-Clause.txt' -Destination $licenses.FullName
         Copy-Item -LiteralPath 'assets/licenses/libsodium-LICENSE.txt' -Destination $licenses.FullName
         Copy-Item -LiteralPath 'assets/licenses/libarchive-COPYING.txt' -Destination $licenses.FullName
+        Copy-Item -LiteralPath 'assets/licenses/Intel-libvpl-LICENSE.txt' -Destination $licenses.FullName
         Copy-Item -LiteralPath 'assets/fonts/OFL.txt' -Destination $licenses.FullName
         Copy-Item -LiteralPath 'assets/color_profiles/CC0-1.0.txt' -Destination $licenses.FullName
         Copy-Item -LiteralPath 'build-windows-qt/_deps/ultrahdr-src/LICENSE' -Destination "$licenses/libultrahdr-LICENSE.txt"

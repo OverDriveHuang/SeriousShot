@@ -4,6 +4,8 @@
 #include "test_support.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/analyzer_window.hpp"
+#include "ui/qt/source_presentation_controller.hpp"
+#include <cmath>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEvent>
@@ -37,6 +39,122 @@ struct MouseFilter final : QObject {
     return false;
   }
 };
+void measure_empty_overlay(int count, QSize target_pixels = {}) {
+  const auto input = fixture();
+  auto made = make_windows_analysis_presenter();
+  HDRSHOT_CHECK(made.has_value());
+  auto presenter = std::move(made.value());
+  QWidget owner;
+  owner.setAttribute(Qt::WA_ShowWithoutActivating);
+  owner.setWindowOpacity(0);
+  owner.resize(480, 320);
+  AnalyzerSourceView source(&owner);
+  source.set_source_size({16, 8});
+  owner.show();
+  QCoreApplication::processEvents();
+  const double dpr = source.devicePixelRatioF();
+  // Only the explicit benchmark requires an exact physical pixel size.
+  if (target_pixels.isEmpty()) {
+    source.resize(240, 150);
+    target_pixels = source.size() * dpr;
+  } else {
+    source.resize(int(std::lround(target_pixels.width() / dpr)),
+                  int(std::lround(target_pixels.height() / dpr)));
+  }
+  const int width = target_pixels.width(), height = target_pixels.height();
+  auto *surface = source.presentation_surface();
+  QCoreApplication::processEvents();
+  const auto hwnd = reinterpret_cast<HWND>(surface->winId());
+  HDRSHOT_CHECK(hwnd && IsWindowVisible(hwnd));
+  SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_NOREDIRECTIONBITMAP);
+  SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  RECT client{};
+  HDRSHOT_CHECK(GetClientRect(hwnd, &client));
+  HDRSHOT_CHECK(client.right == width && client.bottom == height);
+
+  analysis::SourceView latest;
+  int frames = 0;
+  bool accepted = false;
+  SourcePresentationController controller(owner, source, [] {
+    SourcePresentationOptions options;
+    options.include_operation_overlay = true;
+    options.empty_overlay = EmptyOverlayPolicy::omit;
+    return options;
+  }, [&](analysis::SourceView frame, std::uintptr_t target) {
+    latest = std::move(frame);
+    ++frames;
+    auto result = presenter->present(input, latest, target);
+    accepted = result && result.value();
+    return accepted;
+  });
+  source.overlay_changed = [&] { controller.request_present(); };
+  const auto await_frame = [&](int previous) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    WindowsAnalysisPresentationStatus status;
+    do {
+      QCoreApplication::processEvents();
+      status = windows_analysis_presentation_status(*presenter);
+      if (frames > previous && (status.failed || !accepted ||
+                                status.completed_generation == status.requested))
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < until);
+    HDRSHOT_CHECK(frames > previous && accepted);
+    HDRSHOT_CHECK(status.failed == 0 && status.completed_generation == status.requested);
+    HDRSHOT_CHECK(latest.target_size == (PixelSize{width, height}));
+    HDRSHOT_CHECK_NEAR(latest.offset_x, source.image_rect().x() * dpr, 1e-9);
+    return status;
+  };
+
+  controller.request_present();
+  const auto initial = await_frame(0);
+  const auto raster_start = source.presentation_overlay_bytes();
+  const auto copy_start = controller.operation_overlay_copy_bytes();
+  int marked = 0;
+  auto last = initial;
+  for (int i = 1; i <= count; ++i) {
+    const auto previous = frames;
+    const auto x = latest.offset_x;
+    source.set_transform({false, 12., {double(i), 0.}});
+    last = await_frame(previous);
+    HDRSHOT_CHECK(latest.offset_x != x);
+    marked += bool(latest.operation_overlay);
+  }
+  const auto raster = source.presentation_overlay_bytes() - raster_start;
+  const auto copied = controller.operation_overlay_copy_bytes() - copy_start;
+  const auto uploaded = last.marks_upload_bytes - initial.marks_upload_bytes;
+  std::cout << "overlay " << width << 'x' << height << " dpr=" << dpr
+            << " pans=" << count << " completed=" << last.completed - initial.completed
+            << " marked=" << marked << " raster=" << raster
+            << " copied=" << copied << " uploaded=" << uploaded << '\n';
+  HDRSHOT_CHECK(last.completed - initial.completed >= std::uint64_t(count));
+  HDRSHOT_CHECK(!raster && !copied && !uploaded && !marked);
+  HDRSHOT_CHECK(!raster_start && !copy_start && !initial.marks_upload_bytes);
+
+  // Positive control for all three counters, cache hit, then last mark removed.
+  const auto bytes = std::uint64_t(width) * height * 4;
+  const auto previous = frames;
+  source.set_pins({{1, {8., 4.}, 1}});
+  const auto marked_status = await_frame(previous);
+  HDRSHOT_CHECK(bool(latest.operation_overlay));
+  std::weak_ptr<const analysis::UiImage> old_marks = latest.operation_overlay;
+  HDRSHOT_CHECK(source.presentation_overlay_bytes() == bytes);
+  HDRSHOT_CHECK(controller.operation_overlay_copy_bytes() == bytes);
+  HDRSHOT_CHECK(marked_status.marks_upload_bytes == bytes);
+  controller.request_present();
+  HDRSHOT_CHECK(await_frame(frames).marks_upload_bytes == bytes);
+  HDRSHOT_CHECK(latest.operation_overlay == old_marks.lock());
+  source.set_pins({});
+  HDRSHOT_CHECK(await_frame(frames).marks_upload_bytes == bytes);
+  HDRSHOT_CHECK(!latest.operation_overlay && old_marks.expired());
+  HDRSHOT_CHECK(source.presentation_overlay_bytes() == bytes);
+  HDRSHOT_CHECK(controller.operation_overlay_copy_bytes() == bytes);
+  source.overlay_changed = {};
+  controller.stop();
+}
+
 void native_source_child_composes_and_receives_input() {
   const auto input = fixture();
   auto window = std::make_unique<AnalyzerWindow>(input, std::string{});
@@ -148,7 +266,12 @@ int main(int argc, char **argv) {
     std::cout << "SKIP: no available desktop display\n";
     return 77;
   }
+  if (app.arguments().contains("--empty-overlay-4k"))
+    return hdrshot::test::run({{"100 empty 4K pans", [] {
+      measure_empty_overlay(100, {3840, 2160});
+    }}});
   return hdrshot::test::run(
       {{"hidden analyzer HWND presentation and input",
-        native_source_child_composes_and_receives_input}});
+        native_source_child_composes_and_receives_input},
+       {"empty pans and cached marks on HWND", [] { measure_empty_overlay(3); }}});
 }

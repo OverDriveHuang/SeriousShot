@@ -240,7 +240,7 @@ void MacQtAnalyzerController::install(std::shared_ptr<Window> runtime) {
                                 result.error());
       runtime->widget->show_display_error(readable_error(result.error()));
     }
-  });
+  }, EmptyOverlayPolicy::omit);
   window->set_preferences_changed([guard](std::string json) {
     if (!guard || guard->shutting_down_)
       return;

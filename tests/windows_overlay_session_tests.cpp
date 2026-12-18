@@ -1126,6 +1126,9 @@ void two_top_level_native_overlay_session(bool drag_selection,
     HDRSHOT_CHECK(PostMessageW(keyboard_target, WM_KEYDOWN, VK_RETURN, 0));
     HDRSHOT_CHECK(PostMessageW(keyboard_target, WM_KEYUP, VK_RETURN, 0));
   } else {
+    // Never send a system-wide Enter if another window has taken focus.
+    const HWND target = reinterpret_cast<HWND>(hosts[1]->winId());
+    HDRSHOT_CHECK(GetForegroundWindow() == target && GetFocus() == target);
     HDRSHOT_CHECK(send_key(VK_RETURN, false));
     HDRSHOT_CHECK(send_key(VK_RETURN, true));
   }

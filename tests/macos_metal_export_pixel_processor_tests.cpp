@@ -182,6 +182,35 @@ void hdr_annotation_is_composited_and_counted_without_reading_hidden_source() {
   HDRSHOT_CHECK(actual.value().content_light == expected.value().content_light);
 }
 
+void empty_and_marked_exports_alternate_on_one_processor() {
+  auto source = frame(0, 0x3C00);
+  source.encoding.transfer = TransferFunction::linear;
+  const auto view = FrameCropper::view(source);
+  const auto empty = empty_plan();
+  auto marked = empty;
+  marked.source_visible_spans = {{0, 0, 1}};
+  marked.annotation_owned_spans = {{0, 1, 1, ObjectId{1}, 0x000000}};
+  auto metal = processor();
+  for (const bool covered : {false, true, false, true}) {
+    const auto& plan = covered ? marked : empty;
+    const auto png = metal->process({&view, &plan, sdr_plan(), PqDiffuseWhite::nits_203});
+    const auto jpeg = metal->render({&view, &plan, 203});
+    HDRSHOT_CHECK(png && jpeg);
+    HDRSHOT_CHECK(png.value().rgb_u16.at(3) == (covered ? 0 : 65535));
+    HDRSHOT_CHECK(jpeg.value().rgba_half.at(4) == (covered ? 0 : 0x3C00));
+    HDRSHOT_CHECK(jpeg.value().maximum_linear_component == (covered ? 0.0 : 1.0));
+    HDRSHOT_CHECK(jpeg.value().source_visible_maximum_linear_component == (covered ? 0.0 : 1.0));
+  }
+
+  // An empty annotation list does not make a gap in source coverage valid.
+  auto gap = empty;
+  gap.source_visible_spans = {{0, 0, 1}};
+  const auto png = metal->process({&view, &gap, sdr_plan(), PqDiffuseWhite::nits_203});
+  const auto jpeg = metal->render({&view, &gap, 203});
+  HDRSHOT_CHECK(!png && png.error().safe_context.at("reason") == "invalid_pixel_plan");
+  HDRSHOT_CHECK(!jpeg && jpeg.error().safe_context.at("reason") == "invalid_pixel_plan");
+}
+
 void malformed_pixel_plan_is_rejected_before_gpu_execution() {
   const auto source = frame(0x3800, 0x3800);
   const auto view = FrameCropper::view(source);
@@ -421,6 +450,7 @@ int main() {
       {"Metal HDR matches FP32 100/203 nit reference", hdr_gpu_matches_fp32_cpu_reference_for_both_diffuse_whites},
       {"Metal skips annotation-hidden source", opaque_annotation_skips_hidden_non_finite_source},
       {"Metal HDR counts opaque annotation", hdr_annotation_is_composited_and_counted_without_reading_hidden_source},
+      {"Metal PNG/JPEG alternate empty and marked plans", empty_and_marked_exports_alternate_on_one_processor},
       {"Metal rejects overlapping pixel plan", malformed_pixel_plan_is_rejected_before_gpu_execution},
       {"Metal Ultra HDR input matches CPU linear P3 reference",
        ultra_hdr_renderer_matches_cpu_linear_p3_reference},

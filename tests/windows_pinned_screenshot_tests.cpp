@@ -2,6 +2,9 @@
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "platform/windows/windows_d3d_export.hpp"
 #include "platform/windows/windows_color.hpp"
+#include "platform/windows/windows_gpu_source.hpp"
+#include "domain/color/extended_p3_mapper.hpp"
+#include "adapters/shared/libultrahdr_encoder.hpp"
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "application/clean_content_cache.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
@@ -83,6 +86,83 @@ ExportSnapshot fixture(bool hdr) {
                            snapshot.selection.desktop_rect,
                            AnnotationScale::from(1).value()});
   return snapshot;
+}
+class CountedGpuSource final : public LinearSource {
+ public:
+  explicit CountedGpuSource(LinearSourceRef source) : source_(std::move(source)) {}
+  PixelSize size_px() const override { return source_->size_px(); }
+  std::size_t byte_count() const override { return source_->byte_count(); }
+  Result<bool,Error> wait_until_ready() const override { return source_->wait_until_ready(); }
+  Result<LinearFloatPixels,Error> read_region(PixelRect rect) const override {
+    reads.push_back(rect);
+    if (fail) return Result<LinearFloatPixels,Error>::failure(
+        {ErrorCode::invalid_input,"CountedGpuSource",Retryability::never,{}});
+    return source_->read_region(rect);
+  }
+  mutable std::vector<PixelRect> reads;
+  bool fail{};
+ private:
+  LinearSourceRef source_;
+};
+class CaptureClipboard final : public ClipboardPort {
+ public:
+  std::vector<std::uint8_t> bytes;
+  Result<ClipboardReceipt,Error> write(const ClipboardWriteRequest &request) override {
+    bytes.assign(request.bytes.begin(),request.bytes.end());
+    return Result<ClipboardReceipt,Error>::success({bytes.size(),request.mime_types});
+  }
+};
+
+void single_readback_per_operation() {
+  auto processor=WindowsD3DExportPixelProcessor::create();
+  auto backend=make_windows_analysis_backend();
+  HDRSHOT_CHECK(processor && backend);
+  WindowsLinearP3RangeProbe range;
+  LibUltraHdrEncoder jpeg;
+  bool once=true;
+  for (bool hdr : {false,true}) {
+    auto snapshot=fixture(hdr);
+    auto desktop=std::make_shared<FrozenDesktop>(*snapshot.frozen_desktop);
+    auto &segment=desktop->canonical_segments.front();
+    std::vector<std::uint16_t> half;
+    for (float sample:segment.rgba_float) half.push_back(ExtendedP3Mapper::encode_binary16(sample));
+    auto native=windows_normalize_scrgb_source(segment.size_px,std::move(half),1.0F,1.0);
+    HDRSHOT_CHECK(native.has_value());
+    const auto counted=std::make_shared<CountedGpuSource>(native.value());
+    segment.rgba_float={};
+    segment.linear_source=counted;
+    snapshot.frozen_desktop=desktop;
+    auto verify=[&](const char *path) {
+      const auto n=counted->reads.size();
+      std::cout<<"readback path="<<path<<" hdr="<<hdr<<" count="<<n
+               <<" bytes="<<n*240*144*16<<'\n';
+      for (const auto &rect:counted->reads)
+        HDRSHOT_CHECK((rect==PixelRect{16,8,240,144}));
+      once=once && n==1;
+      counted->reads.clear();
+    };
+    auto png=ExportWorkflow::prepare(snapshot,nullptr,processor.value().get(),nullptr,nullptr,&range);
+    HDRSHOT_CHECK(png && !png.value().artifact.bytes.empty());
+    verify("png");
+    CaptureClipboard clipboard;
+    auto copied=ExportWorkflow::copy(snapshot,clipboard,nullptr,processor.value().get(),nullptr,nullptr,&range);
+    HDRSHOT_CHECK(copied && clipboard.bytes==png.value().artifact.bytes);
+    verify("copy");
+    auto analysis=AnalysisWorkflow::prepare(snapshot,*backend.value().port,&range);
+    HDRSHOT_CHECK(analysis && analysis.value().input.is_hdr==hdr);
+    verify("analysis");
+    auto pin=prepare_windows_pinned_screenshot(snapshot);
+    HDRSHOT_CHECK(pin && pin.value().image.input.is_hdr==hdr);
+    verify("pin");
+    snapshot.save_format=SaveFormat::ultra_hdr_jpeg;
+    auto encoded=ExportWorkflow::prepare(snapshot,nullptr,processor.value().get(),processor.value().get(),&jpeg,&range);
+    HDRSHOT_CHECK(encoded && !encoded.value().artifact.bytes.empty());
+    verify("jpeg");
+    counted->fail=true;
+    HDRSHOT_CHECK(!AnalysisWorkflow::prepare(snapshot,*backend.value().port,&range));
+    verify("read-error");
+  }
+  HDRSHOT_CHECK(once);
 }
 void native_content() {
   for(bool hdr:{false,true}) {
@@ -322,6 +402,64 @@ bool interactive_desktop() {
   wchar_t name[128]{};GetClassNameW(WindowFromPoint(center),name,128);
   return same && std::wstring_view(name)!=L"LockScreenBackstopFrame";
 }
+void thumbnail_skips_invalid_client_and_recovers() {
+  auto source = make_cpu_analysis_source({240,144}, analysis::FloatImage(240*144, {.2f,.3f,.4f,1.f}));
+  HDRSHOT_CHECK(source.has_value());
+  QSize client;
+  int queries = 0, submissions = 0;
+  analysis::SourceView last;
+  PinnedScreenshotWindow window({source.value(),1,false}, {});
+  auto *preview = window.preview();
+  preview->thumbnail_pixel_size = [&](std::uintptr_t) { ++queries; return client; };
+  preview->present = [&](int i, auto view, auto) {
+    if (i == 0) { ++submissions; last = view; }
+    return true;
+  };
+  window.setWindowOpacity(0);
+  window.show();
+  auto *collapse = window.findChild<QToolButton *>("pinCollapse");
+  HDRSHOT_CHECK(collapse);
+  collapse->click();
+  HDRSHOT_CHECK(spin([&] { return queries > 0; }));
+  HDRSHOT_CHECK(submissions == 0);
+  auto *surface = preview->source(0).presentation_widget();
+  for (QSize next : {QSize(48,0), QSize(0,30), QSize(48,30)}) {
+    const auto before = queries;
+    client = next;
+    QEvent event(QEvent::DevicePixelRatioChange);
+    QApplication::sendEvent(surface, &event);
+    HDRSHOT_CHECK(spin([&] { return queries > before; }));
+    if (next.isEmpty()) HDRSHOT_CHECK(submissions == 0);
+  }
+  HDRSHOT_CHECK(submissions > 0 && last.target_size == (PixelSize{48,30}));
+  HDRSHOT_CHECK_NEAR(last.scale, .2, 1e-12);
+  HDRSHOT_CHECK_NEAR(last.offset_x, 0., 1e-12);
+  HDRSHOT_CHECK_NEAR(last.offset_y, .6, 1e-12);
+  window.close();
+}
+
+// Diagnostics only. The caller still asserts the original first sample.
+void observe_gradient_failure(QRect region, QPoint left, QPoint right, int threshold,
+                              const AnalysisPresenterPort &presenter) {
+  QElapsedTimer timer;
+  timer.start();
+  int samples = 0;
+  while (timer.elapsed() < 2000) {
+    wait(16);
+    if (timer.elapsed() >= 2000) break;
+    const auto pixels = desktop_region(region);
+    ++samples;
+    const int l = pixels.pixelColor(left).red(), r = pixels.pixelColor(right).red();
+    if (r - l > threshold) {
+      const auto status = windows_analysis_presentation_status(presenter);
+      std::cout << "gradient_recovery_ms=" << timer.elapsed() << " samples=" << samples
+                << " left=" << l << " right=" << r << " requested=" << status.requested
+                << " completed_generation=" << status.completed_generation << '\n';
+      return;
+    }
+  }
+  std::cout << "gradient_recovery_ms=none samples=" << samples << '\n';
+}
 void decoration_and_preview() {
   auto prepared=prepare_windows_pinned_screenshot(fixture(false));HDRSHOT_CHECK(prepared.has_value());
   auto &data=prepared.value();
@@ -361,6 +499,12 @@ void decoration_and_preview() {
     const int left=pixels.pixelColor(pixels.width()/4,pixels.height()/2).red();
     const int right=pixels.pixelColor(3*pixels.width()/4,pixels.height()/2).red();
     std::cout<<"visible_gradient width="<<pixels.width()<<" left="<<left<<" right="<<right<<'\n';
+    if (right-left<=70) {
+      const int index = &surface == preview->source(0).presentation_widget() ? 0 : 1;
+      observe_gradient_failure(QRect(r.left,r.top,r.right-r.left,r.bottom-r.top),
+          {pixels.width()/4,pixels.height()/2}, {3*pixels.width()/4,pixels.height()/2},
+          70, *data.auxiliary[std::size_t(index)].presenter);
+    }
     HDRSHOT_CHECK(right-left>70);
   };
   const auto hwnd=reinterpret_cast<HWND>(window.winId());
@@ -489,7 +633,30 @@ void cross_dpi() {
   HDRSHOT_CHECK(data.attach_window(window).has_value());
   auto *preview=window.preview();
   preview->configure_window=[&](QWidget &card){native->configure_preview(card,window);};
-  preview->present=[&](int i,auto view,auto surface){frames[std::size_t(i+1)]=view;return data.auxiliary[std::size_t(i)].presenter->present(data.image.input,view,surface).has_value();};
+  HDRSHOT_CHECK(bool(preview->thumbnail_pixel_size));
+  std::uint64_t thumbnail_generation = 0;
+  int thumbnail_mismatches = 0;
+  preview->present = [&](int i, auto view, auto surface) {
+    frames[std::size_t(i+1)] = view;
+    auto &presenter = *data.auxiliary[std::size_t(i)].presenter;
+    RECT client{};
+    const bool measured = i == 0 && GetClientRect(reinterpret_cast<HWND>(surface), &client);
+    const auto result = presenter.present(data.image.input, view, surface);
+    if (i == 0) {
+      const auto status = windows_analysis_presentation_status(presenter);
+      const bool accepted = result && result.value();
+      if (accepted) thumbnail_generation = status.requested;
+      if (!measured || view.target_size.width != client.right ||
+          view.target_size.height != client.bottom) ++thumbnail_mismatches;
+      std::cout << "thumbnail_submit hwnd=" << reinterpret_cast<HWND>(surface)
+                << " client=" << client.right << 'x' << client.bottom
+                << " frame=" << view.target_size.width << 'x' << view.target_size.height
+                << " scale=" << view.scale << " offset=" << view.offset_x << ',' << view.offset_y
+                << " accepted=" << accepted << " requested=" << status.requested
+                << " display_generation=" << status.display_generation << '\n';
+    }
+    return result.has_value();
+  };
   for(int i=0;i<2;++i)HDRSHOT_CHECK(data.auxiliary[std::size_t(i)].attach(preview->host(i),
       *preview->source(i).presentation_surface(),[&,i]{preview->refresh(i);},[](Error){HDRSHOT_CHECK(false);}).has_value());
   window.show();native->set_always_on_top(window,true);native->bring_forward(window);wait(500);
@@ -516,6 +683,18 @@ void cross_dpi() {
       DeleteObject(region);if(node==reinterpret_cast<HWND>(source.window()->winId()))break;
     }
     HDRSHOT_CHECK(frame.target_size.width==r.right && frame.target_size.height==r.bottom);
+    if (index == 1) {
+      const auto status = windows_analysis_presentation_status(presenter);
+      std::cout << "thumbnail_completed generation=" << status.completed_generation
+                << " display_generation=" << status.completed_display_generation
+                << " mismatches=" << thumbnail_mismatches << '\n';
+      HDRSHOT_CHECK(thumbnail_mismatches == 0 && thumbnail_generation > 0);
+      HDRSHOT_CHECK(status.completed_generation == thumbnail_generation);
+      const double fit = std::min(double(r.right)/240., double(r.bottom)/144.);
+      HDRSHOT_CHECK_NEAR(frame.scale, fit, 1e-12);
+      HDRSHOT_CHECK_NEAR(frame.offset_x, (r.right-240.*fit)*.5, 1e-12);
+      HDRSHOT_CHECK_NEAR(frame.offset_y, (r.bottom-144.*fit)*.5, 1e-12);
+    }
     const auto pixels=desktop_region(QRect(origin.x,origin.y,r.right,r.bottom));
     const auto folder=qEnvironmentVariable("HDRSHOT_PIN_NATIVE_CAPTURE");
     if(!folder.isEmpty()) {QDir().mkpath(folder);HDRSHOT_CHECK(pixels.save(folder+QString("/%1-%2-%3.png").arg(stage).arg(index).arg(source.devicePixelRatioF())));}
@@ -526,6 +705,11 @@ void cross_dpi() {
       const auto left=pixels.pixelColor(qRound((image.x()+image.width()*.25)*sx),qRound((image.y()+image.height()*y)*sy));
       const auto right=pixels.pixelColor(qRound((image.x()+image.width()*.75)*sx),qRound((image.y()+image.height()*y)*sy));
       std::cout<<"pixels y="<<y<<" left="<<left.red()<<" right="<<right.red()<<'\n';
+      if (right.red()-left.red()<=65)
+        observe_gradient_failure(QRect(origin.x,origin.y,r.right,r.bottom),
+            {qRound((image.x()+image.width()*.25)*sx),qRound((image.y()+image.height()*y)*sy)},
+            {qRound((image.x()+image.width()*.75)*sx),qRound((image.y()+image.height()*y)*sy)},
+            65, presenter);
       HDRSHOT_CHECK(right.red()-left.red()>65);
     }
   };
@@ -589,6 +773,10 @@ int main(int argc,char **argv) {
     if(!interactive_desktop()) {std::cout<<"SKIP: no interactive Windows desktop/input queue\n";return 77;}
     return hdrshot::test::run({{"Windows composed desktop passive hover",desktop_hover}});
   }
+  if(argc>1 && std::string_view(argv[1])=="--roi-readback")
+    return hdrshot::test::run({{"readback per operation",single_readback_per_operation}});
   return hdrshot::test::run({{"Windows pinned content and HWND",native_content},
+                            {"readback per operation",single_readback_per_operation},
+                            {"thumbnail invalid client and recovery",thumbnail_skips_invalid_client_and_recovers},
                             {"Windows decoration collapse and native preview",decoration_and_preview}});
 }

@@ -66,20 +66,30 @@ class ToolbarComboRowDelegate final : public QStyledItemDelegate {
       painter->setBrush(theme.active);
       painter->drawRoundedRect(QRectF(option.rect), 6, 6);
     }
-    const QColor ink = !enabled ? combo_->palette().color(QPalette::Disabled, QPalette::Text)
+    QColor ink = !enabled ? combo_->palette().color(QPalette::Disabled, QPalette::Text)
         : active ? theme.active_text : theme.text;
-    painter->setPen(ink);
     painter->setFont(styled.font);
+    const qreal x = option.rect.left() + 12 - inset;
     const qreal y = option.rect.center().y() + .5;
     const bool checked = combo_->is_check_list()
         ? index.data(Qt::CheckStateRole).toInt() == Qt::Checked
         : index.row() == combo_->currentIndex();
     if (checked) {
-      const qreal x = option.rect.left() + 12 - inset;
       QPainterPath tick;
       tick.moveTo(x + 1, y); tick.lineTo(x + 5, y + 4); tick.lineTo(x + 12, y - 5);
       painter->setPen(QPen(ink, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
       painter->drawPath(tick);
+    } else if (!enabled && !combo_->is_check_list()) {
+      // Toolbar QSS can give disabled and normal text the same color. Use the
+      // existing check column to signal an unavailable choice without color alone.
+      ink = theme.text;
+      ink.setAlpha(140);
+      painter->setBrush(Qt::NoBrush);
+      painter->setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap));
+      const QPointF center(x + 6, y);
+      painter->drawEllipse(center, 5, 5);
+      painter->drawLine(center - QPointF(3.5, 3.5), center + QPointF(3.5, 3.5));
+      ink.setAlpha(110);
     }
     painter->setPen(ink);
     const auto label = QRectF(option.rect).adjusted(text_left - inset, 0, -(right_padding - inset), 0);
@@ -223,6 +233,9 @@ class ToolbarComboPopup final : public QWidget {
 ToolbarComboBox::ToolbarComboBox(QWidget* parent)
     : QComboBox(parent), popup_(new ToolbarComboPopup(this)) { setMouseTracking(true); }
 ToolbarComboBox::~ToolbarComboBox() { delete popup_; }
+void ToolbarComboBox::set_commit_guard(std::function<bool()> guard) {
+  commit_guard_ = std::move(guard);
+}
 void ToolbarComboBox::set_check_list(std::function<void()> changed) {
   check_changed_ = std::move(changed);
   if (is_check_list()) setCurrentIndex(-1);
@@ -336,12 +349,14 @@ void ToolbarComboBox::keyPressEvent(QKeyEvent* event) {
     event->accept();
   } else if (is_check_list()) {
     QWidget::keyPressEvent(event);
+  } else if (commit_guard_ && !commit_guard_()) {
+    event->accept();
   } else {
     QComboBox::keyPressEvent(event);
   }
 }
 void ToolbarComboBox::wheelEvent(QWheelEvent* event) {
-  if (is_check_list()) event->ignore();
+  if (is_check_list() || (commit_guard_ && !commit_guard_())) event->ignore();
   else QComboBox::wheelEvent(event);
 }
 void ToolbarComboBox::hideEvent(QHideEvent* event) {
@@ -355,8 +370,10 @@ void ToolbarComboBox::changeEvent(QEvent* event) {
   update();
 }
 void ToolbarComboBox::commit_row(const int row) {
+  if (!isEnabled() || !popup_->isVisible() || (commit_guard_ && !commit_guard_())) return;
+  const auto index = model()->index(row, modelColumn(), rootModelIndex());
+  if (!index.isValid() || !(index.flags() & Qt::ItemIsEnabled)) return;
   if (is_check_list()) {
-    const auto index = model()->index(row, modelColumn(), rootModelIndex());
     const bool checked = index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
     if (model()->setData(index, checked ? Qt::Unchecked : Qt::Checked, Qt::CheckStateRole)) check_changed_();
     return;

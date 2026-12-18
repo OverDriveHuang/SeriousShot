@@ -1,6 +1,6 @@
 # 从源码构建 SeriousShot
 
-最后更新：2026-11-04 13:18:48 CST
+最后更新：2026-12-13 11:06:00 CST
 
 [返回产品介绍](../README.md)
 
@@ -26,6 +26,8 @@ Qt 图形构建需要同一套 6.11.2 SDK 的 LinguistTools 和 Qt Translations�
 
 ## Windows
 
+Windows Qt 构建会下载并校验 Intel libvpl 2.17.0，静态链接分发器。离线时可将 `-DFETCHCONTENT_SOURCE_DIR_INTEL_VPL=<已校验的 libvpl 2.17.0 源码目录>` 传给 CMake。运行应用无需另装开发工具包，Intel 编码需要驱动提供 oneVPL 2.x 硬件运行时。
+
 需要 Windows 11、MSVC x64 / Windows SDK、CMake、Ninja 和 Qt 6.11.2。需要 Python 3.9 或更高版本；Qt 安装脚本还需要 requests 与 py7zr。将 zlib 1.3.1 的源码和安装结果分别准备至 `.build-tools/zlib/src` 与 `.build-tools/zlib/install`，或按本机环境调整 preset 的 `ZLIB_ROOT`。
 
 ```powershell
@@ -50,7 +52,7 @@ Windows 已接入原生分析器、命令行截图，以及 Legacy／ACM／HDR �
 
 仓库包含 CMake 引用的合成输入探针，不包含用户截图。公开快照的逐文件校验记录在 `.seriousshot-export.json`。
 
-正式分发前还需要框架部署、签名和许可审查。项目主许可证仍未指定；第三方声明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+正式分发前还需要框架部署、签名和许可审查。项目采用 [MIT 许可证](../LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
 
 更新器构建选项：正式渠道使用 `HDRSHOT_UPDATE_CHANNEL=stable` 与正式 `HDRSHOT_UPDATE_PUBLIC_KEY`、`HDRSHOT_UPDATE_KEY_ID`；测试渠道须显式启用 `HDRSHOT_UPDATE_TESTING` 并配置独立测试公钥。私钥不得编入客户端。`HDRSHOT_WINDOWS_UPDATE_NATIVE_VALIDATED` 默认关闭，只有完成 Windows 原生更新事务验收后才启用自动覆盖；macOS 当前使用 DMG 安装路径。Windows 构建脚本已调用更新依赖准备脚本。
 

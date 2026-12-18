@@ -273,6 +273,7 @@ AnalyzerWindow::AnalyzerWindow(analysis::Input input, std::string preferences,
     options.false_color = false_color_;
     options.mask = request_.mask;
     options.include_operation_overlay = true;
+    options.empty_overlay = empty_overlay_;
     return options;
   }, [this](analysis::SourceView view, std::uintptr_t surface) {
     if (!present_handler_)
@@ -341,8 +342,10 @@ void AnalyzerWindow::set_export_handler(
   export_handler_ = std::move(h);
 }
 void AnalyzerWindow::set_present_handler(
-    std::function<void(analysis::SourceView, std::uintptr_t)> h) {
+    std::function<void(analysis::SourceView, std::uintptr_t)> h,
+    EmptyOverlayPolicy empty_overlay) {
   present_handler_ = std::move(h);
+  empty_overlay_ = empty_overlay;
   present();
 }
 void AnalyzerWindow::set_preferences_changed(

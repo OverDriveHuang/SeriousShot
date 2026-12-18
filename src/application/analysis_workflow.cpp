@@ -118,16 +118,21 @@ AnalysisWorkflow::prepare(const ExportSnapshot &snapshot,
         failure("clean_annotations_required"));
   const RangeProbeOptimization optimization{
       view.value().display_dynamic_range == DisplayDynamicRange::sdr};
+  std::optional<RangeProbeReadback> readback;
   auto fit =
       range_probe
-          ? range_probe->probe(view.value(), plan.value(), optimization)
+          ? range_probe->probe_with_readback(view.value(), plan.value(), optimization, readback)
           : SourceRangeProbe::probe(view.value(), plan.value(), optimization);
   if (!fit)
     return Result<PreparedAnalysis, Error>::failure(fit.error());
   auto classified = OutputClassifier::classify({fit.value()});
   if (!classified)
     return Result<PreparedAnalysis, Error>::failure(classified.error());
-  auto clean = executor.prepare(view.value(), plan.value());
+  if (readback && !readback->matches(view.value()))
+    return Result<PreparedAnalysis, Error>::failure(failure("mismatched_range_readback"));
+  auto clean = executor.prepare(readback ? FrameCropper::view(readback->frame) : view.value(),
+                                plan.value());
+  readback.reset();
   if (!clean)
     return Result<PreparedAnalysis, Error>::failure(clean.error());
   if (!clean.value() || clean.value()->size_px() != view.value().size_px)

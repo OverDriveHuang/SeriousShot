@@ -9,6 +9,8 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
+#include <initializer_list>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -45,12 +47,28 @@ std::optional<Integer> native_integer(const std::string& text) {
   if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return {};
   return value;
 }
+bool recording_publish(const DiagnosticEvent& event) {
+  return event.subsystem == "recording" && field(event, "operation") == "publish";
+}
 QByteArray native_fields(const DiagnosticEvent& event) {
   QByteArray out;
   if (const auto code = native_integer<std::uint32_t>(field(event, "hresult"))) {
     out += " hresult=0x" + QByteArray::number(*code, 16).rightJustified(8, '0').toUpper();
   }
-  if (const auto code = native_integer<std::int64_t>(field(event, "nativeCode")))
+  auto value = field(event, "nativeCode");
+  if (recording_publish(event) && value.empty()) value = field(event, "native_error");
+#ifdef _WIN32
+  // QtRecordingFile historically stored the DWORD as a signed int.
+  if (recording_publish(event) || (event.subsystem == "recording" &&
+      (field(event, "nativeDomain") == "Win32" || field(event, "api") == "MoveFileExW"))) {
+    if (const auto code = native_integer<std::uint32_t>(value))
+      out += " nativeCode=" + QByteArray::number(*code);
+    else if (const auto legacy = native_integer<std::int32_t>(value))
+      out += " nativeCode=" + QByteArray::number(static_cast<std::uint32_t>(*legacy));
+    return out;
+  }
+#endif
+  if (const auto code = native_integer<std::int64_t>(value))
     out += " nativeCode=" + QByteArray::number(static_cast<qlonglong>(*code));
   return out;
 }
@@ -62,7 +80,121 @@ bool owned_log(const QFileInfo& info) {
        pattern.match(info.fileName()).hasMatch());
 }
 
-QByteArray detailed_fields(const DiagnosticEvent& event) {
+bool recording_reason(std::string_view value) {
+  // Recording errors may also contain device names and localized text.
+  // Even a syntactically valid token is not necessarily a reason code.
+  static constexpr std::string_view allowed[]{
+      "packet_unreadable", "packet_not_ready", "packet_format", "packet_time", "pcm_copy",
+      "nonfinite", "device_position", "clock_delta", "future_clock", "clock_regression",
+      "ingress_full", "pcm_rejected", "source_timeout", "microphone_input", "system_audio_input",
+      "microphone_permission_denied", "microphone_permission_required", "source_resumed",
+      "gap_expired", "gap_capacity", "gap_final", "source_unavailable", "source_available",
+      "diagnostics_omitted", "candidate_clock", "candidate_pixel_format", "vt_first_status",
+      "vt_first_dropped", "vt_first_not_ready", "vt_first_pts", "vt_first_non_sync",
+      "writer_first_append", "vt_first_timeout", "startup_snapshot_output", "window_exclusion",
+      "recording_audio_continuity", "recording_media_stalled", "recording_audio_finalize",
+      "stream_stop", "stream_stop_timeout", "stream_output_remove", "hevc_drain",
+      "recording_audio_queue", "recording_first_sync", "recording_first_frame_mismatch",
+      "recording_receipt_mismatch", "first_frame_timeout", "display_changed", "display_filter",
+      "display_lookup", "display_scale_changed", "hardware_hevc_unavailable", "hevc_open",
+      "hevc_output", "hevc_submit", "metal_conversion", "metal_setup", "mp4_trim",
+      "mp4_trim_duration", "mp4_verify", "screen_capture", "screen_stream_stopped", "stream_output",
+      "stream_start", "writer_open", "writer_append", "writer_finish", "recording_finalize",
+      "recording_pause", "recording_resolve", "recording_resume_frame", "recording_verify",
+      "recording_write", "selection_out_of_bounds", "selection_too_small", "codec", "duration", "open",
+      // Fixed stage codes from windows_recording_video.cpp. Its detail field is free-form.
+      "capture_arrival", "capture_closed", "capture_frame", "capture_start", "capture_target_closed",
+      "capture_texture", "chroma_444", "current_format", "display_size", "encode_frame", "encoder_drain",
+      "intel_hevc_unavailable", "invalid_frame", "video_finalize", "video_no_samples", "video_open",
+      "video_write", "display_range", "wasapi", "data_discontinuity", "first_packet_timeout", "video_submit", "media_wait",
+      "publish", "audio_source_unsupported", "audio_source_unavailable", "audio_source_permission",
+      "wgc_unmatched", "wgc_unavailable", "wgc_denied", "wgc_async", "wgc_timeout", "wgc_access_error",
+      "wgc_set_error", "wgc_read_error", "wgc_border_on", "wgc_border_off"};
+  return std::ranges::find(allowed, value) != std::end(allowed);
+}
+
+bool recording_api(std::string_view value) {
+  static constexpr std::string_view allowed[]{
+      "com_initialize", "enumerator", "default_device", "capture_activate", "mix_format",
+      "format_support", "capture_initialize", "capture_service", "device_period", "capture_size",
+      "render_activate", "render_initialize", "render_size", "render_service", "render_start",
+      "capture_start", "render_padding", "render_get_buffer", "render_release_buffer",
+      "capture_get_buffer", "capture_release_buffer", "capture_stop", "render_stop",
+      "GraphicsCaptureSession.IsBorderRequired.set", "GraphicsCaptureSession.IsBorderRequired.get",
+      "GraphicsCaptureAccess.GetActivationFactory", "GraphicsCaptureAccess.RequestAccessAsync",
+      "GraphicsCaptureAccess.wait_for", "GraphicsCaptureAccess.GetResults", "GraphicsCaptureAccess.Cancel",
+      "MFCreateSourceReaderFromURL", "IMFSourceReader.GetPresentationAttribute",
+      "IMFSourceReader.SetStreamSelection", "IMFSourceReader.GetNativeMediaType", "IMFSourceReader.ReadSample",
+      "IMFAttributes.GetGUID", "MFGetAttributeSize", "IMFAttributes.GetBlob", "IMFAttributes.GetUINT32",
+      "IMFSample.GetTotalLength", "MoveFileExW"};
+  return std::ranges::find(allowed, value) != std::end(allowed);
+}
+
+QByteArray recording_token(std::string_view value, std::initializer_list<std::string_view> allowed) {
+  if (std::ranges::find(allowed, value) == allowed.end()) return "unknown";
+  return QByteArray(value.data(), static_cast<qsizetype>(value.size()));
+}
+
+QByteArray error_token(const DiagnosticEvent& event) {
+  if (event.subsystem != "recording") return token(event.error_code);
+  return recording_token(event.error_code, {
+      "invalid_input", "object_not_found", "precondition_failed", "invalid_color_contract",
+      "metadata_conflict", "png_encoding_failed", "ultra_hdr_encoding_failed", "unsupported_encoding",
+      "clipboard_rejected", "path_already_exists", "path_not_writable", "storage_full", "dialog_failed",
+      "settings_corrupt", "hotkey_conflict", "permission_denied", "state_inconsistent", "capture_failed",
+      "presenter_failed", "operation_cancelled", "display_configuration_changed", "unsupported_pixel_format",
+      "font_unavailable"});
+}
+
+QByteArray recording_fields(const DiagnosticEvent& event) {
+  QByteArray out;
+  const auto source = field(event, "source");
+  if (source == "system" || source == "microphone")
+    out += " source=" + QByteArray::fromStdString(source);
+  const auto reason = field(event, "reason");
+  if (recording_reason(reason)) out += " reason=" + QByteArray::fromStdString(reason);
+  auto domain = field(event, "nativeDomain");
+  auto api = field(event, "api");
+#ifdef _WIN32
+  if ((recording_publish(event) || api == "MoveFileExW") &&
+      (event.safe_context.contains("nativeCode") || event.safe_context.contains("native_error"))) {
+    domain = "Win32";
+    api = "MoveFileExW";
+  }
+#endif
+  if (domain == "Win32" || domain == "OSStatus" || domain == "NSOSStatusErrorDomain" || domain == "NSPOSIXErrorDomain" ||
+      domain == "NSCocoaErrorDomain" || domain == "SCStreamErrorDomain" || domain == "AVFoundationErrorDomain")
+    out += " nativeDomain=" + QByteArray::fromStdString(domain);
+  const auto phase = field(event, "phase");
+  if (phase == "probe" || phase == "startup" || phase == "capture" || phase == "finish" || phase == "publish")
+    out += " phase=" + QByteArray::fromStdString(phase);
+  if (recording_api(api)) out += " api=" + QByteArray::fromStdString(api);
+  const auto add_unsigned = [&](const char* key) {
+    if (const auto n = native_integer<std::uint64_t>(field(event, key)))
+      out += QByteArray(" ") + key + '=' + QByteArray::number(static_cast<qulonglong>(*n));
+  };
+  add_unsigned("seq");
+  add_unsigned("firstFaultSeq");
+  for (const char* key : {"observedNs", "observed", "expected", "limit", "cutoffNs", "pauseNs", "qpcDeltaNs"}) {
+    if (const auto n = native_integer<std::int64_t>(field(event, key)))
+      out += QByteArray(" ") + key + '=' + QByteArray::number(static_cast<qlonglong>(*n));
+  }
+  for (const char* key : {"firstFrame", "endFrame", "count", "version", "dropped", "generation",
+                          "prevPosition", "position", "queuedPackets", "maxPackets", "queuedFrames", "maxFrames"})
+    add_unsigned(key);
+  for (const char* key : {"flags", "prevFrames", "frames", "rateHz", "captureCapacityFrames", "renderCapacityFrames"}) {
+    if (const auto n = native_integer<std::uint32_t>(field(event, key)))
+      out += QByteArray(" ") + key + '=' + QByteArray::number(*n);
+  }
+  for (const char* key : {"durationNs", "pollTargetNs", "pollIntervalNs"}) {
+    if (const auto n = native_integer<std::int64_t>(field(event, key)); n && *n >= 0)
+      out += QByteArray(" ") + key + '=' + QByteArray::number(static_cast<qlonglong>(*n));
+  }
+  if (field(event, "incomplete") == "1") out += " incomplete=1";
+  return out;
+}
+
+QByteArray general_fields(const DiagnosticEvent& event) {
   QByteArray out;
   // Numeric allowlist: arbitrary context never becomes user text in a log.
   static const std::vector<std::string> numbers{
@@ -93,6 +225,11 @@ QByteArray detailed_fields(const DiagnosticEvent& event) {
             std::string::npos)
       out += ' ' + QByteArray::fromStdString(key) + '=' + QByteArray::fromStdString(value);
   }
+  return out;
+}
+
+QByteArray detailed_fields(const DiagnosticEvent& event) {
+  auto out = event.subsystem == "recording" ? recording_fields(event) : general_fields(event);
   if (event.error_origin) {
     const auto location = *event.error_origin;
     std::string file(location.file_name());
@@ -115,9 +252,10 @@ QtSessionDiagnosticsPort::QtSessionDiagnosticsPort(std::string directory)
     : directory_(std::move(directory)) {}
 
 Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::append(const QByteArray& line) {
-  if (!file_.isOpen() || file_.write(line) != line.size() || !file_.flush()) {
+  if (!file_.isOpen() || file_.write(line) != line.size()) {
     return Result<DiagnosticReceipt, Error>::failure(log_error("write_failed"));
   }
+  if (!file_.flush()) return Result<DiagnosticReceipt, Error>::failure(log_error("flush_failed"));
   return Result<DiagnosticReceipt, Error>::success({++sequence_});
 }
 
@@ -186,11 +324,21 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::record(const Diagnost
   QByteArray line = now() + ' ';
   if (detailed_) {
     line += "session=" + QByteArray::number(event.session_id.value) +
-        " op=" + QByteArray::number(event.operation_id.value) + ' ' +
-        token(event.subsystem) + '.' + token(event.stage) + ' ' +
-        token(event.outcome) + " command=" + token(event.command, 24) +
-        " bytes=" + QByteArray::number(event.bytes);
-    if (!event.error_code.empty()) line += " code=" + token(event.error_code);
+        " op=" + QByteArray::number(event.operation_id.value) + ' ';
+    if (event.subsystem == "recording") {
+      line += "recording." + recording_token(event.stage, {
+          "probe", "start", "fault", "recovered", "gap", "cleanup", "summary", "backend_stop",
+          "backend_failure", "backend_finish", "effective_cutoff", "cutoff_installed", "stop", "provisional",
+          "interruption", "result"}) + ' ' + recording_token(event.outcome, {
+          "requested", "observed", "available", "submitted", "failure", "user", "startup_timeout",
+          "display_changed", "interrupted", "quit", "partial", "saved", "failed",
+          "publish_failed_retained", "recovery_path", "cancelled"});
+    } else {
+      line += token(event.subsystem) + '.' + token(event.stage) + ' ' +
+          token(event.outcome) + " command=" + token(event.command, 24) +
+          " bytes=" + QByteArray::number(event.bytes);
+    }
+    if (!event.error_code.empty()) line += " code=" + error_token(event);
     return append(line + detailed_fields(event) + '\n');
   }
   if (export_result) {
@@ -207,10 +355,10 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::record(const Diagnost
   }
   line += event.outcome == "success" ? QByteArray("ok") : token(event.outcome, 12);
   if (event.outcome == "failure") {
-    line += " code=" + token(event.error_code);
+    line += " code=" + error_token(event);
     const auto reason = field(event, "reason");
     // Stable reason-code tokens only, not OS error descriptions or user text.
-    if (!reason.empty() && reason.size() <= 64 &&
+    if ((event.subsystem != "recording" || recording_reason(reason)) && !reason.empty() && reason.size() <= 64 &&
         reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos)
       line += " reason=" + QByteArray::fromStdString(reason);
     line += native_fields(event);

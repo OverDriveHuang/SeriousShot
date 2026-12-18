@@ -844,8 +844,12 @@ void windows_capture_click_commits_pending_gain_once() {
   auto* bypass = fixture.window.findChild<QCheckBox*>(
       "windowsCaptureBypassSdrWhiteCheckBox");
   auto* scroll = fixture.window.findChild<QScrollArea*>(
-      "generalSettingsScrollArea");
-  HDRSHOT_CHECK(gain && bypass && scroll);
+      "screenshotSettingsScrollArea");
+  auto* tabs = fixture.window.findChild<QTabWidget*>("settingsTabs");
+  HDRSHOT_CHECK(gain && bypass && scroll && tabs);
+  tabs->setCurrentIndex(1);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(gain->isVisible() && bypass->isVisible() && scroll->isAncestorOf(bypass));
   scroll->ensureWidgetVisible(bypass);
   QApplication::processEvents();
   gain->setFocus();

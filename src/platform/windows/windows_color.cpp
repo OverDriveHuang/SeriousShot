@@ -84,7 +84,15 @@ bool WindowsColor::valid_linear_p3_roi(const SelectionRoiView& source) noexcept 
 
 Result<RangeFitResult, Error> WindowsLinearP3RangeProbe::probe(
     const SelectionRoiView& source, const AnnotationPixelPlan& plan,
-    const RangeProbeOptimization) {
+    const RangeProbeOptimization optimization) {
+  std::optional<RangeProbeReadback> unused;
+  return probe_with_readback(source, plan, optimization, unused);
+}
+
+Result<RangeFitResult, Error> WindowsLinearP3RangeProbe::probe_with_readback(
+    const SelectionRoiView& source, const AnnotationPixelPlan& plan,
+    RangeProbeOptimization, std::optional<RangeProbeReadback>& readback) {
+  readback.reset();
   if (!WindowsColor::valid_linear_p3_roi(source) || source.size_px != plan.output_size_px ||
       !AnnotationPixelPlanValidator::valid(plan)) {
     return Result<RangeFitResult, Error>::failure(color_error("invalid_source_or_pixel_plan"));
@@ -121,6 +129,10 @@ Result<RangeFitResult, Error> WindowsLinearP3RangeProbe::probe(
                 decoded.value(), source_view.capture_sdr_tolerance)) out.fits_sdr = false;
       }
     }
+  }
+  if (source.linear_source) {
+    readback.emplace(RangeProbeReadback{source.linear_source, source.first_sample_offset,
+                                        source.row_stride_samples, std::move(cpu_source)});
   }
   return Result<RangeFitResult, Error>::success(std::move(out));
 }

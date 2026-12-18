@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <thread>
 #include <utility>
 
 using namespace hdrshot;
@@ -22,6 +23,7 @@ class ManualRecordingPort final : public RecordingPort {
   void resolve(RecordingQuery query, ResolveCompletion complete) override {
     queries.push_back({std::move(query), std::move(complete)});
   }
+  void cancel_resolve(OperationId id) override { cancelled_queries.push_back(id); }
 
   void start(RecordingRequest request, EventHandler events) override {
     requests.push_back(std::move(request));
@@ -57,6 +59,7 @@ class ManualRecordingPort final : public RecordingPort {
   std::vector<RecordingPauseCommand> pauses;
 
   std::vector<std::pair<RecordingQuery, ResolveCompletion>> queries;
+  std::vector<OperationId> cancelled_queries;
   std::vector<RecordingRequest> requests;
   std::vector<RecordingStop> stops;
   EventHandler handler;
@@ -332,6 +335,210 @@ void first_frame_deadline_boundaries_and_retry(const RecordingSelection& selecti
   }
 }
 
+void new_panel_resets_audio_before_notifying(const RecordingSelection& selection) {
+  for (const auto audio : {RecordingAudioSelection{true, true}, {true, false}, {false, true}}) {
+    ManualRecordingPort port;
+    std::vector<RecordingAudioSelection> first;
+    RecordingSession session(port, [&](const auto& state) {
+      if (state.phase == RecordingPhase::selecting && !state.selection) first.push_back(state.audio);
+    }, {});
+    check(session.open(), "open a fresh selection");
+    session.select(selection, {}, audio);
+    check(!session.open() && session.state().audio == audio, "redundant open keeps current choices");
+    port.allow(0);
+    check(session.start("/tmp"), "start with selected audio");
+    const auto request = port.requests.back();
+    port.handler(request.attempt, RecordingReceipt{request.resolved, 1s, "saved.mp4"});
+    port.handler(request.attempt, RecordingReleased{});
+    check(session.open() && first.size() == 2 && first.back() == RecordingAudioSelection{},
+          "new panel's very first notification is silent");
+    session.select(selection, {});
+    check(port.queries.back().first.audio == RecordingAudioSelection{}, "first query also starts silent");
+    session.set_audio(audio);
+    check(session.request_audio_permission(RecordingAudioSource::microphone), "queue permission");
+    session.dismiss();
+    check(session.open(), "open after dismiss");
+    port.permissions.back().second({RecordingAudioSource::microphone, RecordingAudioStatus::available});
+    check(session.state().audio == RecordingAudioSelection{} && !session.state().audio_permission,
+          "a dismissed panel cannot restore sources or permission state");
+  }
+}
+
+void removing_microphone_retires_its_permission_request(const RecordingSelection& selection) {
+  constexpr auto mic = RecordingAudioSource::microphone;
+  constexpr RecordingAudioSelection both{true, true};
+  constexpr RecordingAudioSelection system{true, false};
+  for (const bool via_select : {false, true}) {
+    ManualRecordingPort port;
+    RecordingSession session(port, {}, {});
+    check(session.open(), "open before microphone permission cancellation");
+    session.select(selection, {}, both);
+    check(session.request_audio_permission(mic), "begin microphone permission request");
+    const auto stale = port.permissions.front().second;
+    if (via_select) session.select(selection, {}, system);
+    else session.set_audio(system);
+    check(!session.state().requesting_permission && !session.state().audio_permission &&
+              port.queries.size() == 2 && port.queries.back().first.audio == system &&
+              !session.start("/tmp"),
+          "removing the microphone immediately checks the remaining source");
+    port.allow(1);
+    if (!via_select) {
+      stale({mic, RecordingAudioStatus::permission_denied});
+      check(!session.state().audio_permission && port.queries.size() == 2 && session.start("/tmp") &&
+                port.requests.back().resolved.audio == system,
+            "late refusal cannot invalidate a ready system-only recording");
+      continue;
+    }
+
+    session.set_audio(both);
+    check(session.request_audio_permission(mic), "a new request can use the same microphone");
+    stale({mic, RecordingAudioStatus::available});
+    check(session.state().requesting_permission == mic && !session.state().audio_permission &&
+              port.queries.size() == 3 && !session.start("/tmp"),
+          "a late grant cannot satisfy a newer request for the same source");
+    port.permissions.back().second({mic, RecordingAudioStatus::available});
+    check(port.queries.size() == 4 && !session.start("/tmp"), "the current grant still requires a fresh check");
+    port.allow(3);
+    check(session.start("/tmp") && port.requests.back().resolved.audio == both,
+          "only the fresh check authorizes the dual-source recording");
+  }
+}
+
+void only_current_probes_can_report_errors(const RecordingSelection& selection) {
+  struct Sink final : DiagnosticsPort {
+    bool detailed_logging() const override { return enabled; }
+    Result<DiagnosticReceipt, Error> record(const DiagnosticEvent& event) override {
+      events.push_back(event);
+      return Result<DiagnosticReceipt, Error>::success({});
+    }
+    bool enabled{true};
+    std::vector<DiagnosticEvent> events;
+  } sink;
+  ManualRecordingPort port;
+  const auto failure = [] {
+    return Error{ErrorCode::permission_denied, "fixture", Retryability::after_user_action,
+        {{"reason", "microphone_permission_denied"}, {"api", "capture_activate"},
+         {"hresult", "2147942405"}, {"source", "microphone"}, {"detail", "secret_device"},
+         {"observedTicks", std::to_string(RecordingClock::now().time_since_epoch().count())}}};
+  };
+  const auto fail = [&](std::size_t index, const Error& error) {
+    const auto& [query, complete] = port.queries.at(index);
+    complete(query.id, Result<ResolvedRecording, Error>::failure(error));
+  };
+  constexpr auto mic = RecordingAudioSource::microphone;
+  {
+    RecordingSession session(port, {}, {});
+    session.set_diagnostics(&sink);
+    check(session.open(), "open selection for audio probe");
+    session.select(selection, {}, {false, true});
+    session.set_audio({true, true});
+    check(port.cancelled_queries == std::vector{port.queries[0].first.id},
+          "changing the source unsubscribes the pending border request");
+    fail(0, failure());
+    check(sink.events.empty() && !session.state().capability_error, "ignore cancelled probe");
+    fail(1, failure());
+    fail(1, failure());
+    check(sink.events.size() == 1 && sink.events.front().stage == "probe" &&
+              sink.events.front().session_id == SessionId{} &&
+              sink.events.front().operation_id == port.queries[1].first.id &&
+              sink.events.front().safe_context.at("hresult") == "2147942405" &&
+              !sink.events.front().safe_context.contains("detail"),
+          "only the current resolve failure is recorded, once, outside an attempt");
+    session.set_format({RecordingRange::sdr});
+    check(session.request_audio_permission(mic) &&
+              port.cancelled_queries.back() == port.queries[2].first.id, "permission cancels pending resolve");
+    port.permissions.back().second({mic, RecordingAudioStatus::permission_denied, failure()});
+    check(sink.events.size() == 2 && sink.events.back().stage == "probe" &&
+              sink.events.back().operation_id != sink.events.front().operation_id &&
+              port.queries.size() == 3 && session.state().capability_error,
+          "short-circuited permission errors still have their own probe ID");
+    check(session.request_audio_permission(mic), "retry permission probe");
+    port.permissions.back().second({mic, RecordingAudioStatus::available});
+    sink.enabled = false;
+    session.set_diagnostics(&sink);
+    const auto stale = failure();
+    std::this_thread::sleep_for(1ms);  // Distinct clock ticks around re-enabling logging.
+    sink.enabled = true;
+    session.set_diagnostics(&sink);
+    fail(3, stale);
+    check(sink.events.size() == 2 && session.state().capability_error, "old fault affects the UI only");
+    session.select({}, {});
+    session.select(selection, {});
+    session.select({}, {});
+    check(port.cancelled_queries.back() == port.queries.at(4).first.id, "clearing ROI cancels resolve");
+    session.select(selection, {});
+    session.dismiss();
+    check(port.cancelled_queries.back() == port.queries.at(5).first.id, "dismiss cancels resolve");
+    check(session.open(), "reopen panel after cancelled resolve");
+    session.select(selection, {});
+    fail(5, failure());
+    port.allow(6);
+    check(session.start("/tmp") && sink.events.size() == 3 && sink.events.back().stage == "start" &&
+              sink.events.back().safe_context.at("seq") == "1" &&
+              !sink.events.back().safe_context.contains("firstFaultSeq"), "no probe leaks into an attempt");
+    const auto attempt = port.requests.front().attempt;
+    port.handler(attempt, RecordingCancelled{});
+    port.handler(attempt, RecordingReleased{});
+  }
+  check(port.cancelled_queries.size() == 5 && port.cancelled_queries.back() == port.queries.at(7).first.id,
+        "teardown cancels the pending retry");
+  fail(7, failure());
+  check(sink.events.size() == 4 && sink.events.back().stage == "result",
+        "callback after teardown cannot write to the sink");
+}
+
+void diagnostic_facts_are_scoped_and_nonterminal(const RecordingSelection& selection) {
+  struct Sink final : DiagnosticsPort {
+    bool detailed_logging() const override { return true; }
+    Result<DiagnosticReceipt, Error> record(const DiagnosticEvent& event) override {
+      events.push_back(event);
+      if (event.stage == "fault") return Result<DiagnosticReceipt, Error>::failure({});
+      return Result<DiagnosticReceipt, Error>::success({});
+    }
+    std::vector<DiagnosticEvent> events;
+  } sink;
+  ManualRecordingPort port;
+  int outcomes = 0;
+  RecordingSession session(port, {}, [&](const RecordingEvent&) {
+    check(sink.events.back().stage == "result", "result logged before completion callback");
+    ++outcomes;
+  });
+  session.set_diagnostics(&sink);
+  check(session.open(), "diagnostics open");
+  session.select(selection, {}, {true, false});
+  port.allow(0);
+  check(session.start("/tmp"), "diagnostics start");
+  const auto request = port.requests.front();
+  const auto id = request.attempt;
+  const auto now = RecordingClock::now();
+  constexpr auto system = RecordingAudioSource::system;
+  constexpr auto fault = RecordingDiagnostic::Kind::fault;
+  port.handler(id, RecordingFirstFrame{request.resolved, 0ns, now});
+  port.handler(SessionId{id.value + 1}, RecordingDiagnostic{fault, system, "source_timeout"});
+  port.handler(id, RecordingDiagnostic{fault, RecordingAudioSource::microphone, "ingress_full"});
+  port.handler(id, RecordingDiagnostic{fault, system, "pcm_copy"});
+  port.handler(id, RecordingAudioLevel{system, RecordingAudioStatus::unavailable, 1.f, now});
+  check(sink.events.size() == 2 && session.state().audio_levels[0]->peak == 0 &&
+            session.state().phase == RecordingPhase::recording && port.stops.empty(),
+        "old or unselected events ignored, failed logging and audio fault cannot stop");
+  port.handler(id, RecordingDiagnostic{RecordingDiagnostic::Kind::recovered, system, "source_resumed"});
+  check(sink.events.back().safe_context.at("dropped") == "1", "log write failure is accounted for");
+  check(session.stop(RecordingStopReason::user, now + 2s), "explicit user stop");
+  port.handler(id, RecordingDiagnostic{RecordingDiagnostic::Kind::cleanup, system, "stream_stop"});
+  const RecordingInterruption interruption{std::nullopt, {ErrorCode::capture_failed, "test",
+      Retryability::never, {{"reason","recording_media_stalled"}}}};
+  port.handler(id, RecordingReceipt{request.resolved, 1s, "private", interruption});
+  port.handler(id, RecordingDiagnostic{fault, system, "clock_delta"});
+  port.handler(id, RecordingCancelled{});
+  check(outcomes == 1 && sink.events.size() == 6 && sink.events[3].stage == "stop" &&
+            sink.events[4].stage == "cleanup" && sink.events.back().outcome == "partial" &&
+            sink.events.back().safe_context.at("firstFaultSeq") == "2",
+        "first issue, user stop, cleanup and single partial result stay distinct");
+  for (const auto& event : sink.events)
+    check(event.session_id == id && event.operation_id == request.capability_query && event.detail_only,
+          "one attempt and query for all diagnostic events");
+}
+
 void pause_confirmations_and_levels_use_the_matching_boundary(const RecordingSelection& selection) {
   constexpr auto t0 = RecordingClock::time_point{} + 2s;
   constexpr RecordingProtectionGeneration generation = 7;
@@ -601,6 +808,10 @@ int main() {
   invalid_source_snapshots_and_unsupported_operations_fail(selection);
   frozen_rectangle_cannot_shrink_at_first_frame_or_receipt(selection);
   first_frame_deadline_boundaries_and_retry(selection);
+  new_panel_resets_audio_before_notifying(selection);
+  removing_microphone_retires_its_permission_request(selection);
+  only_current_probes_can_report_errors(selection);
+  diagnostic_facts_are_scoped_and_nonterminal(selection);
   pause_confirmations_and_levels_use_the_matching_boundary(selection);
   stop_wins_in_each_running_substate(selection);
   stop_command_carries_boundary_when_resume_ack_is_queued(selection);

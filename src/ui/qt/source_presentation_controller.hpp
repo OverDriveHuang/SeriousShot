@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/analysis/types.hpp"
+#include "ui/qt/analyzer_source_view.hpp"
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
@@ -8,14 +9,13 @@
 
 class QWidget;
 namespace hdrshot {
-class AnalyzerSourceView;
-
 struct SourcePresentationOptions {
   analysis::Settings settings;
   bool false_color{};
   analysis::Mask mask;
   double mask_outside_factor{0.25};
   bool include_operation_overlay{};
+  EmptyOverlayPolicy empty_overlay{EmptyOverlayPolicy::transparent_image};
 };
 
 // One controller per Source surface. This layer knows only Qt viewport and
@@ -31,6 +31,9 @@ public:
                                Ready ready = {});
   ~SourcePresentationController() override;
   void request_present();
+  [[nodiscard]] std::uint64_t operation_overlay_copy_bytes() const {
+    return operation_overlay_copy_bytes_;
+  }
   // Only call after an accepted close or during destruction, never on Close.
   void stop();
   // The report/compatibility path deliberately excludes operation_overlay.
@@ -51,6 +54,7 @@ private:
   QTimer timer_;
   bool dirty_{}, stopped_{}, native_surface_unavailable_{}, owner_surface_unavailable_{};
   qint64 operation_overlay_key_{};
+  std::uint64_t operation_overlay_copy_bytes_{};
   std::shared_ptr<const analysis::UiImage> operation_overlay_;
 };
 } // namespace hdrshot

@@ -4,11 +4,24 @@
 #include "test_support.hpp"
 
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 
+#include <cstring>
 #include <numbers>
+#include <sys/stat.h>
 
 namespace hdrshot {
+
+struct RecordingPcmSpoolTestAccess {
+  static off_t bytes(const RecordingPcmSpool& spool) {
+    struct stat info{};
+    HDRSHOT_CHECK(spool.file_ && fstat(fileno(spool.file_), &info) == 0 && info.st_nlink == 0);
+    return info.st_size;
+  }
+};
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -108,6 +121,20 @@ void send_microphone(Capture& owner, CMTime start, std::uint64_t position, unsig
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+void check_sdr_tags(const RecordingReceipt& receipt, bool display_p3) {
+  auto asset = [AVURLAsset URLAssetWithURL:file_url(QString::fromStdString(receipt.exact_path)) options:nil];
+  auto track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+  const auto format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+  HDRSHOT_CHECK(format && CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC);
+  const auto primaries_tag = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ColorPrimaries);
+  const auto transfer_tag = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction);
+  const auto matrix_tag = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_YCbCrMatrix);
+  HDRSHOT_CHECK(primaries_tag && CFEqual(primaries_tag, display_p3 ?
+      kCMFormatDescriptionColorPrimaries_P3_D65 : kCMFormatDescriptionColorPrimaries_ITU_R_709_2));
+  HDRSHOT_CHECK(transfer_tag && CFEqual(transfer_tag, kCMFormatDescriptionTransferFunction_sRGB));
+  HDRSHOT_CHECK(matrix_tag && CFEqual(matrix_tag, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2));
+}
+
 void read_video_markers(const RecordingReceipt& receipt) {
   auto asset = [AVURLAsset URLAssetWithURL:file_url(QString::fromStdString(receipt.exact_path)) options:nil];
   auto track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
@@ -195,17 +222,23 @@ void read_tones(const RecordingReceipt& receipt, std::span<const recording_media
 #pragma clang diagnostic pop
 
 void run_adapter(RecordingAudioSelection selected, bool edit, bool missing_tail = false,
-                 SystemStimulus stimulus = SystemStimulus::ordinary, bool reject_stale_start = false) {
+                 SystemStimulus stimulus = SystemStimulus::ordinary, bool reject_stale_start = false,
+                 bool display_p3 = false) {
   QTemporaryDir directory;
   TestFiles files;
+  RecordingFormat format{RecordingRange::sdr};
+  if (display_p3) format.sdr_gamut = RecordingSdrGamut::display_p3;
+  else HDRSHOT_CHECK(format.sdr_gamut == RecordingSdrGamut::bt709);
   const ResolvedRecording mode{{{{1}, {}, 1., {320, 180}}, 1, {0, 0, 320, 180}},
-      {RecordingRange::sdr}, RecordingChroma::yuv420, {}, selected};
+      format, RecordingChroma::yuv420, {}, selected};
   const SessionId attempt{4};
   std::optional<RecordingFirstFrame> first;
   std::optional<RecordingPauseApplied> paused;
   std::optional<RecordingPauseApplied> resumed;
   std::optional<Error> rejected;
   std::optional<RecordingClock::time_point> autonomous_stop;
+  std::vector<RecordingDiagnostic> details;
+  std::vector<RecordingAudioLevel> levels;
   std::vector<std::uint64_t> stop_acks;
   auto capture = std::make_shared<Capture>(
       RecordingRequest{attempt, mode, directory.path().toStdString()}, [&](auto which, RecordingEvent event) {
@@ -217,6 +250,8 @@ void run_adapter(RecordingAudioSelection selected, bool edit, bool missing_tail 
         }
         if (auto value = std::get_if<RecordingPauseRejected>(&event)) rejected = value->error;
         if (auto value = std::get_if<RecordingInterrupted>(&event)) autonomous_stop = value->at;
+        if (auto value = std::get_if<RecordingDiagnostic>(&event)) details.push_back(*value);
+        if (auto value = std::get_if<RecordingAudioLevel>(&event)) levels.push_back(*value);
         if (auto value = std::get_if<RecordingStopCutoffInstalled>(&event)) stop_acks.push_back(value->version);
       }, files);
   auto& owner = *capture;
@@ -257,7 +292,6 @@ void run_adapter(RecordingAudioSelection selected, bool edit, bool missing_tail 
       owner.process_pending(converter);
       const auto flush = VTCompressionSessionCompleteFrames(owner.encoder, kCMTimeInvalid);
       owner.process_encoded(true);
-      owner.drain_audio_ingress();
       result = owner.finish_recording(path.value(), flush, [&](NSURL* movie, const ResolvedRecording& actual) {
         ++verifications;
         if (edit && verifications == 1) {
@@ -327,7 +361,9 @@ void run_adapter(RecordingAudioSelection selected, bool edit, bool missing_tail 
     if (!stop_sent && ((position % 1440 == 0 && !resume_requested) || fresh)) {
       // Hold the current image still until a post-request one-shot frame
       // becomes available. The separate stale frame must leave resume pending.
-      const auto frame = pixel(mode, fresh ? 150 : pause_marker ? 230 : 100);
+      const auto marker = !edit && (missing_tail || stimulus == SystemStimulus::nonfinite) &&
+                          position > stimulus_position;
+      const auto frame = pixel(mode, fresh || marker ? 150 : pause_marker ? 230 : 100);
       owner.enqueue(frame, start, fresh ? 2U : 0U);
       if (fresh) fresh_frame_at = next;
       CFRelease(frame);
@@ -363,7 +399,7 @@ void run_adapter(RecordingAudioSelection selected, bool edit, bool missing_tail 
     }
   }
   HDRSHOT_CHECK(result && std::holds_alternative<RecordingReceipt>(*result));
-  HDRSHOT_CHECK(!rejected && first && first->timeline_at && (stop_sent || invalid_source));
+  HDRSHOT_CHECK(!rejected && first && first->timeline_at && stop_sent);
   if (edit) HDRSHOT_CHECK(paused && resume_requested && stale_frame_sent && fresh_frame_at && resumed &&
                          revised && !stale_frame_applied && verifications >= 2);
   if (reject_stale_start) {
@@ -371,19 +407,53 @@ void run_adapter(RecordingAudioSelection selected, bool edit, bool missing_tail 
     HDRSHOT_CHECK(first->source_pts >= media_time(owner.source_time(base)).value());
   }
   const auto& receipt = std::get<RecordingReceipt>(*result);
-  if (invalid_source || missing_tail) {
-    HDRSHOT_CHECK(autonomous_ack_requested && std::ranges::find(stop_acks, 3U) != stop_acks.end());
-    HDRSHOT_CHECK(receipt.interruption && receipt.interruption->source ==
-        (invalid_source ? RecordingAudioSource::system : RecordingAudioSource::microphone));
-    HDRSHOT_CHECK(receipt.interruption->error.safe_context.at("reason") == "recording_audio_continuity");
-  } else {
-    HDRSHOT_CHECK(!receipt.interruption);
-  }
-  const auto invalid_at = base + std::chrono::milliseconds(stimulus_position * 1000 / recording_audio_rate);
-  if (missing_tail) HDRSHOT_CHECK(gap.has_value());
-  const auto expected = invalid_source ? invalid_at - *first->timeline_at : missing_tail ? *gap - first->source_pts
-      : edit ? (paused->at - *first->timeline_at) + (*revised - resumed->at) : user_stop - *first->timeline_at;
+  check_sdr_tags(receipt, display_p3);
+  HDRSHOT_CHECK(!receipt.interruption && !autonomous_stop && !autonomous_ack_requested);
+  const auto expected = edit ? (paused->at - *first->timeline_at) + (*revised - resumed->at)
+                             : user_stop - *first->timeline_at;
   HDRSHOT_CHECK(receipt.resolved.audio == selected && std::chrono::abs(receipt.duration - expected) <= 1667ns);
+  if (invalid_source || missing_tail) {
+    const auto source = invalid_source ? RecordingAudioSource::system : RecordingAudioSource::microphone;
+    const auto has = [&](DiagnosticKind kind) {
+      return std::ranges::any_of(details, [&](const auto& item) {
+        return item.kind == kind && item.source == source;
+      });
+    };
+    HDRSHOT_CHECK(has(DiagnosticKind::fault) && has(DiagnosticKind::gap));
+    HDRSHOT_CHECK(has(DiagnosticKind::recovered) == invalid_source);
+    const auto start = invalid_source ? media_time(owner.source_time(base + 240ms)) : gap;
+    HDRSHOT_CHECK(start && *start > first->source_pts);
+    const auto begin = owner.audio->target_frames(owner.timeline, *start);
+    const auto end = invalid_source ? begin + 960 : owner.pcm.frames();
+    HDRSHOT_CHECK(end <= owner.pcm.frames() && end > begin && owner.pcm.rewind());
+    std::uint64_t checked = 0;
+    for (auto remaining = owner.pcm.frames(); remaining;) {
+      auto batch = owner.pcm.read(std::min<std::uint64_t>(remaining, 1024));
+      HDRSHOT_CHECK(batch.has_value());
+      for (auto frame = 0U; frame < batch->frame_count; ++frame) {
+        const auto index = batch->first_frame + frame;
+        // The AVAudioTime host tick can round at the edge of a sample.
+        if (index < begin + 1 || index >= end) continue;
+        const float system = batch->interleaved[1][frame * 2];
+        const float mic = batch->interleaved[2][frame];
+        HDRSHOT_CHECK((invalid_source ? system : mic) == 0.F);
+        HDRSHOT_CHECK(batch->interleaved[0][frame * 2] == (invalid_source ? mic : system));
+        ++checked;
+      }
+      remaining -= batch->frame_count;
+    }
+    HDRSHOT_CHECK(checked == end - begin - 1);
+    if (invalid_source) {
+      const auto red = std::ranges::find_if(levels, [](const auto& item) {
+        return item.source == RecordingAudioSource::system && item.status == RecordingAudioStatus::unavailable;
+      });
+      HDRSHOT_CHECK(red != levels.end() && red->peak == 0.F);
+      HDRSHOT_CHECK(std::any_of(red + 1, levels.end(), [&](const auto& item) {
+        return item.source == red->source && item.at > red->at && item.status == RecordingAudioStatus::available;
+      }));
+    }
+    read_video_markers(receipt);
+  }
   const bool over_unity = stimulus == SystemStimulus::over_unity;
   read_tones(receipt, layout, expected, edit ? std::optional{paused->elapsed} : std::nullopt, over_unity);
   if (over_unity) {
@@ -417,6 +487,13 @@ void clock_and_private_spool() {
   HDRSHOT_CHECK(update.block && !update.discontinuity && update.block->source_time.end == 1s + 10001us);
   HDRSHOT_CHECK(update.block->device_timing->clock.source_at(441) == 1s + 10001us);
   HDRSHOT_CHECK(clock.observe(packet(1s + 20002us, 883)).discontinuity);
+  const auto regression = clock.observe(packet(1s + 30002us, 400));
+  HDRSHOT_CHECK(regression.discontinuity && regression.issue.observed == -483 && !clock.last_anchor());
+  HDRSHOT_CHECK(!clock.observe(packet(2s, 0)).block);
+  const auto delta = clock.observe(packet(2s + 12ms, 441));
+  HDRSHOT_CHECK(delta.discontinuity && delta.issue.observed == 12000000 &&
+      delta.issue.expected == 10000000 && delta.issue.limit == 500000 && !delta.issue.native_code);
+  HDRSHOT_CHECK(clock.observe(packet(2s + 22ms, 882)).block.has_value());
 
   QTemporaryDir directory;
   QDir files(directory.path());
@@ -425,11 +502,46 @@ void clock_and_private_spool() {
   HDRSHOT_CHECK(!spool.open(files.filePath("missing/pending.mp4"), audio.tracks()));
   HDRSHOT_CHECK(spool.open(files.filePath("pending.mp4"), audio.tracks()));
   HDRSHOT_CHECK(files.entryList(QDir::Files | QDir::Hidden).isEmpty());
-  const recording_media::Batch accepted{0, 2, {}, {{.1F, .2F, .3F, .4F}, {.5F, .6F, .7F, .8F}, {.9F, 1.F}}};
-  HDRSHOT_CHECK(spool.append(accepted) && spool.frames() == 2 && spool.rewind());
+  // Exercise the production mixer with asymmetric peaks on both sides of zero.
+  recording_media::Timeline timeline;
+  HDRSHOT_CHECK(timeline.start(0ns));
+  constexpr auto end = 62500ns;  // Three frames at 48 kHz.
+  const auto feed = [&](recording_media::Source source, std::vector<float> samples) {
+    HDRSHOT_CHECK(audio.push(3, source, timeline, {{0ns, end}, std::move(samples)}) ==
+                  recording_media::PushResult::accepted);
+    HDRSHOT_CHECK(audio.settle(3, source, end));
+  };
+  feed(recording_media::Source::system, {1.5F, -1.F, -.75F, -.25F, -.5F, .25F});
+  feed(recording_media::Source::microphone, {.5F, -.5F, .25F});
+  const auto first = audio.pull(timeline, end, 2);
+  const auto last = audio.pull(timeline, end, 2);
+  HDRSHOT_CHECK(first && last && first->frame_count == 2 && last->frame_count == 1);
+  HDRSHOT_CHECK(first->interleaved[0] == (std::vector<float>{1.F, -.25F, -1.F, -.6F}));
+  HDRSHOT_CHECK(spool.append(*first) && !spool.append(*first) && spool.append(*last));
+  HDRSHOT_CHECK(spool.frames() == 3 && RecordingPcmSpoolTestAccess::bytes(spool) == 36);
+  HDRSHOT_CHECK(spool.rewind() && !spool.read(4));
+  const auto all = spool.read(3);
+  HDRSHOT_CHECK(all && all->first_frame == 0 && all->interleaved.size() == 3 && !spool.read(1));
+  for (std::size_t track = 0; track < 3; ++track) {
+    auto expected = first->interleaved[track];
+    expected.insert(expected.end(), last->interleaved[track].begin(), last->interleaved[track].end());
+    HDRSHOT_CHECK(all->interleaved[track].size() == expected.size() &&
+        std::memcmp(all->interleaved[track].data(), expected.data(), expected.size() * sizeof(float)) == 0);
+  }
+  HDRSHOT_CHECK(spool.rewind());
   const auto prefix = spool.read(1);
-  HDRSHOT_CHECK(prefix && prefix->interleaved[0] == (std::vector<float>{.1F, .2F}) &&
-      prefix->interleaved[2] == (std::vector<float>{.9F}));
+  HDRSHOT_CHECK(prefix && prefix->interleaved[0] == (std::vector<float>{1.F, -.25F}) &&
+      prefix->interleaved[1] == (std::vector<float>{1.5F, -1.F}) &&
+      prefix->interleaved[2] == (std::vector<float>{.5F}));
+  spool.close();
+  HDRSHOT_CHECK(spool.frames() == 0 && !spool.rewind() && !spool.read(1));
+
+  recording_media::Audio mic(3, {false, true}, recording_audio_rate, {48000, 64});
+  HDRSHOT_CHECK(spool.open(files.filePath("pending.mp4"), mic.tracks()));
+  const recording_media::Batch mono{0, 2, {}, {{.5F, -.25F}}};
+  HDRSHOT_CHECK(spool.append(mono) && RecordingPcmSpoolTestAccess::bytes(spool) == 8 && spool.rewind());
+  const auto single = spool.read(2);
+  HDRSHOT_CHECK(single && single->interleaved == mono.interleaved);
   spool.close();
   HDRSHOT_CHECK(files.entryList(QDir::Files | QDir::Hidden).isEmpty());
 }
@@ -441,7 +553,409 @@ void track_matrix() {
   run_adapter({true, true}, false);
 }
 void pause_and_earlier_cutoff() { run_adapter({true, true}, true); }
+void explicit_p3() { run_adapter({true, true}, false, false, SystemStimulus::ordinary, false, true); }
 void missing_microphone_tail() { run_adapter({true, true}, false, true); }
+
+// Drive the production adapter on a deterministic 1 ms host-clock grid.
+// The queues, VT encoder, AAC lanes, PCM spool and final file are real.
+struct PacketMovie {
+  QTemporaryDir directory;
+  TestFiles files;
+  const ResolvedRecording mode{{{{1}, {}, 1., {320, 180}}, 1, {0, 0, 320, 180}},
+      {RecordingRange::sdr}, RecordingChroma::yuv420, {}, {true, true}};
+  const SessionId attempt{59};
+  const std::shared_ptr<std::vector<RecordingEvent>> events = std::make_shared<std::vector<RecordingEvent>>();
+  Capture owner{{attempt, mode, directory.path().toStdString()},
+      [sink = events](SessionId, RecordingEvent event) { sink->push_back(std::move(event)); }, files};
+  const MediaTime origin = media_time(owner.host_pts).value();
+  QString path;
+
+  explicit PacketMovie(recording_media::QueueLimits limits = audio_limits) {
+    auto prepared = owner.file.prepare(files, owner.request.output_directory);
+    HDRSHOT_CHECK(prepared.has_value());
+    path = prepared.value();
+    owner.audio.emplace(attempt.value, recording_media::Selection{true, true}, recording_audio_rate, limits);
+    HDRSHOT_CHECK(owner.pcm.open(path, owner.audio->tracks()));
+    HDRSHOT_CHECK(owner.writer.open(file_url(path), nullptr, owner.audio->tracks()));
+    HDRSHOT_CHECK(make_encoder(mode, &Capture::encoded, &owner, &owner.encoder) == noErr);
+    for (int i : {0, 1}) for (auto source : audio_sources) send(source, i);
+    owner.drain_audio_ingress({});
+    frame(0, 100);
+    HDRSHOT_CHECK(owner.timeline.origin() == origin && owner.first_sync);
+  }
+
+  ~PacketMovie() {
+    dispose_encoder(std::exchange(owner.encoder, nullptr));
+    owner.writer.close();
+  }
+
+  void frame(int at, int code = 150, bool hold = false) {
+    AdapterPixel converter;
+    const auto source = core_media_time(origin + at * 1ms);
+    HDRSHOT_CHECK(owner.submit({pixel(mode, code), source, false, 0}, converter));
+    HDRSHOT_CHECK(VTCompressionSessionCompleteFrames(owner.encoder, kCMTimeInvalid) == noErr);
+    if (!hold) owner.process_encoded(true);
+  }
+
+  void send(Source source, int slot, bool marker = false, bool silence = false) {
+    AudioInput::Entry entry;
+    entry.at = owner.host_snapshot + slot * 1ms;
+    const bool system = source == Source::system;
+    const auto position = static_cast<std::uint64_t>(slot) * 48;
+    NativeAudioPacket packet{origin + slot * 1ms, recording_audio_rate,
+                             system ? std::nullopt : std::optional{position}, system ? 2U : 1U, {}};
+    packet.interleaved.reserve(packet.channels * 48);
+    for (unsigned n = 0; n < 48; ++n) {
+      const auto sample = silence ? 0.F : marker ? .875F : signal(system ? 400 : 900, position + n);
+      packet.interleaved.push_back(sample);
+      if (system) packet.interleaved.push_back(.5F * sample);
+    }
+    entry.packet = std::move(packet);
+    owner.stage_audio(source, std::move(entry));
+  }
+
+  void pump(int slot) {
+    for (size_t n = 0; n <= max_audio_packets; ++n) {
+      owner.drain_audio_ingress({});
+      const auto now = origin + slot * 1ms;
+      const auto through = owner.audio_through(now, {});
+      HDRSHOT_CHECK(owner.service_audio(through, now));
+      HDRSHOT_CHECK(owner.feed_audio(through, true));
+      if (!owner.audio_backlog() && !owner.audio_inputs[0].pending && !owner.audio_inputs[1].pending) return;
+    }
+    HDRSHOT_CHECK(false);
+  }
+
+  RecordingReceipt finish(MediaTime end, MediaTime expected) {
+    owner.stop({attempt, RecordingStopReason::user, owner.host_snapshot + end, 1});
+    owner.process_encoded(true);
+    const auto result = owner.finish_recording(path, noErr);
+    HDRSHOT_CHECK(std::holds_alternative<RecordingReceipt>(result));
+    const auto receipt = std::get<RecordingReceipt>(result);
+    HDRSHOT_CHECK(!receipt.interruption && !owner.interruption);
+    HDRSHOT_CHECK(std::chrono::abs(receipt.duration - expected) <= 1667ns);
+    HDRSHOT_CHECK(owner.pcm.frames() == owner.audio->target_frames(owner.timeline, origin + end));
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, .005, false);
+    return receipt;
+  }
+
+  template <typename Expected>
+  void verify_pcm(Expected expected) {
+    HDRSHOT_CHECK(owner.pcm.rewind());
+    for (auto remaining = owner.pcm.frames(); remaining;) {
+      auto batch = owner.pcm.read(std::min<std::uint64_t>(remaining, 1024));
+      HDRSHOT_CHECK(batch.has_value());
+      for (std::size_t i = 0; i < batch->frame_count; ++i) {
+        const auto [system, mic] = expected(batch->first_frame + i);
+        HDRSHOT_CHECK(batch->interleaved[1][2 * i] == system);
+        HDRSHOT_CHECK(batch->interleaved[1][2 * i + 1] == .5F * system);
+        HDRSHOT_CHECK(batch->interleaved[2][i] == mic);
+        HDRSHOT_CHECK(batch->interleaved[0][2 * i] == system + mic);
+        HDRSHOT_CHECK(batch->interleaved[0][2 * i + 1] == .5F * system + mic);
+      }
+      remaining -= batch->frame_count;
+    }
+  }
+};
+
+void recording_logging_intervals_are_independent() {
+  PacketMovie movie;
+  auto& owner = movie.owner;
+  auto epoch = std::make_shared<std::atomic<RecordingClock::duration::rep>>(
+      RecordingClock::time_point::max().time_since_epoch().count());
+  owner.request.diagnostic_since = epoch;
+  for (unsigned i = 0; i < max_audio_details + 10; ++i)
+    owner.mark_source_fault(Source::system, {"ingress_full"}, owner.host_snapshot, 7);
+  recording_media::Batch batch{};
+  batch.gaps.push_back({Source::system, GapReason::expired, {movie.origin, movie.origin + 3ms}, 0, 144});
+  owner.note_gaps(batch);
+  HDRSHOT_CHECK(owner.committed_gaps[0].empty() && !owner.audio_details);
+  epoch->store((owner.host_snapshot + 1ms).time_since_epoch().count());
+  owner.note_gaps(batch);
+  HDRSHOT_CHECK(owner.committed_gaps[0].size() == 1 && owner.committed_gaps[0].front().first_frame == 48);
+  owner.mark_source_fault(Source::system, {"clock_delta"}, owner.host_snapshot + 2ms, 1);
+  movie.send(Source::system, 3);
+  movie.send(Source::system, 4);
+  owner.drain_audio_ingress({});
+  HDRSHOT_CHECK(!owner.input(Source::system).faulted && owner.audio_details >= 2);
+  HDRSHOT_CHECK(owner.input(Source::system).rejected < 7);
+  owner.failed(recording_error(ErrorCode::path_not_writable, "writer_append", OSStatus{-1234}));
+  owner.post(RecordingDiagnostic{.kind = DiagnosticKind::cleanup, .reason = "stream_stop"});
+  CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+  std::vector<RecordingDiagnostic> trace;
+  for (const auto& event : *movie.events)
+    if (const auto* fact = std::get_if<RecordingDiagnostic>(&event)) trace.push_back(*fact);
+  HDRSHOT_CHECK(trace.size() >= 4 && trace.front().reason == "clock_delta" && trace.front().count == 1);
+  const auto& failure = trace.at(trace.size() - 2);
+  HDRSHOT_CHECK(failure.kind == DiagnosticKind::fatal && failure.native_code == -1234 &&
+                failure.cutoff && *failure.cutoff == owner.boundary->at);
+  HDRSHOT_CHECK(trace.back().kind == DiagnosticKind::cleanup);
+}
+
+void staggered_gaps_and_both_sources_lost() {
+  PacketMovie movie;
+  // An absent following anchor also invalidates the immediately preceding
+  // packet. Retain its start, so each expected hole begins at the exact ms.
+  const auto gaps = [](Source source, std::uint64_t ms, bool input) {
+    const auto from = ms - (input && ms ? 1U : 0U);
+    if (source == Source::system)
+      return (from >= 500 && ms < 510) || (from >= 2000 && ms < 2200) || from >= 9900;
+    return (from >= 750 && ms < 950) || (from >= 2000 && ms < 2010) || from >= 9800;
+  };
+  for (int slot = 2; slot <= 10000; ++slot) {
+    for (auto source : audio_sources)
+      if (!gaps(source, static_cast<std::uint64_t>(slot), true)) movie.send(source, slot);
+    if (slot % 20 == 0) movie.pump(slot);
+  }
+  movie.frame(9950);
+  auto receipt = movie.finish(10s, 10s);
+  HDRSHOT_CHECK(movie.owner.pcm.frames() == 480000);
+  movie.verify_pcm([&](std::uint64_t index) {
+    return std::pair{gaps(Source::system, index / 48, false) ? 0.F : signal(400, index),
+                     gaps(Source::microphone, index / 48, false) ? 0.F : signal(900, index)};
+  });
+  for (auto source : audio_sources) {
+    const auto& ranges = movie.owner.committed_gaps[static_cast<std::size_t>(source)];
+    HDRSHOT_CHECK(ranges.size() == 3);
+    HDRSHOT_CHECK(ranges.back().first_frame == (source == Source::system ? 475200 : 470400));
+    HDRSHOT_CHECK(ranges.back().end_frame == 480000);
+    HDRSHOT_CHECK(movie.owner.input(source).faulted);
+  }
+  read_tones(receipt, movie.owner.audio->tracks(), 10s, {}, false);
+  read_video_markers(receipt);
+}
+
+void pressure_preserves_the_other_lane() {
+  for (auto lost : audio_sources) {
+    PacketMovie movie({384000 * 3, 512});
+    for (int slot = 2; slot <= 1800; ++slot) {
+      for (auto source : audio_sources)
+        if (source != lost || slot <= 300) movie.send(source, slot);
+      if (slot % 20 == 0) movie.pump(slot);
+    }
+    const auto healthy = lost == Source::system ? Source::microphone : Source::system;
+    HDRSHOT_CHECK(!movie.owner.input(healthy).had_fault && !movie.owner.input(healthy).rejected);
+    HDRSHOT_CHECK(movie.owner.input(lost).faulted);
+    movie.frame(1700);
+    auto receipt = movie.finish(1800ms, 1800ms);
+    HDRSHOT_CHECK(movie.owner.committed_gaps[static_cast<std::size_t>(lost)].front().reason == "gap_capacity");
+    HDRSHOT_CHECK(movie.owner.committed_gaps[static_cast<std::size_t>(healthy)].empty());
+    movie.verify_pcm([&](std::uint64_t index) {
+      return std::pair{lost == Source::system && index >= 14400 ? 0.F : signal(400, index),
+                       lost == Source::microphone && index >= 14400 ? 0.F : signal(900, index)};
+    });
+    read_video_markers(receipt);
+  }
+}
+
+void sustained_invalid_ingress_cannot_starve_the_other_lane() {
+  PacketMovie movie;
+  auto& owner = movie.owner;
+  for (int slot = 20; slot <= 4000; slot += 20) {
+    for (int i = std::max(slot - 19, 2); i <= slot; ++i) movie.send(Source::system, i);
+    // One more than the old fixed drain budget on the first turn leaves
+    // exactly one bad packet outstanding on every subsequent turn.
+    for (int i = 0; i < (slot == 20 ? 33 : 32); ++i) owner.stage_microphone_audio({});
+    owner.drain_audio_ingress({});
+    const auto now = movie.origin + slot * 1ms;
+    const auto through = owner.audio_through(now, {});
+    HDRSHOT_CHECK(owner.service_audio(through, now) && owner.feed_audio(through, true));
+    HDRSHOT_CHECK(!owner.input(Source::system).had_fault && !owner.input(Source::system).rejected);
+  }
+  HDRSHOT_CHECK(owner.pcm.frames() >= 3 * recording_audio_rate);
+  movie.frame(3900);
+  movie.finish(4s, 4s);
+  HDRSHOT_CHECK(owner.committed_gaps[0].empty());
+  movie.verify_pcm([](std::uint64_t i) {
+    return std::pair{signal(400, i), i < 48 ? signal(900, i) : 0.F};
+  });
+}
+
+void blocked_received_audio_survives_the_expiry_watermark() {
+  PacketMovie movie({48 * 512, 512});
+  auto& owner = movie.owner;
+  for (int slot = 2; slot <= 540; ++slot) {
+    for (auto source : audio_sources) movie.send(source, slot);
+    if (slot % 20 == 0) owner.drain_audio_ingress({});
+  }
+  HDRSHOT_CHECK(owner.audio_inputs[0].pending && owner.audio_inputs[1].pending);
+  const auto now = movie.origin + 1280ms;
+  const auto through = owner.audio_through(now, {});
+  HDRSHOT_CHECK(owner.service_audio(through, now) && owner.feed_audio(through, true));
+  owner.drain_audio_ingress({});
+  movie.frame(530);
+  movie.finish(540ms, 540ms);
+  HDRSHOT_CHECK(owner.committed_gaps[0].empty() && owner.committed_gaps[1].empty());
+  movie.verify_pcm([](std::uint64_t i) { return std::pair{signal(400, i), signal(900, i)}; });
+}
+
+void resume_candidates_preserve_early_audio() {
+  for (const int resume : {1200, 350, 0}) {
+    PacketMovie movie;
+    auto& owner = movie.owner;
+    for (int slot = 2; slot <= 1450; ++slot) {
+      if (slot == 200 || slot == 300) {
+        HDRSHOT_CHECK(owner.set_paused({movie.attempt, slot == 200 ? 1U : 2U,
+                                        slot == 200, owner.host_snapshot + slot * 1ms}));
+        owner.service_pause_commands();
+      }
+      if (slot == (resume ? resume : 350)) movie.frame(slot, 150, true);
+      if (slot == 1200) {
+        HDRSHOT_CHECK(owner.audio->queued_blocks(Source::system) > 800);
+        if (resume) {
+          owner.process_encoded(true);
+          HDRSHOT_CHECK(owner.timeline.recording_begin() == movie.origin + resume * 1ms);
+        }
+      }
+      const bool paused = slot >= 200 && (!resume || slot < resume);
+      for (auto source : audio_sources) movie.send(source, slot, paused);
+      if (slot % 20 == 0) movie.pump(slot);
+    }
+    const auto total = resume ? 200ms + (1450 - resume) * 1ms : 200ms;
+    auto receipt = movie.finish(1450ms, total);
+    HDRSHOT_CHECK(!owner.audio_inputs[0].had_fault && !owner.audio_inputs[1].had_fault);
+    HDRSHOT_CHECK(owner.committed_gaps[0].empty() && owner.committed_gaps[1].empty());
+    movie.verify_pcm([&](std::uint64_t index) {
+      const auto real = index < 9600 ? index : index + static_cast<std::uint64_t>(resume - 200) * 48;
+      return std::pair{signal(400, real), signal(900, real)};
+    });
+    if (resume) read_video_markers(receipt);
+  }
+}
+
+void cutoff_admits_late_tail_and_rejects_suffix() {
+  for (const bool restore : {false, true}) {
+    PacketMovie movie;
+    auto& owner = movie.owner;
+    for (int slot = 2; slot <= 310; ++slot) {
+      movie.send(Source::system, slot);
+      if (slot <= 250) movie.send(Source::microphone, slot);
+      if (slot % 20 == 0) movie.pump(slot);
+    }
+    movie.frame(280);
+    constexpr auto cut = 310500us;
+    std::this_thread::sleep_until(owner.host_snapshot + cut);
+    owner.stop({movie.attempt, RecordingStopReason::user, owner.host_snapshot + cut, 1});
+    const auto start = RecordingClock::now();
+    std::atomic<bool> done{};
+    std::thread worker([&] {
+      @autoreleasepool {
+        AdapterPixel converter;
+        owner.process_pending(converter);
+        done.store(true);
+      }
+    });
+    // Keep the healthy lane firing every millisecond through the full
+    // grace period. 700 ms in, the missing 60 ms tail is older than 750 ms.
+    int suffix = 0;
+    bool delivered = false;
+    while (!done.load() && suffix < 1500) {
+      std::this_thread::sleep_until(start + (++suffix) * 1ms);
+      movie.send(Source::system, 310 + suffix, true);
+      if (restore && suffix == 700) {
+        for (int slot = 251; slot <= 311; ++slot) movie.send(Source::microphone, slot, slot == 311);
+        delivered = true;
+      }
+    }
+    worker.join();
+    HDRSHOT_CHECK(delivered == restore && suffix >= 650 && suffix < 1500);
+    HDRSHOT_CHECK(RecordingClock::now() < start + 2s);
+    auto receipt = movie.finish(cut, cut);
+    HDRSHOT_CHECK(owner.pcm.frames() == 14904 && !owner.audio_inputs[0].had_fault);
+    HDRSHOT_CHECK(owner.committed_gaps[0].empty() && owner.committed_gaps[1].empty() == restore);
+    movie.verify_pcm([&](std::uint64_t index) {
+      return std::pair{signal(400, index), restore || index < 12000 ? signal(900, index) : 0.F};
+    });
+    read_tones(receipt, owner.audio->tracks(), cut, {}, false);
+    read_video_markers(receipt);
+  }
+}
+
+void faults_respect_input_order_and_pause() {
+  for (bool denied : {false, true}) {
+    PacketMovie movie;
+    auto& owner = movie.owner;
+    auto& system = owner.input(Source::system);
+    auto& mic = owner.input(Source::microphone);
+    // 96 accepted samples, four overflow attempts, then a valid silent pair.
+    for (int slot = 2; slot < 102; ++slot) movie.send(Source::system, slot);
+    for (int slot = 2; slot <= 55; ++slot) movie.send(Source::microphone, slot);
+    owner.microphone_changed(denied);
+    movie.send(Source::microphone, 56);
+    HDRSHOT_CHECK(system.queue.size() == max_audio_packets + 1 &&
+                  system.queue.back().sequence == 99 && system.queue.back().count == 4);
+    owner.drain_audio_ingress({});
+    movie.send(Source::system, 102, false, true);
+    movie.send(Source::system, 103, false, true);
+    movie.pump(103);
+    HDRSHOT_CHECK(!owner.boundary && !owner.interruption && mic.closed && mic.faulted);
+    HDRSHOT_CHECK(mic.last_end == movie.origin + 55ms);
+    HDRSHOT_CHECK(owner.audio->level(Source::microphone).state ==
+                  (denied ? SourceState::unauthorized : SourceState::disconnected));
+    HDRSHOT_CHECK(system.rejected == 4 && system.had_fault && !system.faulted &&
+                  system.last_end == movie.origin + 103ms);
+    HDRSHOT_CHECK(owner.audio->level(Source::system).state == SourceState::available &&
+                  owner.audio->level(Source::system).peak == 0.F);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, .005, false);
+    std::vector<RecordingAudioLevel> levels;
+    for (const auto& event : *movie.events)
+      if (const auto* level = std::get_if<RecordingAudioLevel>(&event);
+          level && level->source == RecordingAudioSource::system) levels.push_back(*level);
+    HDRSHOT_CHECK(levels.size() == 2 && levels[0].at < levels[1].at &&
+                  levels[0].status == RecordingAudioStatus::unavailable &&
+                  levels[1].status == RecordingAudioStatus::available);
+
+    HDRSHOT_CHECK(owner.timeline.pause(movie.origin + 104ms, movie.origin + 104ms));
+    movie.send(Source::system, 101);
+    movie.pump(106);
+    HDRSHOT_CHECK(system.faulted && !system.clock.last_anchor());
+    AudioInput::Entry future;
+    future.at = owner.host_snapshot;
+    future.packet = NativeAudioPacket{movie.origin + 751ms, recording_audio_rate, {}, 2,
+                                      std::vector<float>(96, .1F)};
+    owner.stage_audio(Source::system, std::move(future));
+    movie.pump(107);
+    HDRSHOT_CHECK(system.faulted && !system.clock.last_anchor());
+    movie.send(Source::system, 108);
+    movie.pump(108);
+    HDRSHOT_CHECK(system.faulted);
+    movie.send(Source::system, 109);
+    movie.pump(109);
+    HDRSHOT_CHECK(!system.faulted && system.last_level == levels[1].at);
+    owner.check_audio_sources(owner.host_snapshot + 860ms);
+    HDRSHOT_CHECK(system.faulted && !owner.boundary);
+  }
+}
+
+void startup_fault_preserves_failure() {
+  TestFiles files;
+  ResolvedRecording mode{};
+  mode.audio.microphone = true;
+  Capture owner{{{88}, mode, {}}, [](SessionId, RecordingEvent) {}, files};
+  owner.audio.emplace(88, recording_media::Selection{false, true}, recording_audio_rate, audio_limits);
+  owner.stage_microphone_audio({});
+  owner.drain_audio_ingress({});
+  auto outcome = owner.stopped_before_begin();
+  HDRSHOT_CHECK(outcome && std::holds_alternative<RecordingFailure>(*outcome));
+  HDRSHOT_CHECK(std::get<RecordingFailure>(*outcome).error.safe_context.at("reason") ==
+                "recording_audio_continuity");
+  for (bool denied : {true, false}) {
+    Capture pending{{{89}, mode, {}}, [](SessionId, RecordingEvent) {}, files};
+    pending.audio.emplace(89, recording_media::Selection{false, true}, recording_audio_rate, audio_limits);
+    const auto origin = media_time(pending.host_pts).value();
+    for (std::uint64_t i = 0; i < 40; ++i)
+      pending.stage_microphone_audio(NativeAudioPacket{origin + i * 1ms, 48000, i * 48, 1,
+                                                      std::vector<float>(48, 0.25F)});
+    if (denied) pending.microphone_changed(true);
+    else pending.stage_microphone_audio({});
+    pending.drain_audio_ingress({});
+    pending.admit_first(nullptr, pending.host_pts, origin, RecordingClock::now());
+    auto stopped = pending.stopped_before_begin();
+    HDRSHOT_CHECK(!pending.first_accepted && stopped && std::holds_alternative<RecordingFailure>(*stopped));
+    HDRSHOT_CHECK(std::get<RecordingFailure>(*stopped).error.safe_context.at("reason") ==
+                  (denied ? "microphone_permission_denied" : "recording_audio_continuity"));
+  }
+}
 
 enum class StalledPrefix { none, single_frame, after_pause, revise_stop, stop_before_acceptance };
 
@@ -509,9 +1023,20 @@ void writer_stall_prefix(StalledPrefix scenario) {
   }
   unsigned validations = 0;
   const auto result = owner.finish_recording(path.value(), noErr, [&](NSURL* movie, const ResolvedRecording& actual) {
-    if (++validations == 1 && scenario == StalledPrefix::revise_stop)
-      owner.stop({attempt, RecordingStopReason::user, owner.host_snapshot + 225ms, 1});
-    return verified_duration(movie, actual);
+    ++validations;
+    HDRSHOT_CHECK(validations <= 3);
+    const QDir pending = QFileInfo(path.value()).dir();
+    HDRSHOT_CHECK(QFile::exists(path.value()));
+    HDRSHOT_CHECK(pending.entryList({QStringLiteral("trimmed-*.mp4")}, QDir::Files).size() == 1);
+    if (scenario == StalledPrefix::revise_stop && validations == 1)
+      owner.stop({attempt, RecordingStopReason::user, owner.host_snapshot + 228ms, 1});
+    const auto duration = verified_duration(movie, actual);
+    HDRSHOT_CHECK(duration > 0ns);
+    if (scenario == StalledPrefix::revise_stop && validations >= 2) {
+      // Tighten after validation, then repeat the same cutoff with a new version.
+      owner.stop({attempt, RecordingStopReason::user, owner.host_snapshot + 225ms, validations});
+    }
+    return duration;
   });
   if (scenario == StalledPrefix::none) {
     const auto& failure = std::get<RecordingFailure>(result);
@@ -524,7 +1049,7 @@ void writer_stall_prefix(StalledPrefix scenario) {
     HDRSHOT_CHECK(std::chrono::abs(receipt.duration - expected) <= 1667ns);
     HDRSHOT_CHECK(receipt.interruption && receipt.interruption->error.safe_context.at("reason") ==
         "recording_media_stalled");
-    HDRSHOT_CHECK(validations == (scenario == StalledPrefix::revise_stop ? 2U : 1U));
+    HDRSHOT_CHECK(validations == (scenario == StalledPrefix::revise_stop ? 3U : 1U));
     HDRSHOT_CHECK(QDir(directory.path()).entryList(QDir::Files).size() == 1);
     read_tones(receipt, layout, expected, std::nullopt, false);
   }
@@ -536,6 +1061,48 @@ void stalled_writer_keeps_only_proven_media() {
   for (const auto scenario : {StalledPrefix::none, StalledPrefix::single_frame, StalledPrefix::after_pause,
                               StalledPrefix::revise_stop, StalledPrefix::stop_before_acceptance})
     writer_stall_prefix(scenario);
+}
+
+void deferred_cleanup_and_recovery() {
+  QTemporaryDir folder;
+  HDRSHOT_CHECK(folder.isValid());
+  TestFiles files;
+  QtRecordingFile file;
+  const auto source = file.prepare(files, folder.path().toStdString());
+  HDRSHOT_CHECK(source.has_value());
+  const auto write = [](const QString& path, const QByteArray& bytes) {
+    QFile movie(path);
+    HDRSHOT_CHECK(movie.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+    HDRSHOT_CHECK(movie.write(bytes) == bytes.size());
+  };
+  write(source.value(), "original");
+  const auto obsolete = file.prepare_trimmed_path();
+  write(obsolete, "obsolete");
+  file.discard_trimmed(source.value());
+  HDRSHOT_CHECK(QFile::exists(source.value()));
+
+  // Deny unlink in the attempt directory, then deny rename into the
+  // destination. Restore both before checking the failure paths.
+  const auto pending = QFile::encodeName(QFileInfo(source.value()).absolutePath());
+  HDRSHOT_CHECK(chmod(pending.constData(), 0500) == 0);
+  file.discard_trimmed(obsolete);
+  HDRSHOT_CHECK(chmod(pending.constData(), 0700) == 0);
+  HDRSHOT_CHECK(QFile::exists(obsolete));
+  const auto latest = file.prepare_trimmed_path();
+  write(latest, "verified");
+  file.discard_trimmed(obsolete);
+  HDRSHOT_CHECK(QFile::exists(obsolete));
+
+  const auto destination = QFile::encodeName(folder.path());
+  HDRSHOT_CHECK(chmod(destination.constData(), 0500) == 0);
+  const auto result = file.publish(latest);
+  HDRSHOT_CHECK(chmod(destination.constData(), 0700) == 0);
+  HDRSHOT_CHECK(!result && result.error().recovery_path == latest.toStdString());
+  HDRSHOT_CHECK(!QFile::exists(obsolete) && !QFile::exists(source.value()));
+  file.discard_trimmed(latest);
+  file = {};
+  QFile recovery(latest);
+  HDRSHOT_CHECK(recovery.open(QIODevice::ReadOnly) && recovery.readAll() == "verified");
 }
 
 void rejected_startup_frames_do_not_own_t0() {
@@ -553,14 +1120,26 @@ int main() {
   @autoreleasepool {
     return hdrshot::test::run({
         {"native adapters produce zero, one and three tracks through Capture", hdrshot::track_matrix},
+        {"explicit Display P3 produces P3-D65 and sRGB HEVC tags", hdrshot::explicit_p3},
+        {"logging gates and native failure before cleanup", hdrshot::recording_logging_intervals_are_independent},
         {"native pause and earlier stop physically rebuild the AAC prefix", hdrshot::pause_and_earlier_cutoff},
-        {"native missing input preserves the proven complete prefix", hdrshot::missing_microphone_tail},
+        {"missing microphone tail keeps video and system through user stop", hdrshot::missing_microphone_tail},
+        {"two staggered drops and both failed tracks preserve 10s", hdrshot::staggered_gaps_and_both_sources_lost},
+        {"512-block pressure preserves the healthy 1ms lane", hdrshot::pressure_preserves_the_other_lane},
+        {"persistent malformed microphone packets cannot starve system audio",
+         hdrshot::sustained_invalid_ingress_cannot_starve_the_other_lane},
+        {"1ms input while awaiting a protected resume frame", hdrshot::resume_candidates_preserve_early_audio},
+        {"writer delay cannot expire a pending real packet", hdrshot::blocked_received_audio_survives_the_expiry_watermark},
+        {"stop keeps a late crossing tail, never 1ms suffixes", hdrshot::cutoff_admits_late_tail_and_rejects_suffix},
+        {"FIFO loss, silence, clock faults and microphone closure", hdrshot::faults_respect_input_order_and_pause},
+        {"first packet error still fails startup", hdrshot::startup_fault_preserves_failure},
         {"native stalled AAC keeps the proved two-source prefix and any earlier cutoff",
          hdrshot::stalled_writer_keeps_only_proven_media},
+        {"failed obsolete cleanup cannot discard the retained movie", hdrshot::deferred_cleanup_and_recovery},
         {"stale or unproved startup frames cannot own the accepted token or AAC zero",
          hdrshot::rejected_startup_frames_do_not_own_t0},
         {"native device anchors and anonymous PCM storage", hdrshot::clock_and_private_spool},
-        {"native input preserves source headroom and interrupts on nonfinite PCM", hdrshot::finite_and_nonfinite_source},
+        {"native input preserves source headroom and recovers after nonfinite PCM", hdrshot::finite_and_nonfinite_source},
     });
   }
 }

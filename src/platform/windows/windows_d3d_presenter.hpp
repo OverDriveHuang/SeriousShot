@@ -8,6 +8,7 @@ namespace hdrshot {
 struct WindowsPreviewResourceCounters {
   std::uint64_t source_texture_uploads{}, clean_content_uploads{};
   std::uint64_t background_draws{}, background_presents{}, card_draws{}, card_presents{}, card_ui_uploads{};
+  std::uint64_t clean_index_bytes{};  // Includes four-byte empty bindings.
 };
 class WindowsD3DPreviewPresenter final : public PreviewPresenterPort, public MagnifierCardPresenterPort {
  public:

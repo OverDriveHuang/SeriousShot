@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <string_view>
 #include <utility>
@@ -687,6 +688,341 @@ void device_clock_obeys_exact_media_cutoff() {
           "the recovery tap stays exact without carrying a preceding paused tap into the new segment");
 }
 
+void require_gap(const Gap& actual, Source source, GapReason reason, Interval span,
+                 FrameIndex first, FrameIndex end) {
+  require(actual.source == source && actual.reason == reason && actual.source_time.begin == span.begin &&
+              actual.source_time.end == span.end && actual.first_frame == first && actual.end_frame == end,
+          "missing input must map to exactly its own half-open source and output ranges");
+}
+
+void late_packets_and_silence() {
+  Timeline timeline;
+  Audio inactive(attempt, {false, false}, rate, {1, 1});
+  Audio strict(attempt, {true, false}, rate, {rate, 2});
+  constexpr auto system = Source::system;
+  constexpr auto mic = Source::microphone;
+  require(!strict.advance_gaps(attempt, system, timeline, 1s, 1s, GapReason::expired) && timeline.start(0s),
+          "no gap before the first frame");
+  require(!inactive.advance_gaps(attempt, mic, timeline, 1s, 1s, GapReason::expired) &&
+              inactive.push_recovering(attempt, mic, timeline, {{0s, 1s}, {0.5F}}) == PushResult::not_selected &&
+              !inactive.pull(timeline, 1s, rate), "gaps never create unselected tracks");
+  require(strict.push(attempt, system, timeline, constant({0s, 500ms}, 24'000, 0.25F, 2)) == PushResult::accepted &&
+              strict.push(attempt, system, timeline, constant({501ms, 1s}, 23'952, 0.5F, 2)) == PushResult::accepted &&
+              strict.settle(attempt, system, 1s), "legacy caller still settles explicitly");
+  require_batch(strict.pull(timeline, 1s, rate), 0, 24'000);
+  require(!strict.pull(timeline, 1s, rate) && strict.queued_frames(system) == 23'952,
+          "a strict source still stops at the first 1 ms hole");
+
+  enum class Repair { late, expired, silence };
+  for (bool both : {false, true}) {
+    for (auto repair : {Repair::late, Repair::expired, Repair::silence}) {
+      Audio audio(attempt, {true, both}, rate, {rate, 3});
+      auto send = [&](Interval interval, std::size_t frames, float value) {
+        return audio.push_recovering(attempt, system, timeline, constant(interval, frames, value, 2));
+      };
+      require(send({510ms, 1s}, 23'520, 0.5F) == PushResult::accepted &&
+                  send({0s, 500ms}, 24'000, 0.25F) == PushResult::accepted &&
+                  !audio.advance_gaps(attempt, system, timeline, 1s, 500ms, GapReason::expired),
+              "the open hole permits out-of-order reception");
+      if (both) {
+        require(audio.push_recovering(attempt, mic, timeline, constant({0s, 1s}, rate, 0.125F)) ==
+                    PushResult::accepted && !audio.advance_gaps(attempt, mic, timeline, 1s, 0s, GapReason::expired) &&
+                    audio.progress(timeline, 1s).source_through[1] == 1s,
+                "the other source advances independently");
+      }
+      require_batch(audio.pull(timeline, 1s, rate), 0, 24'000);
+      require(!audio.advance_gaps(attempt - 1, system, timeline, 1s, 1s, GapReason::expired) &&
+                  !audio.pull(timeline, 1s, rate), "an old attempt cannot expire an open hole");
+      const Interval missing{500ms, 510ms};
+      if (repair == Repair::expired) {
+        require(audio.advance_gaps(attempt, system, timeline, 1s, 505ms, GapReason::expired) &&
+                    audio.advance_gaps(attempt, system, timeline, 1s, 510ms, GapReason::expired) &&
+                    send(missing, 480, 0.75F) == PushResult::discarded, "a closed hole rejects late input");
+      } else if (repair == Repair::silence) {
+        require(audio.prove_silence(attempt, system, timeline, missing, 1s) == PushResult::accepted,
+                "proved silence can arrive out of order");
+      } else {
+        require(send(missing, 480, 0.75F) == PushResult::accepted, "late original input precedes expiry");
+      }
+      require(!audio.advance_gaps(attempt, system, timeline, 1s, 1s, GapReason::expired) && audio.seal(attempt) &&
+                  !audio.advance_gaps(attempt, system, timeline, 2s, 2s, GapReason::final) &&
+                  send({1s, 2s}, 1, 0.25F) == PushResult::obsolete, "expiry is idempotent and sealing final");
+      const auto tail = audio.pull(timeline, 1s, rate);
+      require_batch(tail, 24'000, 24'000);
+      require(tail->gaps.size() == (repair == Repair::expired ? 1U : 0U) && !audio.missing_sample(),
+              "a real zero and an expired hole have different evidence");
+      if (!tail->gaps.empty()) require_gap(tail->gaps[0], system, GapReason::expired, missing, 24'000, 24'480);
+      for (std::size_t i = 0; i < tail->frame_count; ++i) {
+        const auto expected = i < 480 ? (repair == Repair::late ? 0.75F : 0.0F) : 0.5F;
+        require(tail->interleaved[both ? 1 : 0][2 * i] == expected &&
+                    (!both || (tail->interleaved[2][i] == 0.125F && tail->interleaved[0][2 * i] == expected + 0.125F)),
+                "recovery preserves late PCM, the healthy channel and the following 490 ms");
+      }
+    }
+  }
+}
+
+void clipped_recovery_windows() {
+  Timeline timeline;
+  constexpr auto mic = Source::microphone;
+  require(timeline.start(0s), "begin fractional overlap case");
+  Audio trailing(attempt, {false, true}, 8, {2, 2});
+  bool has_sample = true;
+  require(trailing.advance_gaps(attempt, mic, timeline, 500ms, 500ms, GapReason::expired) &&
+              trailing.push_recovering(attempt, mic, timeline, {{0s, 1s}, {0.99F}}, &has_sample) ==
+                  PushResult::accepted && !has_sample &&
+              trailing.push_recovering(attempt, mic, timeline, {{1s, 2s}, {0.0F}}, &has_sample) ==
+                  PushResult::accepted && has_sample,
+          "a clipped window with only alignment padding cannot restore a source, an actual zero tap can");
+  Audio audio(attempt, {false, true}, 8, {9, 3});
+  auto crossing = [] {
+    return PcmBlock{{}, {0.99F, 0.99F, 0.2F, 0.3F, 0.99F, 0.4F, 0.5F, 0.6F},
+                    DevicePacketTiming{{100, 108, {0s, 2s}}, 100}};
+  };
+  const auto middle = [] { return constant({850ms, 1100ms}, 1, 0.45F); };
+  require(audio.push_recovering(attempt - 1, mic, timeline, crossing()) == PushResult::obsolete &&
+              audio.push_recovering(attempt, mic, timeline, {{0s, 1s}, {std::numeric_limits<float>::infinity()}}) ==
+                  PushResult::invalid &&
+              audio.push_recovering(attempt, mic, timeline, {{}, {0.5F}, DevicePacketTiming{{10, 11, {0s, 1s}}, 11}}) ==
+                  PushResult::invalid, "recovery preserves generation, signal and clock validation");
+  require(audio.set_state(attempt, mic, SourceState::interrupted) &&
+              audio.advance_gaps(attempt, mic, timeline, 300ms, 2s, GapReason::expired) &&
+              audio.progress(timeline, 2s).common_through == 300ms &&
+              audio.level(mic).state == SourceState::interrupted && audio.level(mic).peak == 0.0F,
+          "expiry cannot exceed the closed boundary or restore the meter");
+  require(audio.push_recovering(attempt, mic, timeline, middle()) == PushResult::accepted &&
+              audio.push_recovering(attempt, mic, timeline, middle()) == PushResult::discarded &&
+              audio.push_recovering(attempt, mic, timeline, crossing()) == PushResult::accepted &&
+              audio.clipped_packets(mic) == 2 && audio.queued_blocks(mic) == 3 && audio.queued_frames(mic) == 9,
+          "two uncovered windows share one retained device packet and preserve the first input");
+  require(audio.level(mic).state == SourceState::interrupted &&
+              audio.set_state(attempt, mic, SourceState::available), "only the adapter can confirm source recovery");
+  audio.refresh_levels(timeline);
+  require(audio.level(mic).peak == 0.6F && audio.release_through(mic, 0) == 850ms &&
+              audio.release_through(mic, 1) == 1100ms && audio.release_through(mic, 2) == 2s,
+          "meter ignores clipped sentinels and capacity counts the shared payload until the last window");
+  require(!audio.advance_gaps(attempt, mic, timeline, 2s, 2s, GapReason::final), "no gaps inside admitted windows");
+  const auto first = audio.pull(timeline, 2s, 7);
+  require_batch(first, 0, 7);
+  require(first->interleaved[0] == std::vector<float>{0, 0, 0, 0, 0.2F, 0.2F, 0.3F} &&
+              first->alignment_padding[1] == 1 && first->gaps.size() == 1 &&
+              audio.queued_blocks(mic) == 2 && audio.queued_frames(mic) == 9,
+          "grid alignment after clipping is distinct from a gap and never borrows the pre-cut tap");
+  require_gap(first->gaps[0], mic, GapReason::expired, {0s, 300ms}, 0, 3);
+  const auto second = audio.pull(timeline, 2s, 16);
+  require_batch(second, 7, 9);
+  require(second->interleaved[0] == std::vector<float>{0.45F, 0.45F, 0, 0.4F, 0.4F, 0.5F, 0.5F, 0.6F, 0.6F} &&
+              second->alignment_padding[1] == 1 && second->gaps.empty() && !audio.queued_frames(mic),
+          "a second clipped window rejoins at the original tap and releases its packet once");
+  for (const auto limits : {QueueLimits{9, 2}, QueueLimits{8, 3}}) {
+    Audio limited(attempt, {false, true}, 8, limits);
+    auto pending = crossing();
+    require(limited.push_recovering(attempt, mic, timeline, middle()) == PushResult::accepted &&
+                limited.push_recovering(attempt, mic, timeline, std::move(pending)) == PushResult::full &&
+                pending.interleaved == crossing().interleaved && limited.queued_blocks(mic) == 1 &&
+                limited.queued_frames(mic) == 1, "frame and window limits each reject the entire submission atomically");
+    require(limited.advance_gaps(attempt, mic, timeline, 1100ms, 850ms, GapReason::capacity),
+            "advance only until the existing packet can be released");
+    require_batch(limited.pull(timeline, 1100ms, 16), 0, 9);
+    require(limited.push_recovering(attempt, mic, timeline, std::move(pending)) == PushResult::accepted,
+            "the same payload survives backpressure and can be retried");
+  }
+}
+
+void paused_recovery_and_pending_resume() {
+  constexpr auto system = Source::system;
+  constexpr auto mic = Source::microphone;
+  for (bool resume : {false, true}) {
+    Timeline timeline;
+    Audio audio(attempt, {true, true}, rate, {10 * rate, 4});
+    require(timeline.start(1s) && timeline.pause(6s, 6s), "five recorded seconds before pause");
+    const auto advance = [&](Time end) {
+      require(!audio.advance_gaps(attempt, system, timeline, end, end, GapReason::final),
+              "known healthy audio needs no substitute");
+      return audio.advance_gaps(attempt, mic, timeline, end, end, GapReason::final);
+    };
+    require(audio.push_recovering(attempt, system, timeline, constant({1s, 6s}, 5 * rate, 0.125F, 2)) ==
+                PushResult::accepted &&
+                audio.push_recovering(attempt, mic, timeline, constant({1s, 5900ms}, 235'200, 0.5F)) ==
+                    PushResult::accepted &&
+                audio.push_recovering(attempt, mic, timeline, constant({6s, 8s}, 2 * rate, 0.99F)) ==
+                    PushResult::accepted && advance(8s),
+            "close the pre-pause hole and drop the paused sentinel");
+    const auto before = audio.pull(timeline, 8s, 6 * rate);
+    require_batch(before, 0, 240'000);
+    require(before->gaps.size() == 1 && audio.queued_blocks(mic) == 0, "no paused substitution or retained sentinel");
+    require_gap(before->gaps[0], mic, GapReason::final, {5900ms, 6s}, 235'200, 240'000);
+    for (std::size_t i = 0; i < before->frame_count; ++i) {
+      const auto expected = i < 235'200 ? 0.5F : 0.0F;
+      require(before->interleaved[1][2 * i] == 0.125F && before->interleaved[2][i] == expected &&
+                  before->interleaved[0][2 * i] == 0.125F + expected, "mix before pause retains only available signals");
+    }
+    auto candidate = constant({8s, 11s}, 3 * rate, 0.25F, 2);
+    std::fill_n(candidate.interleaved.begin(), 2 * rate, 0.99F);
+    require(audio.push_recovering(attempt, system, timeline, std::move(candidate)) == PushResult::accepted &&
+                audio.push_recovering(attempt, mic, timeline, constant({9200ms, 11s}, 86'400, 0.125F)) ==
+                    PushResult::accepted &&
+                !advance(8s) && !audio.pull(timeline, 8s, rate) && audio.queued_frames(system) == 3 * rate,
+            "input awaiting a protected frame remains provisional");
+    if (resume) require(timeline.resume(8s, 9s), "resume only at the first protected frame");
+    require(timeline.stop(11s) && advance(12s) == resume, "stopping while paused closes no candidate gaps");
+    const auto after = audio.pull(timeline, 12s, 3 * rate);
+    if (resume) {
+      require_batch(after, 240'000, 96'000);
+      require(after->gaps.size() == 1, "only the active 200 ms after resume are missing");
+      require_gap(after->gaps[0], mic, GapReason::final, {9s, 9200ms}, 240'000, 249'600);
+      for (std::size_t i = 0; i < after->frame_count; ++i) {
+        const auto expected = i < 9600 ? 0.0F : 0.125F;
+        require(after->interleaved[1][2 * i] == 0.25F && after->interleaved[2][i] == expected &&
+                    after->interleaved[0][2 * i] == 0.25F + expected, "pause marker excluded, recovery correctly timed");
+      }
+    } else {
+      require(!after, "stopping without a confirmed resume drops the entire candidate segment");
+    }
+    require(audio.target_frames(timeline, 12s) == (resume ? 336'000U : 240'000U) &&
+                !audio.queued_blocks(system) && !audio.queued_blocks(mic), "pause duration excluded on both paths");
+  }
+}
+
+void two_missing_tails_and_tighter_stop() {
+  Timeline timeline;
+  constexpr auto system = Source::system;
+  constexpr auto mic = Source::microphone;
+  Audio audio(attempt, {true, true}, rate, {10 * rate, 2});
+  require(timeline.start(0s) && timeline.stop(10s) &&
+              audio.push_recovering(attempt, system, timeline, constant({0s, 9900ms}, 475'200, 0.25F, 2)) ==
+                  PushResult::accepted &&
+              audio.push_recovering(attempt, mic, timeline, constant({0s, 9800ms}, 470'400, 0.125F)) ==
+                  PushResult::accepted &&
+              audio.advance_gaps(attempt, system, timeline, 11s, 11s, GapReason::final) &&
+              audio.advance_gaps(attempt, mic, timeline, 11s, 11s, GapReason::final),
+          "final expiry completes different tails on each source without shortening the video");
+  const auto all = audio.pull(timeline, 11s, 11 * rate);
+  require_batch(all, 0, 480'000);
+  require(all->gaps.size() == 2 && !audio.missing_sample(), "both gaps accounted for on selected sources");
+  require_gap(all->gaps[0], system, GapReason::final, {9900ms, 10s}, 475'200, 480'000);
+  require_gap(all->gaps[1], mic, GapReason::final, {9800ms, 10s}, 470'400, 480'000);
+  for (std::size_t i = 0; i < all->frame_count; ++i) {
+    const auto left = i < 475'200 ? 0.25F : 0.0F;
+    const auto mono = i < 470'400 ? 0.125F : 0.0F;
+    require(all->interleaved[1][2 * i] == left && all->interleaved[2][i] == mono &&
+                all->interleaved[0][2 * i] == left + mono, "independent 100 ms and 200 ms missing tails");
+  }
+  require(timeline.stop(9850ms) && audio.target_frames(timeline, 11s) == 472'800 &&
+              !audio.pull(timeline, 11s, rate), "the writer can recut already submitted PCM without duplication");
+
+  Timeline short_cut;
+  Audio single(attempt, {false, true}, rate, {4, 1});
+  require(short_cut.start(0ns) && short_cut.stop(1ms) &&
+              single.advance_gaps(attempt, mic, short_cut, 1ms, 20'834ns, GapReason::expired) &&
+              single.advance_gaps(attempt, mic, short_cut, 1ms, 41'667ns, GapReason::capacity) &&
+              single.advance_gaps(attempt, mic, short_cut, 1ms, 1ms, GapReason::final) &&
+              short_cut.stop(83'334ns), "tighten an already committed all-missing single source");
+  const auto first = single.pull(short_cut, 1ms, 4);
+  const auto end = single.pull(short_cut, 1ms, 4);
+  require_batch(first, 0, 4);
+  require_batch(end, 4, 1);
+  require(first->gaps.size() == 3 && end->gaps.size() == 1 &&
+              first->interleaved[0] == std::vector<float>(4) && end->interleaved[0] == std::vector<float>(1) &&
+              single.level(mic).state == SourceState::waiting, "missing-only audio never makes the source available");
+  require_gap(first->gaps[0], mic, GapReason::expired, {0ns, 20'834ns}, 0, 2);
+  require_gap(first->gaps[1], mic, GapReason::capacity, {20'834ns, 41'667ns}, 2, 3);
+  require_gap(first->gaps[2], mic, GapReason::final, {41'667ns, 83'333ns}, 3, 4);
+  require_gap(end->gaps[0], mic, GapReason::final, {83'333ns, 83'334ns}, 4, 5);
+}
+
+void sustained_gap_pressure() {
+  constexpr auto system = Source::system;
+  constexpr auto mic = Source::microphone;
+  constexpr auto left = [](FrameIndex frame) { return static_cast<float>(frame % 7 + 1) / 64.0F; };
+  constexpr auto mono = [](FrameIndex frame) { return static_cast<float>(frame % 11 + 1) / 32.0F; };
+  for (const auto failed : {system, mic}) {
+    for (const int outage_ms : {10, 200, 30'000, 55'000}) {
+      const auto healthy = failed == system ? mic : system;
+      const int packet_ms = outage_ms == 55'000 ? 1 : 10;
+      const auto frames = static_cast<std::size_t>(packet_ms * 48);
+      const auto reserve = static_cast<std::size_t>(40 / packet_ms + 1);
+      const auto gap_begin = FrameIndex{240'000};
+      const auto gap_end = gap_begin + static_cast<FrameIndex>(outage_ms) * 48;
+      Timeline timeline;
+      require(timeline.start(0s), "begin one-minute pressure case");
+      Audio audio(attempt, {true, true}, rate, {3 * 384'000, 512});
+      FrameIndex delivered{};
+      FrameIndex reported{};
+      std::size_t peak{};
+      bool under_pressure = false;
+      auto drain = [&](Time through) {
+        while (const auto batch = audio.pull(timeline, through, 1024)) {
+          require(batch->first_frame == delivered && !batch->alignment_padding[0] && !batch->alignment_padding[1],
+                  "no cumulative drift or alignment padding on coincident 48 kHz inputs");
+          for (const auto& gap : batch->gaps) {
+            require(gap.source == failed && gap.first_frame == gap_begin + reported &&
+                        gap.first_frame >= batch->first_frame && gap.end_frame <= batch->first_frame + batch->frame_count &&
+                        gap.end_frame > gap.first_frame && gap.end_frame <= gap_end,
+                    "report only missing frames in the current batch, without duplication");
+            reported += gap.end_frame - gap.first_frame;
+            under_pressure |= gap.reason == GapReason::capacity;
+          }
+          for (std::size_t i = 0; i < batch->frame_count; ++i, ++delivered) {
+            const bool missing = delivered >= gap_begin && delivered < gap_end;
+            const auto l = missing && failed == system ? 0.0F : left(delivered);
+            const auto m = missing && failed == mic ? 0.0F : mono(delivered);
+            require(batch->interleaved[1][2 * i] == l && batch->interleaved[1][2 * i + 1] == -l &&
+                        batch->interleaved[2][i] == m && batch->interleaved[0][2 * i] == l + m &&
+                        batch->interleaved[0][2 * i + 1] == -l + m,
+                    "every stereo lane and microphone sample survives the other source's outage without shifting");
+          }
+        }
+        require(!audio.missing_sample(), "all committed ranges remain readable");
+      };
+      for (int tick = 0; tick < 60'000; tick += 20) {
+        for (int ms = tick; ms < tick + 20; ms += packet_ms) {
+          const Interval span{std::chrono::milliseconds(ms), std::chrono::milliseconds(ms + packet_ms)};
+          for (auto source : {system, mic}) {
+            if (source == failed && ms >= 5000 && ms < 5000 + outage_ms) continue;
+            auto block = constant(span, frames, 0, source == system ? 2 : 1);
+            for (std::size_t i = 0; i < frames; ++i) {
+              const auto frame = static_cast<FrameIndex>(ms) * 48 + i;
+              if (source == system) {
+                block.interleaved[2 * i] = left(frame);
+                block.interleaved[2 * i + 1] = -left(frame);
+              } else {
+                block.interleaved[i] = mono(frame);
+              }
+            }
+            require(audio.push_recovering(attempt, source, timeline, std::move(block)) == PushResult::accepted,
+                    "a healthy input never encounters a full queue");
+          }
+        }
+        peak = std::max(peak, audio.queued_blocks(healthy));
+        const auto now = std::chrono::milliseconds(tick + 20);
+        const auto closed = now - 120ms;
+        require(!audio.advance_gaps(attempt, healthy, timeline, closed, now - 750ms, GapReason::expired),
+                "the healthy source never needs expiry");
+        audio.advance_gaps(attempt, failed, timeline, closed, now - 750ms, GapReason::expired);
+        if (const auto release = audio.release_through(healthy, reserve * frames, reserve)) {
+          require(*release <= closed &&
+                      audio.advance_gaps(attempt, failed, timeline, closed, *release, GapReason::capacity),
+                  "pressure expires just enough of the old missing source to reserve the next batch");
+        }
+        drain(closed);
+      }
+      require(timeline.stop(60s), "stop after sixty seconds");
+      for (auto source : {system, mic}) audio.advance_gaps(attempt, source, timeline, 60s, 60s, GapReason::final);
+      drain(60s);
+      require(delivered == 2'880'000 && reported == gap_end - gap_begin &&
+                  !audio.queued_frames(system) && !audio.queued_frames(mic) &&
+                  !audio.clipped_packets(system) && !audio.clipped_packets(mic),
+              "one minute of all three tracks, exact loss accounting, no dropped or retained PCM");
+      if (packet_ms == 1) {
+        require(under_pressure && peak == 491, "1 ms blocks require capacity expiry and stay within 512 slots");
+      } else {
+        require(!under_pressure && peak <= 77, "10 ms packets keep the entire 750 ms late allowance");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -703,6 +1039,11 @@ int main(int argc, char** argv) {
       {"G6-device-clock", device_anchor_preserves_equal_rate_impulse},
       {"G6-device-packets", shared_device_clock_is_packet_invariant},
       {"G6-device-cutoff", device_clock_obeys_exact_media_cutoff},
+      {"RC1-late", late_packets_and_silence},
+      {"RC1-windows", clipped_recovery_windows},
+      {"RC1-pause", paused_recovery_and_pending_resume},
+      {"RC1-tails", two_missing_tails_and_tighter_stop},
+      {"RC1-pressure", sustained_gap_pressure},
   };
   bool ran = false;
   for (const auto& [name, test] : tests) {

@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "core/error.hpp"
+#include "platform/windows/windows_shader_cache.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -31,14 +32,8 @@ struct WindowsD3DDevice {
     winrt::check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT,levels,2,D3D11_SDK_VERSION,device.put(),nullptr,context.put()));
   }
-  winrt::com_ptr<ID3DBlob> compile(const char* source,const char* entry,const char* target) {
-    winrt::com_ptr<ID3DBlob> blob,diagnostics;
-    const auto hr=D3DCompile(source,std::strlen(source),"SeriousShot Windows shader",nullptr,nullptr,
-        entry,target,D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS,0,blob.put(),diagnostics.put());
-    if(FAILED(hr) && diagnostics) std::cerr.write(static_cast<const char*>(diagnostics->GetBufferPointer()),
-        static_cast<std::streamsize>(diagnostics->GetBufferSize()));
-    winrt::check_hresult(hr);
-    return blob;
+  WindowsShaderCode compile(const char* source,const char* entry,const char* target) {
+    return windows_shader_cache().compile({source, entry, target});
   }
   winrt::com_ptr<ID3D11Buffer> buffer(UINT bytes,UINT bind,UINT stride=0,const void* initial=nullptr) {
     D3D11_BUFFER_DESC desc{};

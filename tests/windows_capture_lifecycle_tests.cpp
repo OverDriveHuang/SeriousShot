@@ -22,8 +22,11 @@ void queued_cancel_and_bounded_owner(){
   port->set_test_seams([&](auto task){tasks.push_back(std::move(task));},[&](const auto&,const auto*,const auto&){++calls;return Result<WindowsRawCapture,Error>::failure(windows_capture_error("synthetic"));});
   port->capture(request(),[&](auto){++results;});HDRSHOT_CHECK(port->busy() && tasks.size()==1);
   port->cancel(SessionId{1},OperationId{1});
+  const auto pressed_while_draining = HotkeyClock::now();
   for(int i=0;i<100;++i)port->capture(request(),[](auto result){HDRSHOT_CHECK(!result);});
   HDRSHOT_CHECK(tasks.size()==1);tasks.front()();tasks.clear();HDRSHOT_CHECK(!port->busy() && calls==0 && results==0);
+  HDRSHOT_CHECK(port->busy(pressed_while_draining));
+  HDRSHOT_CHECK(!port->busy(HotkeyClock::now()));
   port->capture(request(),[&](auto){++results;});HDRSHOT_CHECK(tasks.size()==1);tasks.front()();tasks.clear();HDRSHOT_CHECK(calls==1 && results==1 && !port->busy());
   port->capture(request(),[](auto){});port.reset();tasks.front()();HDRSHOT_CHECK(calls==1);
 }
@@ -70,7 +73,17 @@ void preparation_cancel_and_com_tail(){
   native->boundary=[&](const char* api,bool enter){if(std::string_view(api)=="CoUninitialize" && enter){++cleanups;HDRSHOT_CHECK(observed->busy());HDRSHOT_CHECK(results==0);HDRSHOT_CHECK(!observed->prepare(SessionId{2},[](auto){}));}};
   WindowsCapturePreparationOwner owner({},[&](auto task){tasks.push_back(std::move(task));},[&]{++enumeration;return Result<std::vector<WindowsDisplayInfo>,Error>::success(*displays());},[&]{++permission;return WindowsBorderlessAccess{};},native);observed=&owner;
   HDRSHOT_CHECK(owner.prepare(SessionId{1},[&](auto result){HDRSHOT_CHECK(result.has_value());++results;}));tasks.front()();tasks.clear();HDRSHOT_CHECK(cleanups==1 && results==1 && !owner.busy());
-  HDRSHOT_CHECK(owner.prepare(SessionId{2},[&](auto){++results;}));owner.cancel(SessionId{2});tasks.front()();tasks.clear();HDRSHOT_CHECK(enumeration==1 && permission==1 && results==1 && !owner.busy());
+  HDRSHOT_CHECK(owner.prepare(SessionId{2},[&](auto){++results;}));
+  owner.cancel(SessionId{2});
+  const auto pressed_while_draining = HotkeyClock::now();
+  // The cancelled job returns synchronously. Place release strictly after
+  // the sampled press even when both reads would share a clock tick.
+  while (HotkeyClock::now() == pressed_while_draining) std::this_thread::yield();
+  tasks.front()();
+  tasks.clear();
+  HDRSHOT_CHECK(enumeration==1 && permission==1 && results==1 && !owner.busy());
+  HDRSHOT_CHECK(owner.busy(pressed_while_draining));
+  HDRSHOT_CHECK(!owner.busy(HotkeyClock::now()));
   native->boundary=[](const char* api,bool enter){if(std::string_view(api)=="CoInitializeEx" && enter)throw winrt::hresult_error(static_cast<HRESULT>(0x80080005));};
   HDRSHOT_CHECK(owner.prepare(SessionId{3},[&](auto result){HDRSHOT_CHECK(!result && result.error().safe_context.at("hresult")=="2148007941");++results;}));tasks.front()();tasks.clear();HDRSHOT_CHECK(results==2 && enumeration==1 && !owner.busy());
 }

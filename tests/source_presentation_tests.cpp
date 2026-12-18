@@ -111,6 +111,103 @@ void host_geometry_and_options() {
     HDRSHOT_CHECK(!hosts.pin_frames.back().operation_overlay);
   }
 }
+void optional_marks_clear_and_preserve_report_contract() {
+  analysis::SourceView latest;
+  int frames = 0;
+  AnalyzerWindow window(input());
+  auto *source = window.source_widget();
+  window.set_present_handler([&](auto frame, auto) {
+    latest = std::move(frame);
+    ++frames;
+  }, EmptyOverlayPolicy::omit);
+  window.resize(1280, 800);
+  window.show();
+  wait(260);
+  HDRSHOT_CHECK(frames > 0 && !latest.operation_overlay);
+  HDRSHOT_CHECK(source->presentation_overlay_bytes() == 0);
+  const auto hover = [&] {
+    const auto point = source->local_at({90, 56});
+    QMouseEvent move(QEvent::MouseMove, point, point, point, Qt::NoButton,
+                     Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(source->presentation_widget(), &move);
+  };
+  const int before_hover = frames;
+  for (int i = 0; i < 100; ++i)
+    hover();
+  wait();
+  HDRSHOT_CHECK(source->transient_visible() && frames == before_hover);
+  HDRSHOT_CHECK(source->presentation_overlay_bytes() == 0);
+
+  const auto has_alpha = [](const analysis::UiImage &image) {
+    for (std::size_t i = 3; i < image.rgba.size(); i += 4)
+      if (image.rgba[i]) return true;
+    return false;
+  };
+  for (int mark = 0; mark < 3; ++mark) {
+    const auto before = frames;
+    if (mark == 0)
+      source->set_mask(AnalyzerSourceMask{QRectF(45, 30, 90, 50), true});
+    else if (mark == 1)
+      source->set_pins({{1, {90, 56}, 1}});
+    else {
+      source->set_tools(true, false, false);
+      hover();
+    }
+    wait();
+    matches_widget(latest, *source);
+    HDRSHOT_CHECK(frames > before && latest.operation_overlay);
+    const auto &marks = *latest.operation_overlay;
+    HDRSHOT_CHECK(marks.size == latest.target_size && has_alpha(marks));
+    const auto bitmap = source->presentation_overlay(source->devicePixelRatioF());
+    HDRSHOT_CHECK(std::size_t(bitmap.sizeInBytes()) == marks.rgba.size());
+    HDRSHOT_CHECK(std::equal(marks.rgba.begin(), marks.rgba.end(), bitmap.constBits()));
+    const auto cached = latest.operation_overlay;
+    const auto refresh = frames;
+    window.refresh_presentation();
+    wait();
+    HDRSHOT_CHECK(frames > refresh && latest.operation_overlay == cached);
+    auto report = window.report_plan();
+    HDRSHOT_CHECK(!report.source_view.operation_overlay);
+    HDRSHOT_CHECK(has_alpha(report.overlay) == (mark != 2));
+    wait();
+    HDRSHOT_CHECK(latest.operation_overlay && latest.operation_overlay->rgba == cached->rgba);
+    const auto clearing = frames;
+    if (mark == 0)
+      source->set_mask({});
+    else if (mark == 1)
+      source->set_pins({});
+    else {
+      QEvent leave(QEvent::Leave);
+      QApplication::sendEvent(source->presentation_widget(), &leave);
+    }
+    wait();
+    HDRSHOT_CHECK(frames > clearing && !latest.operation_overlay);
+    matches_widget(latest, *source);
+    HDRSHOT_CHECK(!has_alpha(window.report_plan().overlay));
+    wait();
+    HDRSHOT_CHECK(!latest.operation_overlay);
+  }
+
+  auto *native = source->presentation_surface()->windowHandle();
+  HDRSHOT_CHECK(native);
+  const auto previous = frames;
+  QPlatformSurfaceEvent destroyed(QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+  QApplication::sendEvent(native, &destroyed);
+  QEvent dpr(QEvent::DevicePixelRatioChange);
+  QApplication::sendEvent(native, &dpr);
+  source->zoom_at({35, 30}, 1.2);
+  QPlatformSurfaceEvent created(QPlatformSurfaceEvent::SurfaceCreated);
+  QApplication::sendEvent(native, &created);
+  wait();
+  HDRSHOT_CHECK(frames > previous && !latest.operation_overlay);
+  matches_widget(latest, *source);
+
+  // A consumer re-attached with the default policy still gets an RGBA bitmap.
+  window.set_present_handler([&](auto frame, auto) { latest = std::move(frame); });
+  wait();
+  HDRSHOT_CHECK(latest.operation_overlay && !has_alpha(*latest.operation_overlay));
+}
+
 void batched_refresh_has_no_analysis_or_idle_work() {
   Hosts hosts;
   const auto analyses = hosts.analyses;
@@ -275,6 +372,7 @@ int main(int argc,char **argv) {
   return test::run({
     {"display recovery clears its own error without clearing another failure",display_error_recovery_preserves_other_errors},
     {"two host geometry and independent display options",host_geometry_and_options},
+    {"optional marks, clear and report contract",optional_marks_clear_and_preserve_report_contract},
     {"same batch merges without analysis or idle polling",batched_refresh_has_no_analysis_or_idle_work},
     {"hidden dirty view replays latest geometry on show",hidden_dirty_uses_latest_view_on_show},
     {"native child expose DPR and surface recreation",native_child_events_represent_both_hosts},

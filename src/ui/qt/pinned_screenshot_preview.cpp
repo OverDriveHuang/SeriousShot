@@ -80,6 +80,18 @@ PinnedScreenshotPreview::PinnedScreenshotPreview(QWidget &owner,QToolButton &but
       options.settings.working_space=hdr?analysis::WorkingSpace::display_p3_pq:analysis::WorkingSpace::display_p3_sdr;
       return options;
     },[this,i](analysis::SourceView frame,std::uintptr_t surface) {
+      if (i == 0 && thumbnail_pixel_size) {
+        // A child HWND may retain a different physical size after a DPI move
+        // than the one reconstructed from Qt's rounded logical dimensions.
+        const auto pixels = thumbnail_pixel_size(surface);
+        if (pixels.isEmpty() || image_.isEmpty())
+          return false;
+        frame.target_size = {pixels.width(), pixels.height()};
+        frame.scale = std::min(double(pixels.width()) / image_.width(),
+                               double(pixels.height()) / image_.height());
+        frame.offset_x = (pixels.width() - image_.width() * frame.scale) * .5;
+        frame.offset_y = (pixels.height() - image_.height() * frame.scale) * .5;
+      }
       const bool sent=present && present(i,std::move(frame),surface);
       if(i==0 && badge_->isVisible()) badge_->raise();
       return sent;

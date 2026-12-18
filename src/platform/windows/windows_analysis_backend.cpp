@@ -3,6 +3,7 @@
 #include "domain/annotation/annotation_compositing.hpp"
 #include "platform/windows/windows_analysis_shader_math.hpp"
 #include "platform/windows/windows_d3d.hpp"
+#include "platform/windows/windows_color.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -493,10 +494,20 @@ public:
     auto plan = materialize_annotation_plan(annotations);
     if (!plan)
       return Out::failure(plan.error());
-    auto frame = FrameCropper::read_cpu_region(source);
-    if (!frame)
-      return Out::failure(frame.error());
-    auto roi = FrameCropper::view(frame.value());
+    // A range probe may already own a compact FP32 crop. Its CPU spans
+    // remain valid for this call. Keep the original read path for native,
+    // strided and FP16 inputs.
+    SelectionRoiView roi = source;
+    CanonicalFrameView storage;
+    if (source.rgba_float.empty() || source.first_sample_offset != 0 ||
+        source.row_stride_samples != std::size_t(source.size_px.width) * 4 ||
+        !WindowsColor::valid_linear_p3_roi(source)) {
+      auto frame = FrameCropper::read_cpu_region(source);
+      if (!frame)
+        return Out::failure(frame.error());
+      storage = std::move(frame.value());
+      roi = FrameCropper::view(storage);
+    }
     FloatImage pixels(std::size_t(roi.size_px.width) * roi.size_px.height);
     for (int y = 0; y < roi.size_px.height; y++)
       for (int x = 0; x < roi.size_px.width; x++) {

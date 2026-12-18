@@ -23,6 +23,7 @@
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -59,6 +60,7 @@ std::string utf8(const wchar_t* s) { return winrt::to_string(s); }
 using Apartment = WindowsCaptureApartment;
 using OperationKey = std::pair<std::uint64_t, std::uint64_t>;
 using BorderlessAccess = WindowsBorderlessAccess;
+using AccessSource = BorderlessAccess::Source;
 BorderlessAccess borderless_capture_access() {
   // The optional access prompt is made once per process only when the method
   // exists. A denial or absent API never blocks capture.
@@ -73,21 +75,24 @@ BorderlessAccess borderless_capture_access() {
       if(status==winrt::Windows::Foundation::AsyncStatus::Error) {
         // GetResults rethrows the operation's real error; Error is not timeout.
         (void)windows_capture_call("GraphicsCaptureAccess.GetResults", [&] { return access.GetResults(); });
-        return BorderlessAccess{false, 0, "bordered_fallback", {}};
+        return BorderlessAccess{false, static_cast<std::uint32_t>(status), "bordered_fallback",
+            {}, AccessSource::async_status};
       }
       if(status!=winrt::Windows::Foundation::AsyncStatus::Completed) {
         if(status==winrt::Windows::Foundation::AsyncStatus::Started) {
           windows_capture_call("GraphicsCaptureAccess.Cancel", [&] { access.Cancel(); });
-          return BorderlessAccess{false, WAIT_TIMEOUT, "bordered_fallback", {}};
+          return BorderlessAccess{false, WAIT_TIMEOUT, "bordered_fallback", {}, AccessSource::timeout};
         }
-        return BorderlessAccess{false, static_cast<std::uint32_t>(status), "bordered_fallback", {}};
+        return BorderlessAccess{false, static_cast<std::uint32_t>(status), "bordered_fallback",
+            {}, AccessSource::async_status};
       }
       const auto permission=windows_capture_call("GraphicsCaptureAccess.GetResults", [&] { return access.GetResults(); });
       const bool granted=permission==winrt::Windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus::Allowed;
       return BorderlessAccess{granted, static_cast<std::uint32_t>(permission),
-          granted ? "available" : "bordered_fallback", {}};
+          granted ? "available" : "bordered_fallback", {}, AccessSource::capability};
     } catch(const WindowsCaptureCallFailure& e) {
-      return BorderlessAccess{false, static_cast<std::uint32_t>(e.native_code), "bordered_fallback", e.error};
+      return BorderlessAccess{false, static_cast<std::uint32_t>(e.native_code), "bordered_fallback",
+          e.error, FAILED(e.native_code) ? AccessSource::hresult : AccessSource::exception};
     }
   }();
   return result;
@@ -277,8 +282,63 @@ Result<std::string, Error> dc_default_icc_path(const std::string& device_name) {
   return Out::success(utf8(profile.data()));
 }
 
+using ActivePaths = Result<std::vector<WindowsTargetPath>, Error>;
+ActivePaths active_target_paths(DiagnosticsPort* diagnostics) {
+  UINT32 path_count = 0, mode_count = 0;
+  LONG config_result = ERROR_INSUFFICIENT_BUFFER;
+  std::optional<Error> config_error;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  for (int attempt = 0; attempt < 3 && config_result == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+    const auto sizes = windows_capture_status("GetDisplayConfigBufferSizes", [&] {
+      return GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count); });
+    config_result = sizes.value;
+    if (config_result != ERROR_SUCCESS) {
+      config_error = sizes.error("query_display_config", HRESULT_FROM_WIN32(config_result));
+      break;
+    }
+    paths.resize(path_count); modes.resize(mode_count);
+    const auto queried = windows_capture_status("QueryDisplayConfig", [&] {
+      return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr); });
+    config_result = queried.value;
+    if (config_result != ERROR_SUCCESS)
+      config_error = queried.error("query_display_config", HRESULT_FROM_WIN32(config_result));
+  }
+  if (config_result != ERROR_SUCCESS) {
+    return ActivePaths::failure(config_error.value_or(capture_error("query_display_config")));
+  }
+  paths.resize(path_count);
+  std::vector<WindowsTargetPath> target_paths;
+  target_paths.reserve(paths.size());
+  for (const auto& path : paths) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+        path.sourceInfo.adapterId, path.sourceInfo.id};
+    const auto source_result = windows_capture_status("DisplayConfigGetDeviceInfo.SOURCE_NAME", [&] {
+      return DisplayConfigGetDeviceInfo(&source.header); });
+    if (source_result.value != ERROR_SUCCESS) {
+      auto error = source_result.error("display_source_name", HRESULT_FROM_WIN32(source_result.value));
+      record_diagnostic_stage(diagnostics, {}, {}, "windows.color", "display.source_name", "failure", {}, &error, true);
+    }
+    target_paths.push_back({path.sourceInfo.adapterId.LowPart,
+        path.sourceInfo.adapterId.HighPart, path.sourceInfo.id, path.targetInfo.id,
+        source_result.value == ERROR_SUCCESS ? utf8(source.viewGdiDeviceName) : std::string{},
+        path.targetInfo.adapterId.LowPart, path.targetInfo.adapterId.HighPart});
+  }
+  return ActivePaths::success(std::move(target_paths));
+}
+
+WindowsModeChoice read_target_mode(const WindowsTargetPath& path, bool target_dxgi_hdr) {
+  DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 color{};
+  color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, sizeof(color),
+      {path.target_adapter_low, path.target_adapter_high}, path.target_id};
+  const auto status = DisplayConfigGetDeviceInfo(&color.header);
+  return windows_choose_display_mode({static_cast<std::uint32_t>(status),
+      static_cast<std::uint32_t>(color.activeColorMode), color.value, target_dxgi_hdr});
+}
+
 Result<std::vector<WindowsDisplayInfo>, Error> enumerate_display_state(
-    DiagnosticsPort* diagnostics, std::uintptr_t only_monitor) {
+    DiagnosticsPort* diagnostics, std::uintptr_t only_monitor, bool recording = false) {
   try {
     winrt::com_ptr<IDXGIFactory1> factory;
     windows_capture_call("CreateDXGIFactory1", [&] {
@@ -343,68 +403,35 @@ Result<std::vector<WindowsDisplayInfo>, Error> enumerate_display_state(
         displays.push_back(std::move(info));
       }
     }
-    UINT32 path_count = 0, mode_count = 0;
-    LONG config_result = ERROR_INSUFFICIENT_BUFFER;
-    std::optional<Error> config_error;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-    for (int attempt = 0; attempt < 3 && config_result == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
-      const auto sizes = windows_capture_status("GetDisplayConfigBufferSizes", [&] {
-        return GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count); });
-      config_result = sizes.value;
-      if (config_result != ERROR_SUCCESS) {
-        config_error = sizes.error("query_display_config", HRESULT_FROM_WIN32(config_result));
-        break;
-      }
-      paths.resize(path_count); modes.resize(mode_count);
-      const auto queried = windows_capture_status("QueryDisplayConfig", [&] {
-        return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr); });
-      config_result = queried.value;
-      if (config_result != ERROR_SUCCESS)
-        config_error = queried.error("query_display_config", HRESULT_FROM_WIN32(config_result));
-    }
-    if (config_result != ERROR_SUCCESS) {
-      auto error = config_error.value_or(capture_error("query_display_config"));
-      return Result<std::vector<WindowsDisplayInfo>, Error>::failure(std::move(error));
-    }
-    paths.resize(path_count);
-    std::vector<WindowsTargetPath> target_paths;
-    target_paths.reserve(paths.size());
-    for (const auto& path : paths) {
-      DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-      source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
-          path.sourceInfo.adapterId, path.sourceInfo.id};
-      const auto source_result = windows_capture_status("DisplayConfigGetDeviceInfo.SOURCE_NAME", [&] {
-        return DisplayConfigGetDeviceInfo(&source.header); });
-      if (source_result.value != ERROR_SUCCESS) {
-        auto error = source_result.error("display_source_name", HRESULT_FROM_WIN32(source_result.value));
-        record_diagnostic_stage(diagnostics, {}, {}, "windows.color", "display.source_name", "failure", {}, &error, true);
-      }
-      target_paths.push_back({path.sourceInfo.adapterId.LowPart,
-          path.sourceInfo.adapterId.HighPart, path.sourceInfo.id, path.targetInfo.id,
-          source_result.value == ERROR_SUCCESS ? utf8(source.viewGdiDeviceName) : std::string{}});
-    }
+    auto paths = active_target_paths(diagnostics);
+    if (!paths && !recording)
+      return Result<std::vector<WindowsDisplayInfo>, Error>::failure(paths.error());
     for (auto& info : displays) {
-      const auto match = windows_match_target(info.dxgi_adapter_low,
-          info.dxgi_adapter_high, info.device_name, target_paths);
-      if (match.status == WindowsTargetMatchStatus::missing)
+      WindowsTargetMatch match;
+      if (paths) {
+        match = recording ? windows_match_recording_target(info.device_name, paths.value())
+            : windows_match_target(info.dxgi_adapter_low, info.dxgi_adapter_high,
+                                   info.device_name, paths.value());
+        if (recording && match.status == WindowsTargetMatchStatus::exact) {
+          const auto& source = paths.value()[match.index];
+          if (source.adapter_low != info.dxgi_adapter_low || source.adapter_high != info.dxgi_adapter_high)
+            match = {};
+        }
+      }
+      if (!recording && match.status == WindowsTargetMatchStatus::missing)
         return Result<std::vector<WindowsDisplayInfo>, Error>::failure(capture_error("display_path_not_found"));
-      if (match.status == WindowsTargetMatchStatus::ambiguous)
+      if (!recording && match.status == WindowsTargetMatchStatus::ambiguous)
         return Result<std::vector<WindowsDisplayInfo>, Error>::failure(capture_error("display_target_ambiguous"));
-      {
-        const auto& path = paths[match.index];
-        info.target_adapter_low = path.targetInfo.adapterId.LowPart;
-        info.target_adapter_high = path.targetInfo.adapterId.HighPart;
-        info.target_id = path.targetInfo.id;
+      if (match.status == WindowsTargetMatchStatus::exact) {
+        const auto& path = paths.value()[match.index];
+        info.target_adapter_low = path.target_adapter_low;
+        info.target_adapter_high = path.target_adapter_high;
+        info.target_id = path.target_id;
+        const LUID adapter{path.target_adapter_low, path.target_adapter_high};
         DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
-        target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target), path.targetInfo.adapterId, path.targetInfo.id};
+        target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target), adapter, path.target_id};
         if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) info.friendly_name = utf8(target.monitorFriendlyDeviceName);
-        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 color{};
-        color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, sizeof(color), path.targetInfo.adapterId, path.targetInfo.id};
-        const auto color_result = DisplayConfigGetDeviceInfo(&color.header);
-        const auto selected = windows_choose_display_mode({static_cast<std::uint32_t>(color_result),
-            static_cast<std::uint32_t>(color.activeColorMode), color.value,
-            info.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020});
+        const auto selected = read_target_mode(path, info.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
         info.detected_mode = selected.detected_mode;
         info.advanced_color_mode = selected.effective_mode;
         info.mode_query_source = selected.source;
@@ -414,7 +441,7 @@ Result<std::vector<WindowsDisplayInfo>, Error> enumerate_display_state(
         info.mode_raw_active = selected.info2_active_mode;
         info.source_white.hdr_active = selected.effective_mode == 2;
         DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
-        white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white), path.targetInfo.adapterId, path.targetInfo.id};
+        white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white), adapter, path.target_id};
         const auto white_result = windows_capture_status("DisplayConfigGetDeviceInfo.SDR_WHITE_LEVEL", [&] {
           return DisplayConfigGetDeviceInfo(&white.header); });
         if (white_result.value == ERROR_SUCCESS) {
@@ -428,7 +455,8 @@ Result<std::vector<WindowsDisplayInfo>, Error> enumerate_display_state(
         }
       }
       record_mode_facts(diagnostics, info);
-      info.snapshot.dynamic_range = info.source_white.hdr_active ? DisplayDynamicRange::hdr : DisplayDynamicRange::sdr;
+      info.snapshot.dynamic_range = recording ? windows_recording_range(info.detected_mode)
+          : info.source_white.hdr_active ? DisplayDynamicRange::hdr : DisplayDynamicRange::sdr;
       const auto scale = WindowsColor::scrgb_to_edr_scale(info.source_white);
       if (!scale) return Result<std::vector<WindowsDisplayInfo>, Error>::failure(scale.error());
       if (info.advanced_color_mode == 2) {
@@ -514,12 +542,52 @@ Result<WindowsDisplayInfo, Error> windows_query_display_state(
   return Out::success(std::move(displays.value().front()));
 }
 
+std::map<std::string, DisplayDynamicRange> windows_recording_display_ranges() {
+  std::map<std::string, DisplayDynamicRange> ranges;
+  try {
+    const auto paths = active_target_paths(nullptr);
+    if (!paths) return {};
+    for (const auto& path : paths.value()) {
+      const auto& name = path.gdi_source_name;
+      if (name.empty() || ranges.contains(name)) continue;
+      const auto match = windows_match_recording_target(name, paths.value());
+      if (match.status == WindowsTargetMatchStatus::exact)
+        ranges.emplace(name, windows_recording_range(
+            read_target_mode(paths.value()[match.index], false).detected_mode));
+    }
+  } catch (const winrt::hresult_error&) {
+    return {};
+  }
+  return ranges;
+}
+
+Result<WindowsDisplayInfo, Error> windows_query_recording_display(std::uintptr_t monitor) {
+  using Out = Result<WindowsDisplayInfo, Error>;
+  if (!monitor) return Out::failure(capture_error("invalid_display_monitor"));
+  auto displays = enumerate_display_state(nullptr, monitor, true);
+  if (!displays) return Out::failure(displays.error());
+  return Out::success(std::move(displays.value().front()));
+}
+
 WindowsBorderlessAccess windows_prepare_borderless_access() {
   WindowsCaptureCallScope optional(nullptr);
   Apartment apartment;
   const auto capability=windows_check_capture_runtime_capabilities();
-  if(!capability) return {false,0,"bordered_fallback",capability.error()};
-  return capability.value().may_request_borderless ? borderless_capture_access() : WindowsBorderlessAccess{};
+  if (!capability) {
+    const auto& facts = capability.error().safe_context;
+    if (const auto hr = facts.find("hresult"); hr != facts.end()) {
+      const auto& value = hr->second;
+      std::uint32_t code{};
+      const auto end = value.data() + value.size();
+      const auto parsed = std::from_chars(value.data(), end, code);
+      if (parsed.ec == std::errc{} && parsed.ptr == end)
+        return {false, code, "bordered_fallback", capability.error(), AccessSource::hresult};
+    }
+    return {false, 0, "bordered_fallback", capability.error(), AccessSource::exception};
+  }
+  if (!capability.value().may_request_borderless)
+    return {false, 0, "bordered_fallback", {}, AccessSource::unavailable};
+  return borderless_capture_access();
 }
 void windows_submit_capture_work(std::function<void()> task) {
   auto owned=std::make_unique<std::function<void()>>(std::move(task));
@@ -787,6 +855,7 @@ struct WindowsCapturePort::Impl : std::enable_shared_from_this<Impl> {
   mutable std::mutex mutex;
   bool closed{};
   std::shared_ptr<Batch> active;
+  HotkeyClock::time_point released_at{};
   WindowsNativeSubmit submit{windows_submit_capture_work};
   CaptureDisplay capture_display;
   std::shared_ptr<WindowsCaptureNativeCalls> native;
@@ -815,7 +884,11 @@ struct WindowsCapturePort::Impl : std::enable_shared_from_this<Impl> {
   }
   void drained(const std::shared_ptr<Batch>& batch) {
     std::shared_ptr<Batch> released;
-    { std::lock_guard lock(mutex); if(--batch->draining==0 && active==batch) released=std::move(active); }
+    std::lock_guard lock(mutex);
+    if (--batch->draining == 0 && active == batch) {
+      released = std::move(active);
+      released_at = HotkeyClock::now();
+    }
   }
 };
 WindowsCapturePort::WindowsCapturePort(std::shared_ptr<const std::vector<WindowsDisplayInfo>> displays,
@@ -831,7 +904,10 @@ WindowsCapturePort::WindowsCapturePort(std::shared_ptr<const std::vector<Windows
 WindowsCapturePort::~WindowsCapturePort(){shutdown();}
 void WindowsCapturePort::set_gain(double gain) { if(!valid_windows_scrgb_gain(gain)) return; std::lock_guard lock(impl_->mutex); impl_->options.gain=gain;impl_->options.gain_enabled=true; }
 void WindowsCapturePort::set_capture_options(WindowsCaptureOptions options) { if(!valid_windows_scrgb_gain(options.gain))return;std::lock_guard lock(impl_->mutex);impl_->options=options; }
-bool WindowsCapturePort::busy() const {std::lock_guard lock(impl_->mutex);return bool(impl_->active);}
+bool WindowsCapturePort::busy(std::optional<HotkeyClock::time_point> pressed) const {
+  std::lock_guard lock(impl_->mutex);
+  return impl_->active || (pressed && *pressed < impl_->released_at);
+}
 void WindowsCapturePort::set_displays(std::shared_ptr<const std::vector<WindowsDisplayInfo>> displays,WindowsBorderlessAccess access) {
   std::lock_guard lock(impl_->mutex); if(!impl_->active){impl_->displays=std::move(displays);impl_->borderless=std::move(access);}
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ports/recording_port.hpp"
+#include "application/recording_diagnostics.hpp"
 
 #include <array>
 
@@ -48,10 +48,12 @@ class RecordingSession {
   using Finished = std::function<void(const RecordingEvent&)>;
 
   RecordingSession(RecordingPort& port, StateChanged changed, Finished finished);
+  ~RecordingSession();
   RecordingSession(const RecordingSession&) = delete;
   RecordingSession& operator=(const RecordingSession&) = delete;
 
   [[nodiscard]] const RecordingSessionState& state() const { return state_; }
+  void set_diagnostics(DiagnosticsPort* port) { diagnostics_.attach(port); }
   [[nodiscard]] bool open();
   void select(std::optional<RecordingSelection> selection, RecordingFormat format);
   void select(std::optional<RecordingSelection> selection, RecordingFormat format,
@@ -70,6 +72,7 @@ class RecordingSession {
   void finish_before_quit(std::function<void()> ready, RecordingClock::time_point at);
 
  private:
+  void cancel_pending_query();
   void request_capability();
   void event(SessionId attempt, RecordingEvent event);
   void dispatch_stop();
@@ -81,6 +84,7 @@ class RecordingSession {
   void complete_quit();
 
   RecordingPort& port_;
+  RecordingDiagnostics diagnostics_;
   StateChanged changed_;
   Finished finished_;
   RecordingSessionState state_;

@@ -40,6 +40,9 @@ class WindowsLinearP3RangeProbe final : public SourceRangeProbePort {
   Result<RangeFitResult, Error> probe(
       const SelectionRoiView& source, const AnnotationPixelPlan& plan,
       RangeProbeOptimization optimization) override;
+  Result<RangeFitResult, Error> probe_with_readback(
+      const SelectionRoiView& source, const AnnotationPixelPlan& plan,
+      RangeProbeOptimization optimization, std::optional<RangeProbeReadback>& readback) override;
 };
 
 // Restore the physical display range captured before AnalysisWorkflow creates

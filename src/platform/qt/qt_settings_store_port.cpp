@@ -33,6 +33,7 @@ Result<bool, Error> check_status(const QSettings& settings, const std::string& p
 }
 
 const auto ui_language_key = QStringLiteral("uiLanguage");
+const auto recording_range_key = QStringLiteral("recording/range");
 const auto revision_key = QStringLiteral("revision");
 
 std::optional<UiLanguage> parse_ui_language(const QString& value) {
@@ -41,7 +42,7 @@ std::optional<UiLanguage> parse_ui_language(const QString& value) {
   return std::nullopt;
 }
 
-bool has_non_language_changes(const SettingsPatch& patch) {
+bool has_changes_except_language_and_range(const SettingsPatch& patch) {
   return patch.recording_hotkey ||
       patch.recording_chroma || patch.recording_frame_rate || patch.recording_quality ||
       patch.recording_sdr_gamut || patch.analysis_defaults || patch.pinned_screenshot_defaults ||
@@ -53,26 +54,25 @@ bool has_non_language_changes(const SettingsPatch& patch) {
       patch.windows_capture_gain_enabled || patch.windows_capture_bypass_sdr_white_enabled;
 }
 
-Result<SettingsReceipt, Error> save_ui_language(
-    QSettings& settings, const std::string& path, const UiLanguage language,
+Result<SettingsReceipt, Error> save_single_preference(
+    QSettings& settings, const std::string& path, const QString& key, const QString& value,
     const std::uint64_t revision) {
-  const bool had_language = settings.contains(ui_language_key);
-  const QVariant previous_language = settings.value(ui_language_key);
+  const bool had_value = settings.contains(key);
+  const QVariant previous_value = settings.value(key);
   const bool had_revision = settings.contains(revision_key);
   const QVariant previous_revision = settings.value(revision_key);
   const auto read_status = check_status(settings, path);
   if (!read_status) return Result<SettingsReceipt, Error>::failure(read_status.error());
 
-  settings.setValue(ui_language_key, language == UiLanguage::simplified_chinese
-      ? QStringLiteral("zh-CN") : QStringLiteral("en"));
+  settings.setValue(key, value);
   settings.setValue(revision_key, static_cast<qulonglong>(revision));
   settings.sync();
   const auto write_status = check_status(settings, path);
   if (!write_status) {
     // QSettings shares pending INI changes across instances. Restore both keys in
     // this instance so a later, unrelated sync cannot persist a rejected choice.
-    if (had_language) settings.setValue(ui_language_key, previous_language);
-    else settings.remove(ui_language_key);
+    if (had_value) settings.setValue(key, previous_value);
+    else settings.remove(key);
     if (had_revision) settings.setValue(revision_key, previous_revision);
     else settings.remove(revision_key);
     return Result<SettingsReceipt, Error>::failure(write_status.error());
@@ -384,14 +384,17 @@ Result<SettingsSnapshot, Error> QtSettingsStorePort::load() {
   else if (quality == "high") result.recording_quality = RecordingQuality::high;
   if (settings.value("recording/sdrGamut").toString() == "display_p3")
     result.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+  const auto range = settings.value(recording_range_key).toString();
+  if (range == "hdr") result.recording_range = RecordingRange::hdr;
+  else if (range == "sdr") result.recording_range = RecordingRange::sdr;
   const auto final_status = check_status(settings, exact_path_);
   if (!final_status) return Result<SettingsSnapshot, Error>::failure(final_status.error());
   return Result<SettingsSnapshot, Error>::success(std::move(result));
 }
 
 Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& patch) {
-  if (patch.ui_language && (!valid_ui_language(*patch.ui_language) ||
-                            has_non_language_changes(patch))) {
+  if (patch.ui_language && (!valid_ui_language(*patch.ui_language) || patch.recording_range ||
+                            has_changes_except_language_and_range(patch))) {
     return Result<SettingsReceipt, Error>::failure(settings_error(
         ErrorCode::invalid_input, Retryability::never, {{"field", "uiLanguage"}}));
   }
@@ -410,6 +413,7 @@ Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& pa
     return Result<SettingsReceipt, Error>::failure(settings_error(
         ErrorCode::invalid_input, Retryability::never, {{"field", "analyzerPreferences"}}));
   if ((patch.recording_hotkey && QString::fromStdString(*patch.recording_hotkey).trimmed().isEmpty()) ||
+      (patch.recording_range && *patch.recording_range != RecordingRange::hdr && *patch.recording_range != RecordingRange::sdr) ||
       (patch.recording_chroma && *patch.recording_chroma != RecordingChromaPreference::fixed_420 && *patch.recording_chroma != RecordingChromaPreference::prefer_444) ||
       (patch.recording_frame_rate && *patch.recording_frame_rate != RecordingFrameRate::fps_30 && *patch.recording_frame_rate != RecordingFrameRate::fps_60 && *patch.recording_frame_rate != RecordingFrameRate::fps_120) ||
       (patch.recording_quality && *patch.recording_quality != RecordingQuality::low && *patch.recording_quality != RecordingQuality::medium && *patch.recording_quality != RecordingQuality::high) ||
@@ -429,7 +433,15 @@ Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& pa
   }
   QSettings settings(QString::fromStdString(exact_path_), QSettings::IniFormat);
   if (patch.ui_language) {
-    return save_ui_language(settings, exact_path_, *patch.ui_language, current.value().revision + 1U);
+    return save_single_preference(settings, exact_path_, ui_language_key,
+        *patch.ui_language == UiLanguage::simplified_chinese ? QStringLiteral("zh-CN") : QStringLiteral("en"),
+        current.value().revision + 1U);
+  }
+  if (patch.recording_range) {
+    const auto range = *patch.recording_range == RecordingRange::hdr ? QStringLiteral("hdr") : QStringLiteral("sdr");
+    if (!has_changes_except_language_and_range(patch))
+      return save_single_preference(settings, exact_path_, recording_range_key, range, current.value().revision + 1U);
+    settings.setValue(recording_range_key, range);
   }
   settings.setValue(QStringLiteral("schemaVersion"), 5);
   settings.setValue(

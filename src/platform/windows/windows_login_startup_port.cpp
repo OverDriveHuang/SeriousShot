@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QtEndian>
 #include <QUuid>
 #include <array>
 namespace hdrshot {
@@ -156,10 +157,22 @@ WindowsStartupApprovalRead read_approval(const QString& basename) {
 }
 }
 WindowsStartupApproval decode_windows_startup_approval(unsigned long type,const QByteArray& b) {
-  if(type!=REG_BINARY || b.size()!=12)return WindowsStartupApproval::unknown;
-  if(b==QByteArray(12,'\0'))return WindowsStartupApproval::enabled;
-  if(static_cast<unsigned char>(b[0])==1 && b[1]==0 && b[2]==0 && b[3]==0)return WindowsStartupApproval::blocked;
-  return WindowsStartupApproval::unknown;
+  if (type != REG_BINARY || b.size() != 12) return WindowsStartupApproval::unknown;
+  // StartupApproved\StartupFolder is undocumented. Match known DWORDs only,
+  // never infer permission from the low bit of an unfamiliar record.
+  switch (qFromLittleEndian<quint32>(b.constData())) {
+    case 0:
+    case 2:
+    case 6:
+      return qFromLittleEndian<quint64>(b.constData() + 4) == 0
+          ? WindowsStartupApproval::enabled : WindowsStartupApproval::unknown;
+    case 1:
+    case 3:
+    case 7:
+      return WindowsStartupApproval::blocked;
+    default:
+      return WindowsStartupApproval::unknown;
+  }
 }
 WindowsStartupApproval classify_windows_startup_approval_read(unsigned long status,unsigned long type,const QByteArray& bytes) {
   if(status==ERROR_FILE_NOT_FOUND)return WindowsStartupApproval::missing_no_override;

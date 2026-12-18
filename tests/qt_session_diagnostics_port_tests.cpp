@@ -1,4 +1,5 @@
 #include "platform/qt/qt_session_diagnostics_port.hpp"
+#include "application/recording_diagnostics.hpp"
 #include "platform/windows/windows_capture_diagnostics.hpp"
 #include "test_support.hpp"
 
@@ -8,8 +9,16 @@
 #include <QTemporaryDir>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 using namespace hdrshot;
@@ -233,6 +242,357 @@ void capture_compatibility_fields_survive_actual_sink() {
       resolve_capture_adjustment(tiny,true,1.0F).value(),204.0,1.0F,true);
   HDRSHOT_CHECK(read(log.exact_path()).contains("scale=1e-08"));
 }
+void recording_events_are_private_and_ordered_on_disk() {
+  using namespace std::chrono_literals;
+  using Kind = RecordingDiagnostic::Kind;
+  QTemporaryDir dir;
+  QtSessionDiagnosticsPort sink(dir.path().toStdString());
+  HDRSHOT_CHECK(sink.start(build, "macOS").has_value());
+  RecordingDiagnostics log;
+  log.attach(&sink);
+  RecordingRequest request{};
+  request.attempt = SessionId{41};
+  request.capability_query = OperationId{27};
+  request.output_directory = "/private/secret";
+  log.begin(request);
+  const RecordingDiagnostic old{Kind::fault, RecordingAudioSource::microphone, "pcm_rejected"};
+  log.observe(old);
+  const auto path = sink.exact_path();
+  HDRSHOT_CHECK(!read(path).contains("recording."));
+  sink.set_detailed_logging(true);
+  log.attach(&sink);
+  log.observe(old);  // queued before enabling
+  log.observe({.kind = Kind::fault, .source = RecordingAudioSource::system, .reason = "clock_delta",
+               .observed = 21000000, .expected = 10000000, .limit = 20834});
+  log.observe({.kind = Kind::fault, .source = RecordingAudioSource::microphone, .reason = "pcm_copy",
+               .native_code = -12731});
+  log.observe({Kind::recovered, RecordingAudioSource::system, "source_resumed"});
+  log.stop({request.attempt, RecordingStopReason::user, RecordingClock::now(), 3});
+  log.observe({.kind = Kind::gap, .source = RecordingAudioSource::system, .reason = "gap_final",
+               .first_frame = 480, .end_frame = 960});
+  log.finish(RecordingReceipt{request.resolved, 20ms, "/private/secret.mp4"});
+  auto bytes = read(path);
+  HDRSHOT_CHECK(!bytes.contains("pcm_rejected") && bytes.contains("incomplete=1"));
+  HDRSHOT_CHECK(bytes.contains("session=41 op=27 recording.fault observed"));
+  HDRSHOT_CHECK(bytes.contains("source=system reason=clock_delta"));
+  HDRSHOT_CHECK(bytes.contains("observed=21000000 expected=10000000 limit=20834"));
+  HDRSHOT_CHECK(bytes.contains("nativeCode=-12731 source=microphone reason=pcm_copy"));
+  HDRSHOT_CHECK(bytes.contains("recording.recovered available"));
+  HDRSHOT_CHECK(bytes.contains("recording.stop user") && bytes.contains("version=3"));
+  HDRSHOT_CHECK(bytes.contains("recording.gap submitted") && bytes.contains("firstFrame=480 endFrame=960"));
+  HDRSHOT_CHECK(bytes.contains("recording.result saved") && bytes.contains("durationNs=20000000"));
+  HDRSHOT_CHECK(bytes.count("firstFaultSeq=1 ") == 6);
+  log.begin(request);
+  Error error{ErrorCode::path_not_writable, "secret", Retryability::never,
+              {{"operation","publish"}, {"native_error","28"}, {"reason","secret_device"},
+               {"detail","secret"}, {"nativeDomain","secret"}}};
+  log.finish(RecordingFailure{error, "/private/secret", 21ms});
+  const RecordingInterrupted old_interruption{
+      RecordingInterruption{{}, {ErrorCode::capture_failed, "test", Retryability::never,
+                                 {{"reason", "screen_stream_stopped"}}}}, RecordingClock::now()};
+  sink.set_detailed_logging(false);
+  log.attach(&sink);
+  HDRSHOT_CHECK(request.diagnostic_since && request.diagnostic_since->load() ==
+      RecordingClock::time_point::max().time_since_epoch().count());
+  sink.set_detailed_logging(true);
+  log.attach(&sink);
+  log.interrupted(old_interruption);
+  log.begin(request);
+  const auto stopped = RecordingClock::now();
+  log.observe({.kind = Kind::fatal, .reason = "writer_append", .at = stopped,
+               .native_code = -11800, .cutoff = stopped, .error_code = ErrorCode::path_not_writable});
+  log.observe({.kind = Kind::cleanup, .reason = "stream_stop", .native_code = -3801});
+  log.finish(RecordingFailure{{ErrorCode::path_not_writable, "test", Retryability::never,
+      {{"reason", "writer_append"}}}, {}});
+  const auto trace = read(path);
+  const auto failure = trace.indexOf("recording.backend_stop failure");
+  const auto cleanup = trace.indexOf("recording.cleanup failure");
+  const auto result = trace.indexOf("recording.result failed");
+  HDRSHOT_CHECK(failure >= 0 && cleanup > failure && result > cleanup);
+  HDRSHOT_CHECK(trace.mid(failure, cleanup - failure).contains("nativeCode=-11800 reason=writer_append"));
+  HDRSHOT_CHECK(trace.mid(failure, cleanup - failure).contains("cutoffNs="));
+  HDRSHOT_CHECK(trace.mid(cleanup).contains("nativeCode=-3801 reason=stream_stop"));
+  // The start request is seq=1. All three lines must point to the
+  // original encoder/write failure, not to the later cleanup error.
+  HDRSHOT_CHECK(trace.mid(failure).count("firstFaultSeq=2") == 3);
+  HDRSHOT_CHECK(!trace.contains("screen_stream_stopped") && trace.contains("durationNs=21000000"));
+  log.begin(request);
+  const auto earlier = RecordingClock::now();
+  log.observe({Kind::fault, RecordingAudioSource::system, "device_position", earlier + 2ms});
+  log.observe({Kind::fault, RecordingAudioSource::microphone, "packet_format", earlier});
+  log.observe({Kind::fault, RecordingAudioSource::system, "packet_time", earlier});
+  log.finish(RecordingReceipt{request.resolved, 1s, "secret"});
+  const auto reordered = read(path).mid(trace.size());
+  HDRSHOT_CHECK(reordered.contains("reason=device_position seq=2 firstFaultSeq=2"));
+  HDRSHOT_CHECK(reordered.contains("reason=packet_format seq=3 firstFaultSeq=3"));
+  HDRSHOT_CHECK(reordered.contains("reason=packet_time seq=4 firstFaultSeq=3"));
+  HDRSHOT_CHECK(reordered.contains("seq=5 firstFaultSeq=3"));
+  DiagnosticEvent forged{};
+  forged.subsystem = "recording";
+  forged.outcome = "failure";
+  forged.safe_context = {{"reason","secret_device"}, {"source","secret"}, {"observed","23.7"},
+      {"limit","9223372036854775808"}, {"endFrame","1e3"}, {"api","secret"}, {"nativeCode","28x"}};
+  HDRSHOT_CHECK(sink.record(forged).has_value());
+  sink.set_detailed_logging(false);
+  log.attach(&sink);
+  log.observe(old);
+  log.finish(RecordingCancelled{});
+  HDRSHOT_CHECK(sink.record(forged).has_value());
+  bytes = read(path);
+  HDRSHOT_CHECK(bytes.contains("recording.result publish_failed_retained") && bytes.contains("nativeCode=28 "));
+  for (const auto* forbidden : {"secret", "/private", " observed=23.7", "9223372036854775808", "1e3",
+                                "nativeCode=28x", "pcm_rejected", "cancelled"})
+    HDRSHOT_CHECK(!bytes.contains(forbidden));
+}
+
+void recording_windows_native_and_cutoff_fields_on_disk() {
+  using namespace std::chrono_literals;
+  using Kind = RecordingDiagnostic::Kind;
+  constexpr auto system = RecordingAudioSource::system;
+  QTemporaryDir dir;
+  QtSessionDiagnosticsPort sink(dir.path().toStdString());
+  HDRSHOT_CHECK(sink.start(build, "Windows").has_value());
+  sink.set_detailed_logging(true);
+  RecordingDiagnostics log;
+  log.attach(&sink);
+  const auto path = sink.exact_path();
+  const auto started = RecordingClock::now();
+  const Error probe{ErrorCode::permission_denied, "secret", Retryability::after_user_action,
+      {{"reason", "microphone_permission_denied"}, {"probeReason", "wasapi"}, {"api", "capture_activate"},
+       {"hresult", "2147942405"}, {"source", "microphone"}, {"detail", "secret_device"},
+       {"observedTicks", std::to_string(RecordingClock::now().time_since_epoch().count())}}};
+  log.probe(OperationId{9}, started, probe);
+  const auto initial = read(path);
+  HDRSHOT_CHECK(initial.contains("session=0 op=9 recording.probe failure"));
+  HDRSHOT_CHECK(initial.contains("hresult=0x80070005 source=microphone reason=wasapi phase=probe api=capture_activate"));
+  HDRSHOT_CHECK(!initial.contains("firstFaultSeq=") && !initial.contains("observedTicks"));
+
+  RecordingRequest request{};
+  request.attempt = SessionId{7};
+  request.capability_query = OperationId{10};
+  log.begin(request);
+  log.observe({.kind = Kind::summary, .reason = "wgc_denied", .observed = 0,
+               .phase = "startup", .api = "GraphicsCaptureAccess.GetResults"});
+  log.observe({.kind = Kind::summary, .reason = "video_submit", .observed = 350000000, .phase = "capture"});
+  log.observe({.kind = Kind::summary, .reason = "media_wait", .observed = 2000000, .phase = "capture"});
+  const auto before = read(path);
+  HDRSHOT_CHECK(before.contains("reason=wgc_denied phase=startup api=GraphicsCaptureAccess.GetResults"));
+  HDRSHOT_CHECK(before.contains("observed=0") && before.contains("reason=video_submit") &&
+                before.contains("reason=media_wait") && !before.contains("firstFaultSeq="));
+
+  // Injected GetBuffer and ReleaseBuffer failures must remain distinguishable
+  // even when the operating system returned the same HRESULT.
+  log.observe({.kind = Kind::fault, .source = system, .reason = "wasapi", .phase = "capture",
+               .api = "capture_get_buffer", .hresult = 0x88890004u, .origin = std::source_location::current(),
+               .generation = 3, .flags = 1, .prev_position = 4294967296ULL, .position = 4294968256ULL,
+               .prev_frames = 480, .frames = 480, .rate_hz = 48000, .capture_capacity_frames = 9600,
+               .render_capacity_frames = 9600, .queued_packets = 2, .max_packets = 2048,
+               .queued_frames = 960, .max_frames = 96000, .qpc_delta_ns = -10,
+               .poll_target_ns = 10000000, .poll_interval_ns = 15000000});
+  log.observe({.kind = Kind::cleanup, .source = system, .reason = "wasapi", .phase = "capture",
+               .api = "capture_release_buffer", .hresult = 0x88890004u, .origin = std::source_location::current()});
+  log.observe({.kind = Kind::fault, .source = system, .reason = "wasapi", .phase = "capture",
+               .api = "capture_get_buffer", .hresult = 0x80070005u});
+  const auto native = read(path).mid(before.size());
+  HDRSHOT_CHECK(native.count("hresult=0x88890004") == 2 && native.count("hresult=0x80070005") == 1);
+  HDRSHOT_CHECK(native.count("api=capture_get_buffer") == 2 && native.count("api=capture_release_buffer") == 1);
+  HDRSHOT_CHECK(native.count("at=tests/qt_session_diagnostics_port_tests.cpp:") == 2);
+  for (const auto* required : {"generation=3", "flags=1", "prevPosition=4294967296", "position=4294968256",
+       "prevFrames=480", "frames=480", "rateHz=48000", "captureCapacityFrames=9600", "renderCapacityFrames=9600",
+       "queuedPackets=2", "maxPackets=2048", "queuedFrames=960", "maxFrames=96000", "qpcDeltaNs=-10",
+       "pollTargetNs=10000000", "pollIntervalNs=15000000"})
+    HDRSHOT_CHECK(native.contains(required));
+  const auto verify_mark = read(path).size();
+  log.observe({.kind = Kind::cleanup, .reason = "recording_verify", .phase = "finish",
+               .api = "MFCreateSourceReaderFromURL", .hresult = 0x80070020u,
+               .origin = std::source_location::current()});
+  log.observe({.kind = Kind::cleanup, .reason = "recording_verify", .phase = "finish",
+               .api = "IMFSample.GetTotalLength", .hresult = 0x80004005u});
+  log.observe({.kind = Kind::cleanup, .reason = "recording_verify", .phase = "finish"});
+  const auto verify = read(path).mid(verify_mark);
+  HDRSHOT_CHECK(verify.count("reason=recording_verify") == 3 && verify.count("hresult=") == 2);
+  HDRSHOT_CHECK(verify.contains("hresult=0x80070020 reason=recording_verify phase=finish api=MFCreateSourceReaderFromURL"));
+  HDRSHOT_CHECK(verify.contains("hresult=0x80004005 reason=recording_verify phase=finish api=IMFSample.GetTotalLength"));
+  HDRSHOT_CHECK(verify.contains("at=tests/qt_session_diagnostics_port_tests.cpp:"));
+  const auto mark = read(path).size();
+  log.observe({.kind = Kind::fault, .source = system, .reason = "data_discontinuity", .flags = 1});
+  log.observe({.kind = Kind::fault, .source = system, .reason = "first_packet_timeout",
+               .observed = 500000001, .limit = 500000000});
+  const auto at = RecordingClock::now();
+  const RecordingStop user{request.attempt, RecordingStopReason::user, at, 1};
+  log.stop(user);
+  log.observe({.kind = Kind::backend_finish, .stop = user});
+  RecordingStop revised{request.attempt, RecordingStopReason::display_changed, at - 1ms, 2};
+  revised.confirmed_pause = RecordingPauseBoundary{1, at - 2ms, 500ms};
+  log.observe({.kind = Kind::effective_cutoff, .cutoff = at - 2ms, .stop = revised, .duration = 500ms});
+  log.observe({.kind = Kind::summary, .reason = "diagnostics_omitted", .count = 301});
+  log.finish(RecordingReceipt{request.resolved, 500ms, "secret"});
+  const auto trace = read(path).mid(mark);
+  HDRSHOT_CHECK(trace.contains("reason=data_discontinuity") && trace.contains("reason=first_packet_timeout"));
+  HDRSHOT_CHECK(!trace.contains("hresult=") && trace.contains("recording.backend_finish user"));
+  HDRSHOT_CHECK(trace.contains("recording.effective_cutoff display_changed") && trace.contains("version=2"));
+  HDRSHOT_CHECK(trace.contains("pauseNs=") && trace.count("durationNs=500000000") == 2);
+  const auto effective = trace.mid(trace.indexOf("recording.effective_cutoff"));
+  const auto cutoff = effective.split('\n').front().split(' ');
+  QByteArray cutoff_ns, pause_ns;
+  for (const auto& field : cutoff) {
+    if (field.startsWith("cutoffNs=")) cutoff_ns = field.mid(9);
+    if (field.startsWith("pauseNs=")) pause_ns = field.mid(8);
+  }
+  HDRSHOT_CHECK(!cutoff_ns.isEmpty() && cutoff_ns == pause_ns);
+  HDRSHOT_CHECK(trace.contains("reason=diagnostics_omitted") && trace.contains("count=301"));
+  HDRSHOT_CHECK(trace.count("recording.result saved") == 1 && trace.count("firstFaultSeq=5 ") == 7);
+  HDRSHOT_CHECK(!read(path).contains("secret"));
+}
+
+void recording_switch_does_not_reconstruct_old_failures() {
+  using namespace std::chrono_literals;
+  using Kind = RecordingDiagnostic::Kind;
+  QTemporaryDir dir;
+  QtSessionDiagnosticsPort sink(dir.path().toStdString());
+  HDRSHOT_CHECK(sink.start(build, "Windows").has_value());
+  RecordingDiagnostics log;
+  const auto toggle = [&](bool enabled) {
+    sink.set_detailed_logging(enabled);
+    log.attach(&sink);
+  };
+  toggle(true);
+  const auto path = sink.exact_path();
+  RecordingRequest request{};
+  for (bool partial : {false, true}) {
+    ++request.attempt.value;
+    log.begin(request);
+    toggle(false);
+    const auto at = RecordingClock::now();
+    const Error error{ErrorCode::capture_failed, "fixture", Retryability::after_recreate,
+        {{"reason", "wasapi"}, {"api", "render_start"}, {"hresult", "2147942405"},
+         {"observedTicks", std::to_string(at.time_since_epoch().count())}}};
+    const RecordingInterruption cause{RecordingAudioSource::system, error};
+    log.observe({.kind = Kind::fault, .reason = "packet_format"});
+    toggle(true);
+    const auto mark = read(path).size();
+    log.probe(OperationId{15}, at, error);
+    log.interrupted({cause, at, at});
+    log.observe({.kind = Kind::fault, .reason = "packet_time", .at = at});
+    if (partial) log.finish(RecordingReceipt{request.resolved, 500ms, "secret", cause});
+    else log.finish(RecordingFailure{error, {}});
+    const auto tail = read(path).mid(mark);
+    HDRSHOT_CHECK(tail.contains(partial ? "recording.result partial" : "recording.result failed"));
+    HDRSHOT_CHECK(tail.count('\n') == 1 && tail.contains("incomplete=1"));
+    for (auto* forbidden : {"source=", "reason=", "code=", "hresult=", "api=", "firstFaultSeq=", " at="})
+      HDRSHOT_CHECK(!tail.contains(forbidden));
+  }
+  HDRSHOT_CHECK(!read(path).contains("packet_format"));
+  ++request.attempt.value;
+  log.begin(request);
+  const auto mark = read(path).size();
+  const RecordingStop user{request.attempt, RecordingStopReason::user, RecordingClock::now(), 1};
+  log.observe({.kind = Kind::backend_finish, .stop = user});
+  log.observe({.kind = Kind::effective_cutoff, .stop = user, .duration = 300ms});
+  HDRSHOT_CHECK(!read(path).mid(mark).contains("firstFaultSeq="));
+  log.observe({.kind = Kind::cleanup, .reason = "recording_write", .phase = "finish"});
+  log.finish(RecordingFailure{{ErrorCode::path_not_writable, "fixture", Retryability::after_user_action,
+                               {{"operation", "publish"}, {"native_error", "5"}}}, "secret", 300ms});
+  const auto saved = read(path).mid(mark);
+  HDRSHOT_CHECK(saved.count("firstFaultSeq=4 ") == 2 && !saved.contains("incomplete="));
+  HDRSHOT_CHECK(saved.contains("publish_failed_retained") && saved.contains("nativeCode=5"));
+#ifdef _WIN32
+  HDRSHOT_CHECK(saved.contains("nativeDomain=Win32 phase=publish api=MoveFileExW"));
+#endif
+}
+
+void recording_sink_rejects_forged_fields_and_reports_unwritable_logs() {
+  QTemporaryDir dir;
+  HDRSHOT_CHECK(dir.isValid());
+  const auto target = dir.filePath("blocked");
+  write(target, "keep");
+  QtSessionDiagnosticsPort sink(target.toStdString());
+  HDRSHOT_CHECK(!sink.start(build, "Windows"));
+  sink.set_detailed_logging(true);
+  RecordingDiagnostics log;
+  log.attach(&sink);
+  RecordingRequest request{};
+  log.begin(request);
+  HDRSHOT_CHECK(QFile::rename(target, dir.filePath("preserved")));
+  HDRSHOT_CHECK(sink.start(build, "Windows").has_value());
+  log.finish(RecordingCancelled{});
+  const auto path = sink.exact_path();
+  HDRSHOT_CHECK(read(path).contains("dropped=1"));
+  DiagnosticEvent forged{};
+  forged.subsystem = "recording";
+  forged.stage = forged.command = forged.error_code = "PrivateDevice_01";
+  forged.outcome = "failure";
+  forged.safe_context = {{"api", "PrivateDevice_01"}, {"phase", "PrivateDevice_01"}, {"reason", "PrivateDevice_01"},
+      {"source", "PrivateDevice_01"}, {"nativeDomain", "PrivateDevice_01"}, {"position", "18446744073709551616"},
+      {"prevPosition", "-1"}, {"rateHz", "4294967296"}, {"flags", "2x"}, {"queuedPackets", "-1"},
+      {"incomplete", "2"}, {"durationNs", "-3"}, {"qpcDeltaNs", "1.5"}, {"pollIntervalNs", "-1"},
+      {"hresult", "0x80070005"}, {"nativeCode", "2\nPrivateDevice_01"}};
+  const auto mark = read(path).size();
+  HDRSHOT_CHECK(sink.record(forged).has_value());
+  sink.set_detailed_logging(false);
+  HDRSHOT_CHECK(sink.record(forged).has_value());
+  const auto trace = read(path).mid(mark);
+  HDRSHOT_CHECK(trace.count('\n') == 3);
+  for (auto* forbidden : {"PrivateDevice", "position=", "prevPosition=", "rateHz=", "flags=", "queuedPackets=",
+                          "incomplete=", "durationNs=", "qpcDeltaNs=", "pollIntervalNs=", "hresult=", "nativeCode="})
+    HDRSHOT_CHECK(!trace.contains(forbidden));
+}
+
+#ifdef _WIN32
+void recording_flush_failure_is_reported_without_aborting() {
+  QTemporaryDir dir;
+  HDRSHOT_CHECK(dir.isValid());
+  QtSessionDiagnosticsPort sink(dir.path().toStdString());
+  HDRSHOT_CHECK(sink.start(build, "Windows").has_value());
+  sink.set_detailed_logging(true);
+  const auto path = sink.exact_path();
+  const auto before = read(path);
+  RecordingDiagnostics log;
+  log.attach(&sink);
+  RecordingRequest request{};
+  // A shared byte-range lock permits readback and denies the logger's
+  // writes on its own handle, including writes past the current EOF.
+  const auto name = QDir::toNativeSeparators(QString::fromStdString(path)).toStdWString();
+  const auto handle = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HDRSHOT_CHECK(handle != INVALID_HANDLE_VALUE);
+  const std::unique_ptr<void, decltype(&CloseHandle)> close(handle, &CloseHandle);
+  OVERLAPPED range{};
+  HDRSHOT_CHECK(LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, 0, &range));
+  const auto failed = sink.record(completion());
+  log.begin(request);
+  const auto blocked = read(path);
+  HDRSHOT_CHECK(UnlockFileEx(handle, 0, MAXDWORD, 0, &range));
+  HDRSHOT_CHECK(!failed && blocked == before);
+  const auto& reason = failed.error().safe_context.at("reason");
+  HDRSHOT_CHECK(reason == "flush_failed" || reason == "write_failed");
+  std::cout << "Locked log returned " << reason << '\n';
+  log.finish(RecordingCancelled{});
+  const auto after = read(path);
+  HDRSHOT_CHECK(after.contains("recording.result cancelled") && after.contains("dropped=1"));
+}
+#endif
+
+void recording_video_reasons_survive_both_log_modes() {
+  for (const bool detailed : {false, true}) {
+    QTemporaryDir dir;
+    QtSessionDiagnosticsPort log(dir.path().toStdString());
+    HDRSHOT_CHECK(log.start(build, "Windows").has_value());
+    log.set_detailed_logging(detailed);
+    for (const auto* reason : {"capture_arrival", "capture_closed", "capture_frame", "capture_start",
+        "capture_target_closed", "capture_texture", "chroma_444", "current_format", "display_size",
+        "encode_frame", "encoder_drain", "intel_hevc_unavailable", "invalid_frame", "video_finalize",
+        "video_no_samples", "video_open", "video_write"}) {
+      const auto before = read(log.exact_path()).size();
+      record_diagnostic_failure(&log, "recording", {ErrorCode::capture_failed, "fixture",
+          Retryability::never, {{"reason", reason}, {"detail", "secret_device"}}});
+      const auto line = read(log.exact_path()).mid(before);
+      HDRSHOT_CHECK(line.contains(QByteArray(" reason=") + reason));
+      HDRSHOT_CHECK(!line.contains("secret_device"));
+    }
+  }
+}
+
 void native_codes_are_strict_and_mode_independent() {
   for (const bool detailed : {false, true}) {
     QTemporaryDir dir;
@@ -273,6 +633,14 @@ void native_codes_are_strict_and_mode_independent() {
 }  // namespace
 int main() {
   return hdrshot::test::run({
+      {"recording event order, switch and privacy", recording_events_are_private_and_ordered_on_disk},
+      {"WASAPI codes and final cutoff on disk", recording_windows_native_and_cutoff_fields_on_disk},
+      {"late recording errors across logging intervals", recording_switch_does_not_reconstruct_old_failures},
+      {"recording sink failure and forged fields", recording_sink_rejects_forged_fields_and_reports_unwritable_logs},
+#ifdef _WIN32
+      {"locked recording file write and flush", recording_flush_failure_is_reported_without_aborting},
+#endif
+      {"recording video failure reasons in both modes", recording_video_reasons_survive_both_log_modes},
       {"native integer fields and both modes", native_codes_are_strict_and_mode_independent},
       {"capture compatibility actual detailed sink", capture_compatibility_fields_survive_actual_sink},
       {"detailed hot switch, source origin and privacy", detailed_mode_hot_switch_preserves_file_and_privacy},

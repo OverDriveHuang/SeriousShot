@@ -14,6 +14,8 @@ class ToolbarComboBox final : public QComboBox {
   // Opt-in check-list behavior. Use CheckStateRole on each model row.
   void set_check_list(std::function<void()> changed);
   void set_check_summary(QString text, const QString& widest_summary);
+  // Revalidate a changing target before a user action can change the index.
+  void set_commit_guard(std::function<bool()> guard);
   // Attach the shared list to an ordinary widget host. The host positions it
   // before showing and is notified again when it closes.
   void embed_popup(QWidget& host, std::function<void(QWidget*)> visibility_changed);
@@ -39,6 +41,7 @@ class ToolbarComboBox final : public QComboBox {
   void popup_dismissed();
   ToolbarComboPopup* popup_;
   std::function<void()> check_changed_;
+  std::function<bool()> commit_guard_;
   std::function<void(QWidget*)> embedded_popup_changed_;
   QString check_summary_;
   QString widest_summary_;

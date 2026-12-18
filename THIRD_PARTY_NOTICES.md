@@ -1,6 +1,6 @@
 # Third-party notices
 
-最后更新：2026-11-05 00:55:19 CST
+最后更新：2026-12-13 11:16:00 CST
 
 SeriousShot currently uses the following third-party components.
 Release bundles must include this notice and the referenced license texts.
@@ -9,9 +9,42 @@ SeriousShot's own code is licensed under the [MIT License](LICENSE),
 Copyright (c) 2026 OverDrive. Third-party components retain their respective
 licenses; the project license does not replace or relicense them.
 
-This source snapshot does not bundle the downloaded Qt/codec SDKs. Binary
-distribution remains a separate packaging and compliance step; the following
-list is not a substitute for the full notices of the exact binaries shipped.
+## Windows recording
+
+The Windows build links the [Intel Video Processing Library dispatcher
+2.17.0](https://github.com/intel/libvpl/tree/v2.17.0) statically for Intel
+Quick Sync Video. The graphics driver supplies the GPU runtime. The MIT license
+is in `assets/licenses/Intel-libvpl-LICENSE.txt` in the source tree and
+`licenses/Intel-libvpl-LICENSE.txt` in the Windows package. At build time,
+SeriousShot adjusts the dispatcher's initial version probe to use the same
+DXGI adapter as the recording session.
+
+The source includes the NVIDIA Video Codec SDK 13.0 encoder API header and the
+AMD Advanced Media Framework 1.4.35 HEVC interface headers. The Windows backend
+loads the hardware runtimes from the installed graphics driver. The original
+notices are retained in the headers under `src/platform/windows`.
+
+Copyright (c) 2010-2024 NVIDIA Corporation
+
+Copyright (c) 2017, 2018, 2019 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ## Qt and bundled FreeType
 

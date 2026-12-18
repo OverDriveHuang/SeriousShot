@@ -80,6 +80,21 @@ void transparent_marks_and_hdr() {
     HDRSHOT_CHECK_NEAR(a[i], b[i], 1e-7);
   HDRSHOT_CHECK(a[(7 * 16 + 15) * 4] >
                 3); // float HDR survives transparent marks
+
+  // Redraw on the same target with no marks, then compare every HDR channel
+  // with the pristine base and the legacy transparent RGBA8 path.
+  auto cleared = windows_analysis_render_offscreen(input, view(), &v);
+  HDRSHOT_CHECK(cleared.has_value());
+  auto pixels = cleared.value()->read_region({0, 0, 16, 8});
+  HDRSHOT_CHECK(pixels.has_value() && pixels.value() == b);
+  auto transparent = std::make_shared<analysis::UiImage>();
+  transparent->size = v.target_size;
+  transparent->rgba.resize(16 * 8 * 4);
+  v.operation_overlay = transparent;
+  auto legacy = windows_analysis_render_offscreen(input, v);
+  HDRSHOT_CHECK(legacy.has_value());
+  auto legacy_pixels = legacy.value()->read_region({0, 0, 16, 8});
+  HDRSHOT_CHECK(legacy_pixels.has_value() && legacy_pixels.value() == b);
 }
 void validation_and_sdr() {
   auto input = fixture();

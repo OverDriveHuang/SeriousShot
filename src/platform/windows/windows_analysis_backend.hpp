@@ -17,6 +17,8 @@ struct WindowsAnalysisPresentationStatus {
   std::uint64_t completed_generation{};
   std::uint64_t display_generation{}, completed_display_generation{};
   bool worker_active{}, pending{};
+  // Cumulative RGBA8 payload supplied to successful marks texture creations.
+  std::uint64_t marks_upload_bytes{};
 };
 
 Result<WindowsAnalysisBackend, Error> make_windows_analysis_backend(
@@ -38,5 +40,6 @@ void set_windows_analysis_display_target(AnalysisPresenterPort &presenter,
     std::shared_ptr<const WindowsDisplayState> state);
 Result<LinearSourceRef, Error>
 windows_analysis_render_offscreen(const analysis::Input &input,
-                                  const analysis::SourceView &view);
+                                  const analysis::SourceView &view,
+                                  const analysis::SourceView *previous = nullptr);
 } // namespace hdrshot

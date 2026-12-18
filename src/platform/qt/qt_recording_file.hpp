@@ -13,6 +13,10 @@ class QtRecordingFile {
   [[nodiscard]] Result<QString, Error> prepare(
       FileStorePort& store, const std::string& output_directory);
   [[nodiscard]] QString prepare_trimmed_path();
+#if defined(_WIN32) || defined(__APPLE__)
+  // Best effort, limited to the most recent path in an active attempt.
+  void discard_trimmed(const QString& path);
+#endif
   [[nodiscard]] std::string retain(const QString& verified_path);
   [[nodiscard]] Result<std::string, RecordingFailure> publish(const QString& verified_path);
 

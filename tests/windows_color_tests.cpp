@@ -130,6 +130,24 @@ void frozen_sdr_skips_pixels_but_validates_structure() {
   const auto hdr = probe.probe(roi, ownership, {});
   HDRSHOT_CHECK(hdr && !hdr.value().fits_sdr && hdr.value().scanned_component_count == 3);
   HDRSHOT_CHECK(native->read_count == 1);
+
+  std::optional<RangeProbeReadback> returned;
+  const auto scanned=probe.probe_with_readback(roi, ownership, {}, returned);
+  HDRSHOT_CHECK(scanned && returned && returned->matches(roi));
+  const auto alias=FrameCropper::view(returned->frame);
+  HDRSHOT_CHECK(alias.rgba_float.data()==returned->frame.rgba_float.data());
+  auto unrelated=roi;
+  unrelated.linear_source=std::make_shared<SpyLinearSource>();
+  HDRSHOT_CHECK(!returned->matches(unrelated)); // identical shape and revision
+  unrelated=roi;
+  ++unrelated.display_generation;
+  HDRSHOT_CHECK(!returned->matches(unrelated));
+  unrelated=roi;
+  ++unrelated.source_rect_px.x;
+  HDRSHOT_CHECK(!returned->matches(unrelated));
+  roi.display_dynamic_range=DisplayDynamicRange::sdr;
+  HDRSHOT_CHECK(probe.probe_with_readback(roi, ownership, {}, returned).has_value());
+  HDRSHOT_CHECK(!returned && native->read_count==2);
 }
 void frozen_display_class_and_hdr_threshold() {
   WindowsLinearP3RangeProbe probe;

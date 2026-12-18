@@ -271,7 +271,7 @@ void WindowsQtAnalyzerController::install(std::shared_ptr<Window> runtime) {
       runtime->widget->show_error(readable_error(result.error()));
     } else if (result)
       runtime->presenter_error_reported = false;
-  });
+  }, EmptyOverlayPolicy::omit);
   window->set_preferences_changed([guard](std::string json) {
     if (!guard || guard->shutting_down_)
       return;

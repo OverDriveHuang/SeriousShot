@@ -1,17 +1,18 @@
 # SeriousShot · 严肃截图
 
-最后更新：2026-12-07 15:55:14 CST
+最后更新：2026-12-18 19:08:20 CST
 
 [For the English README, please click here.](README.en.md)
 
 **在 HDR 与广色域屏幕上截图，直接标注，保留颜色；需要时，再深入分析。**
 
-SeriousShot 是面向 macOS 与 Windows 的截图工具。关心 **HDR 能否正常截、SDR色彩管理是否正确，以及图片发出去后能否被正确显示**。macOS 版也支持录屏。
+SeriousShot 是面向 macOS 与 Windows 的截图和录屏工具，支持 **HDR 捕获和 SDR 色彩管理**，方便在不同设备上查看和分享图片。
 
 - **选区里直接标注**：添加矩形、椭圆、直线、箭头、文字或七色画笔笔迹；标注可移动、缩放、改色和调整粗细，支持撤销与重做。
 - **HDR 与 SDR 都严肃处理**：保留 HDR 信息；HDR、SDR 色彩元数据保留。
-- **两种输出选择**：PNG 用于保留细节；Ultra HDR JPEG 通过 ISO 21496-1 增益图兼顾 HDR 呈现与普通 JPEG 查看。
+- **两种截图格式**　PNG 用于保留细节。Ultra HDR JPEG 通过 ISO 21496-1 增益图兼顾 HDR 呈现与普通 JPEG 查看。
 - **截图后马上分析**：Waveform、直方图、Vectorscope、吸管、区域 Mask 和 False Color。
+- **[选区录屏](#录屏)**　录制 HDR 或 SDR 视频，可同时保留混音、系统声音和麦克风三条音轨。
 
 ## 为什么选择 SeriousShot
 
@@ -27,7 +28,8 @@ SeriousShot 是面向 macOS 与 Windows 的截图工具。关心 **HDR 能否正
 - **比 Game Bar 的捕获流程多一步就地标注**：在桌面选区内直接添加形状、直线、画笔笔迹、箭头和文字，把截图、标注、输出合在一起。
 
 HDR 呈现仍取决于查看器、系统和屏幕的支持；PNG 的 HDR 呈现需要查看器支持 PQ，Ultra HDR 的 HDR 呈现需要支持增益图。选择 JPEG 的优势是：不支持 HDR 的接收端仍有普通 SDR 图可看。
-Windows x64 ZIP 见 [0.2.3 发布页](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.3)，macOS arm64 DMG 见 [0.2.5 发布页](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.5)。
+
+[下载 SeriousShot 0.2.7](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7) · Windows x64 ZIP 和 macOS arm64 DMG
 
 ## 截图、标注、分享，一次完成
 
@@ -35,11 +37,28 @@ Windows x64 ZIP 见 [0.2.3 发布页](https://github.com/OverDriveHuang/SeriousS
 
 <img src="docs/images/annotation-toolbar-20261029-150731.png" alt="SeriousShot 0.1.9 标注工具栏：直线、画笔、七色调色板与 DIP 粗细选择" width="700">
 
-## 录屏（macOS 0.2.5 起）
+## 录屏
 
-1. 按录屏快捷键（默认为 **⌘⇧9**），或从菜单栏的 SeriousShot 图标菜单选择 **打开录屏面板**。拖动框选屏幕区域，或将指针移到窗口上，待边框贴合窗口后单击确认。开始后，录制范围固定在屏幕上。
-2. 在工具栏选择 **HDR · BT.2020-PQ** 或 **SDR（裁切）**。在 **设置 → 录屏** 中可选择 Display P3（**P3-sRGB**）或 BT.709（**BT.709-sRGB**）作为 SDR 色域。开录前还可选择无声、系统声音、麦克风或双源。双源录制保存混音、系统声音和麦克风三条音轨，默认播放混音轨。使用麦克风时，按系统提示授权。
-3. 点击 **开始录制** 或再按一次录屏快捷键。用工具栏暂停或继续，点击 **停止并保存** 或再按录屏快捷键结束。视频以 H.265 硬件编码保存为 MP4，位于默认保存文件夹下的 `Recordings` 子目录。实际路径可在 **设置 → 录屏** 中查看。
+1. **选区。** 按录屏快捷键（Windows 默认 `Ctrl+Shift+9`，macOS 默认 `Command+Shift+9`），或从 Windows 系统托盘、macOS 菜单栏的 SeriousShot 图标菜单中选择 **打开录屏面板**。拖动框选区域，或将指针移到窗口上，等红框贴合窗口后单击确认。开录后，录制范围固定在屏幕上。
+2. **选模式。** 在工具栏选择 **HDR · BT.2020-PQ** 或 **SDR（裁切）**。两种模式都可用时，首次默认选 HDR，之后沿用你上次主动确认的选择。目标屏幕处于 SDR 模式时，HDR 选项会变灰并显示禁止符号。自动切换到 SDR 时仍会保留原偏好。
+3. **选音源。** 每次打开录屏面板时默认 **无声**。可勾选 **系统声音**、**麦克风** 或两者。检查音源时，工具栏会保留当前录制参数，**开始录制** 暂时不可用。需要麦克风权限时，按提示授权。
+4. **开始和停止。** 点击 **开始录制** 或再按一次录屏快捷键。看到「等待中」时，可点击 **×** 或按 `Esc` 取消。录制中可暂停和继续。点击 **停止并保存** 或再按录屏快捷键结束。视频以 H.265 硬件编码保存为 MP4，位于默认保存文件夹下的 `Recordings` 子目录。
+
+在 **设置 → 录屏** 中可查看完整保存路径、更换快捷键、调整录制画质和色度采样偏好。SDR 色域默认使用 BT.709（BT.709-sRGB），也可改为 Display P3（P3-sRGB），重启后仍会保留。帧率上限可选 30、60 或 120 帧/秒。实际帧率取决于画面更新速度和设备性能。
+
+<img src="docs/images/settings-recording-zh-CN-20261218-190510.png" alt="macOS 录屏设置，含快捷键、色度采样、帧率、画质、色域与录屏目录" width="860">
+
+### 音轨与电平
+
+双源录制会保存 `Mix`（混音）、`System`（系统声音）和 `Microphone`（麦克风）三条音轨。文件将 `Mix` 标为默认音轨。部分 Windows 播放器会先选 `System`，要同时听到两路声音，请切到 `Mix`。
+
+录制中若有音源中断，对应的电平条会变红。正常静音不会标红。中断期间，应用用静音补齐缺口，原音源恢复后继续录音。另一路仍会录入独立音轨和混音。即使两路都中断，画面也会继续录制。macOS 上更换麦克风或撤销权限后，本段录制不会自动切换到其他麦克风。
+
+### Windows 录屏要求与限制
+
+录屏使用目标屏幕所连接的显卡，需要该显卡支持所选格式的 H.265 硬件编码。支持 NVIDIA NVENC 和 AMD AMF，不会自动切换到另一块显卡。Intel Quick Sync Video 为实验性支持，需要驱动提供 oneVPL 2.x 硬件运行时。Intel 使用 4:2:0，SDR 为 8 位，HDR 需要支持 10 位 HEVC Main 10。此前的候选版在一台 Intel 设备上出现过录制意外停止，原因尚未确定。
+
+要录制 HDR，请先在 Windows 中为目标屏幕开启 HDR，再显示 HDR 内容。Windows 11 允许无边框捕获时，可隐藏系统捕获边框。未获授权时仍可录制。Windows 录音开头极短的声音可能丢失。如需保留开场的短促音效，建议先开始录制，再播放声音。
 
 ## 截图置顶、操作反馈与失败恢复
 
@@ -49,7 +68,7 @@ Windows x64 ZIP 见 [0.2.3 发布页](https://github.com/OverDriveHuang/SeriousS
 
 ## SDR 与 HDR 都有色彩管理
 
-从 macOS 0.2.4 起，编辑器保存截图和分析器保存原图时，对同一选区的 PNG 和 JPEG 采用相同的 SDR/HDR 判定。截图时确认目标屏幕处于 SDR 模式，就按 SDR 处理。HDR 屏幕上截取的普通 SDR 内容也可以保存为 SDR，应用会检查选区内的源像素。
+编辑器保存截图和分析器保存原图时，对同一选区的 PNG 和 JPEG 采用相同的 SDR/HDR 判定。截图时确认目标屏幕处于 SDR 模式，就按 SDR 处理。HDR 屏幕上截取的普通 SDR 内容也可以保存为 SDR，应用会检查选区内的源像素。
 
 ### PNG：
 
@@ -82,29 +101,31 @@ HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查
 
 ## 设置界面
 
-以下图片为 Windows 0.2.1 的设置界面。macOS 0.2.5 的 **通用** 页管理登录时自动启动和默认保存文件夹，截图与录屏选项分别在 **截图** 和 **录屏** 页。
+以下以 macOS 为例。**通用** 页可设置登录时自动启动和默认保存文件夹。[录屏](#录屏)页可单独调整视频参数。
 
-<img src="docs/images/settings-general-20261101-124450.png" alt="SeriousShot 0.2.1 通用设置：登录时自动启动、截图快捷键、完成动作与输出设置" width="860">
+<img src="docs/images/settings-general-zh-CN-20261218-190510.png" alt="通用设置，含语言切换、登录时自动启动和默认保存文件夹" width="860">
 
-配置全局截图快捷键、按 Enter／双击选区时的完成动作、默认保存位置，以及 PNG 或 JPEG 输出。PNG 可选择 HDR 精度与参考白；选择 JPEG 时显示对应质量选项。Windows 设置页还提供“Win 10 截图亮度兼容”选项；设置修改后立即生效。
+界面支持简体中文和英文。默认跟随系统显示语言，中文系统使用简体中文，其他语言使用英文。点击设置窗口右上角的 **中** 或 **EN** 保存语言偏好，再点击旁边的重启提示并确认，重启后生效。
 
-界面支持简体中文和英文。未手动选择时，按系统显示语言决定：中文使用简体中文，其他语言使用英文。可用设置窗口右上角的 **中** 和 **EN** 保存语言偏好；点击旁边的重启提示并确认，程序重启后生效。
+**登录时自动启动** 默认关闭。开启后，登录系统时 SeriousShot 会在托盘或菜单栏运行，截图和录屏快捷键可直接使用。手动打开程序时显示设置。退出程序会保留下次登录自启的设置。若 Windows 已禁用此项，请在 Windows 的 **设置 → 应用 → 启动** 中开启 SeriousShot，切回程序后会自动更新勾选状态。
 
-“登录时自动启动”默认关闭。开启后，登录系统时在托盘或菜单栏运行，截图快捷键可直接使用；手动打开程序时显示设置。退出程序保留下次登录自启的设置。Windows 若已在系统中禁用此项，请在 Windows 设置的“启动”设置中将 SeriousShot 设为“开”，切回程序后会自动更新勾选状态。
+**截图** 页可配置全局截图快捷键（Windows 默认 `Ctrl+Shift+2`，macOS 默认 `Command+Shift+2`）、按 Enter 或双击选区时的完成动作以及输出格式。选用 PNG 可设置 HDR 精度和参考白，选用 JPEG 可调整质量。Windows 另有「Win 10 截图亮度兼容」选项。修改后立即生效。
 
-<img src="docs/images/settings-analysis-20261101-124450.png" alt="SeriousShot 0.2.1 分析设置：放大镜开关左对齐，分析器处理与吸管设置分组" width="860">
+<img src="docs/images/settings-screenshot-zh-CN-20261218-190510.png" alt="截图快捷键、完成动作、保存格式和 HDR PNG 参数" width="860">
 
-“分析”页配置截图放大镜、默认读数、HDR／SDR 工作空间和分析参考白。“分析器默认处理”设置 Blur；“分析器吸管”设置采样范围与默认读数。
+**分析** 页可设置截图放大镜、默认读数、HDR 和 SDR 工作空间、分析参考白、Blur 以及分析器吸管的采样范围和读数。
 
-<img src="docs/images/settings-pinned-20261101-124450.png" alt="SeriousShot 0.2.1 贴图设置：默认置顶和默认窗口短边" width="860">
+<img src="docs/images/settings-analysis-zh-CN-20261218-190510.png" alt="分析设置，含截图放大镜、工作空间、参考白和分析器吸管" width="860">
 
-“贴图”页设置新建贴图的默认置顶状态和窗口短边（450–800 DIP，默认 500 DIP）。DIP 表示逻辑像素，窗口随屏幕缩放调整。每张贴图创建后仍可单独调整。
+**贴图** 页可设置新建贴图的默认置顶状态和窗口短边（450–800 DIP，默认 500 DIP）。DIP 表示逻辑像素，窗口随屏幕缩放调整。每张贴图创建后仍可单独调整。
+
+<img src="docs/images/settings-pinned-zh-CN-20261218-190510.png" alt="贴图设置，含默认置顶和默认窗口短边" width="860">
 
 ## 开始使用
 
-### Windows 解压运行与更新
+### Windows 解压运行
 
-下载 [0.2.3 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.3)，完整解压到一个可写目录，不要直接在压缩包中启动。
+下载 [0.2.7 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
 
 ### macOS 软件更新
 
@@ -112,18 +133,18 @@ HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查
 
 ### macOS 安装与首次使用
 
-下载 [0.2.5 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.5)。
+下载 [0.2.7 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
 
 1. 打开下载的 **DMG**，把 **SeriousShot.app** 图标拖到 **Applications（应用程序）** 文件夹。
 2. 从“应用程序”启动 SeriousShot，设置截图快捷键与默认输出格式。不要直接从 DMG 中运行。
 3. 第一次按截图快捷键时，按提示进入 **系统设置 → 隐私与安全性 → 屏幕与系统音频录制**（部分系统版本称“屏幕录制”），允许 SeriousShot；如果系统要求退出并重新打开应用，按提示操作。
 4. 再按截图快捷键，选择区域并直接添加标注；点击复制、保存或另存为，需要检查画面时进入分析器。
 
-### MacOS：从旧版升级，替换应用与恢复录屏权限
+### macOS 升级与录屏权限恢复
 
 **先退出旧版，再把新版拖到 Applications 中，选择替换。** 如果旧版装在其他位置，请移除旧的 SeriousShot.app，只保留准备使用的新版，避免启动到旧副本；推荐 Applications 中直接替换即可，不保留旧版应用。
 
-Mac 0.2.2 使用 Apple Developer ID 签名，并完成 App 与 DMG 公证。从旧版升级后可能需要重新授权录屏；如果系统设置里已允许 SeriousShot，但新版仍无法截图：
+macOS 正式版使用 Apple Developer ID 签名，App 与 DMG 均经过公证。如果系统设置里已允许 SeriousShot，但升级后仍无法截图，可按以下步骤重新授权。
 
 1. 启动替换后的新版，按一次截图快捷键，触发权限提示。
 2. 进入上述录屏权限设置，**选中 SeriousShot 条目，点击列表下方的“−”删除这条旧授权记录**；不是只把开关关掉。
@@ -159,8 +180,8 @@ macOS 可直接运行应用包内的程序：
 
 | 系统 | 最低版本 | 支持与限制 |
 |---|---|---|
-| macOS | **15.5** | 截图、标注、分析器和录屏。已测试的显示器组合与已知问题见下表 |
-| Windows | **Windows 11；有限兼容 Windows 10 21H2** | 截图、标注、分析器与文件输出；Windows 10 的兼容设置与实测范围见下表 |
+| macOS | **15.5** | Apple 芯片。截图、标注、分析器和录屏。已测试的显示器组合与已知问题见下表 |
+| Windows | **Windows 11**，有限兼容 **Windows 10 21H2** | x64。截图、标注、分析器和[录屏](#windows-录屏要求与限制)。Windows 10 兼容性反馈仅涉及截图 |
 
 ### 用户实测范围与已知问题
 

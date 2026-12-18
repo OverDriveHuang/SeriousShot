@@ -91,6 +91,7 @@ void ui_language_rejects_invalid_and_combined_patches_without_mutating() {
   };
   for (const auto assign : {
        +[](SettingsPatch& patch) { patch.detailed_logging = false; },
+       +[](SettingsPatch& patch) { patch.recording_range = RecordingRange::sdr; },
        +[](SettingsPatch& patch) { patch.analysis_defaults = AnalysisDefaults{}; },
        +[](SettingsPatch& patch) { patch.pinned_screenshot_defaults = PinnedScreenshotDefaults{}; },
        +[](SettingsPatch& patch) { patch.windows_capture_bypass_sdr_white_enabled = false; }}) {
@@ -714,6 +715,58 @@ void analysis_corrupt_values_recover_without_legacy_reentry() {
   HDRSHOT_CHECK(store.load().value().analysis_defaults==hdrshot::AnalysisDefaults{});
 }
 
+bool raw_range_matches(const QSettings& raw, const QString& expected) {
+  return expected.isNull() ? !raw.contains("recording/range")
+      : raw.contains("recording/range") && raw.value("recording/range").toString() == expected;
+}
+
+void failed_recording_range_write_cannot_leak_into_gamut_save() {
+  using namespace hdrshot;
+  for (const auto& [prior, revision] : {std::pair{QString{}, 0}, std::pair{QString{}, 42},
+           std::pair{QStringLiteral("SDR"), 42}, std::pair{QStringLiteral("hdr"), 42}}) {
+    QTemporaryDir directory;
+    HDRSHOT_CHECK(directory.isValid());
+    const auto path = directory.filePath("settings.ini");
+    {
+      QSettings raw(path, QSettings::IniFormat);
+      raw.setValue("unrelatedKey", "original");
+      if (!prior.isNull()) raw.setValue("recording/range", prior);
+      if (revision) raw.setValue("revision", revision);
+      raw.sync();
+      HDRSHOT_CHECK(raw.status() == QSettings::NoError);
+    }
+    const auto before = ini_bytes(path);
+    QtSettingsStorePort store(path.toStdString(), "Command+Shift+2", "/Pictures");
+    const auto initial = store.load().value();
+    HDRSHOT_CHECK(initial.recording_sdr_gamut == RecordingSdrGamut::bt709);
+    HDRSHOT_CHECK((prior == "hdr" ? initial.recording_range == RecordingRange::hdr : !initial.recording_range));
+    SettingsPatch range;
+    range.recording_range = RecordingRange::sdr;
+    {
+      const ScopedIniWriteBlock blocked(path, directory.path());
+      const auto failed = store.save(range);
+      HDRSHOT_CHECK(!failed && failed.error().code == ErrorCode::permission_denied);
+      HDRSHOT_CHECK(failed.error().safe_context.at("qtStatus") == std::to_string(QSettings::AccessError));
+      HDRSHOT_CHECK(ini_bytes(path) == before);
+      const QSettings second(path, QSettings::IniFormat);
+      HDRSHOT_CHECK(raw_range_matches(second, prior));
+      HDRSHOT_CHECK(second.contains("revision") == (revision != 0));
+      HDRSHOT_CHECK(second.value("revision").toInt() == revision);
+    }
+    const auto independent_read = [&](const QString& expected, int expected_revision) {
+      const QStringList args{"--verify-range", path, expected.isNull() ? QStringLiteral("<absent>") : expected,
+                             QString::number(expected_revision)};
+      HDRSHOT_CHECK(QProcess::execute(QCoreApplication::applicationFilePath(), args) == 0);
+    };
+    SettingsPatch gamut;
+    gamut.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+    HDRSHOT_CHECK(store.save(gamut).value().revision == static_cast<std::uint64_t>(revision + 1));
+    independent_read(prior, revision + 1);
+    HDRSHOT_CHECK(store.save(range).value().revision == static_cast<std::uint64_t>(revision + 2));
+    independent_read(QStringLiteral("sdr"), revision + 2);
+  }
+}
+
 void recording_settings_roundtrip_and_independent_recovery() {
   using namespace hdrshot;
   QTemporaryDir directory;
@@ -725,6 +778,7 @@ void recording_settings_roundtrip_and_independent_recovery() {
   HDRSHOT_CHECK(initial.value().recording_frame_rate == RecordingFrameRate::fps_30);
   HDRSHOT_CHECK(initial.value().recording_quality == RecordingQuality::medium);
   HDRSHOT_CHECK(initial.value().recording_sdr_gamut == RecordingSdrGamut::bt709);
+  HDRSHOT_CHECK(!initial.value().recording_range);
   SettingsPatch patch;
   patch.recording_hotkey = "Command+Shift+3";
   patch.recording_chroma = RecordingChromaPreference::prefer_444;
@@ -739,6 +793,43 @@ void recording_settings_roundtrip_and_independent_recovery() {
   HDRSHOT_CHECK(saved.value().recording_frame_rate == *patch.recording_frame_rate);
   HDRSHOT_CHECK(saved.value().recording_quality == *patch.recording_quality);
   HDRSHOT_CHECK(saved.value().recording_sdr_gamut == *patch.recording_sdr_gamut);
+  HDRSHOT_CHECK(!saved.value().recording_range);
+  {
+    QSettings raw(path, QSettings::IniFormat);
+    HDRSHOT_CHECK(!raw.contains("recording/range"));
+    HDRSHOT_CHECK(raw.value("recording/sdrGamut").toString() == "display_p3");
+    auto revision = saved.value().revision;
+    for (auto range : {RecordingRange::sdr, RecordingRange::hdr}) {
+      SettingsPatch mode;
+      mode.recording_range = range;
+      HDRSHOT_CHECK(store.save(mode).value().revision == ++revision);
+      const auto read = QtSettingsStorePort(path.toStdString(), "unused", "/Pictures").load();
+      HDRSHOT_CHECK(read && read.value().recording_range == range && read.value().revision == revision);
+      HDRSHOT_CHECK(read.value().recording_sdr_gamut == RecordingSdrGamut::display_p3);
+      raw.sync();
+      HDRSHOT_CHECK(raw_range_matches(raw, range == RecordingRange::hdr ? "hdr" : "sdr"));
+      HDRSHOT_CHECK(raw.value("recording/sdrGamut").toString() == "display_p3");
+      HDRSHOT_CHECK(raw.value("schemaVersion").toUInt() == 5);
+    }
+    SettingsPatch gamut;
+    gamut.recording_sdr_gamut = RecordingSdrGamut::bt709;
+    HDRSHOT_CHECK(store.save(gamut).value().revision == ++revision);
+    const auto read = reopened.load();
+    HDRSHOT_CHECK(read && read.value().recording_sdr_gamut == RecordingSdrGamut::bt709);
+    HDRSHOT_CHECK(read.value().recording_range == RecordingRange::hdr);
+    raw.sync();
+    HDRSHOT_CHECK(raw_range_matches(raw, "hdr") && raw.value("recording/sdrGamut") == "bt709");
+    raw.remove("recording/sdrGamut");
+    raw.sync();
+    const auto legacy = reopened.load();
+    HDRSHOT_CHECK(legacy && legacy.value().recording_sdr_gamut == RecordingSdrGamut::bt709);
+    HDRSHOT_CHECK(legacy.value().recording_range == RecordingRange::hdr && !raw.contains("recording/sdrGamut"));
+    SettingsPatch invalid;
+    invalid.recording_range = static_cast<RecordingRange>(-1);
+    invalid.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+    const auto bytes = ini_bytes(path);
+    HDRSHOT_CHECK(!store.save(invalid) && ini_bytes(path) == bytes);
+  }
   {
     QSettings raw(path, QSettings::IniFormat);
     raw.remove("recording/hotkey");
@@ -801,6 +892,12 @@ void invalid_completion_action_fails_explicitly() {
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
   const auto args = app.arguments();
+  if (args.size() == 5 && args[1] == "--verify-range") {
+    const QSettings raw(args[2], QSettings::IniFormat);
+    const auto expected = args[3] == "<absent>" ? QString{} : args[3];
+    return raw_range_matches(raw, expected) && raw.value("revision").toInt() == args[4].toInt() &&
+        raw.value("recording/sdrGamut") == "display_p3" && raw.value("unrelatedKey") == "original" ? 0 : 1;
+  }
   if (args.size() == 5 && args[1] == "--verify-ini") {
     const QSettings raw(args[2], QSettings::IniFormat);
     const auto expected = args[3] == "<absent>" ? QString{} : args[3];
@@ -814,6 +911,7 @@ int main(int argc, char** argv) {
   using hdrshot::test::TestCase;
   return hdrshot::test::run(std::vector<TestCase>{
       {"recording settings roundtrip and independent recovery", recording_settings_roundtrip_and_independent_recovery},
+      {"failed recording range and revision do not leak into a gamut save", failed_recording_range_write_cannot_leak_into_gamut_save},
       {"language preference is optional and changed only by a language patch", ui_language_is_optional_and_only_changes_on_a_language_patch},
       {"invalid and mixed language patches leave every key intact", ui_language_rejects_invalid_and_combined_patches_without_mutating},
       {"failed language and revision do not leak into a later save", failed_ui_language_write_cannot_leak_into_the_next_save},

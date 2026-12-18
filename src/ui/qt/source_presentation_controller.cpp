@@ -89,13 +89,22 @@ void SourcePresentationController::dispatch() {
   if (!visible())
     return;
   auto frame = view();
-  if (options_().include_operation_overlay) {
-    const auto marks = source_->presentation_overlay(source_->devicePixelRatioF());
-    if (!operation_overlay_ || operation_overlay_key_ != marks.cacheKey()) {
-      operation_overlay_ = std::make_shared<analysis::UiImage>(overlay_image(marks));
-      operation_overlay_key_ = marks.cacheKey();
+  const auto options = options_();
+  if (options.include_operation_overlay) {
+    if (options.empty_overlay == EmptyOverlayPolicy::omit &&
+        source_->clear_empty_presentation_overlay()) {
+      // Still submit the transformed base image to clear the previous marks.
+      operation_overlay_.reset();
+      operation_overlay_key_ = 0;
+    } else {
+      const auto marks = source_->presentation_overlay(source_->devicePixelRatioF());
+      if (!operation_overlay_ || operation_overlay_key_ != marks.cacheKey()) {
+        operation_overlay_ = std::make_shared<analysis::UiImage>(overlay_image(marks));
+        operation_overlay_copy_bytes_ += operation_overlay_->rgba.size();
+        operation_overlay_key_ = marks.cacheKey();
+      }
+      frame.operation_overlay = operation_overlay_;
     }
-    frame.operation_overlay = operation_overlay_;
   }
   // Creation events above have already been folded into this frame. A request
   // made by the consumer below must remain pending for the subsequent frame.

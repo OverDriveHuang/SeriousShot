@@ -155,6 +155,7 @@ public:
   }
 
   void invalidate_display() { monitor_ = nullptr; display_transform_.reset(); }
+  std::uint64_t marks_upload_bytes() const { return marks_upload_bytes_; }
 
   Result<bool, Error> draw(const Input &input, const SourceView &view,
                            HWND hwnd, const WindowsDisplayStateRef &display = {},
@@ -242,6 +243,7 @@ public:
           marks_ = texture(view.target_size, DXGI_FORMAT_R8G8B8A8_UNORM,
                            D3D11_BIND_SHADER_RESOURCE,
                            marks_owner_->rgba.data(), c.tw * 4);
+          marks_upload_bytes_ += marks_owner_->rgba.size();
           marks_view_ = gpu_.srv(marks_);
         }
       }
@@ -489,6 +491,7 @@ private:
   WindowsD3DDevice gpu_;
   LinearSourceRef source_owner_;
   std::shared_ptr<const UiImage> marks_owner_;
+  std::uint64_t marks_upload_bytes_{};
   std::optional<Settings> work_settings_;
   winrt::com_ptr<ID3D11Texture2D> source_, work_, horizontal_, marks_, output_;
   winrt::com_ptr<ID3D11ShaderResourceView> source_view_, work_view_,
@@ -616,6 +619,8 @@ public:
         {
           std::lock_guard lock(state->mutex);
           state->status.worker_active = false;
+          if (renderer)
+            state->status.marks_upload_bytes = renderer->marks_upload_bytes();
           if (state->stopping)
             return;
           superseded = superseded || (state->bound &&
@@ -736,10 +741,17 @@ void set_windows_analysis_display_target(AnalysisPresenterPort &presenter,
   }
 }
 Result<LinearSourceRef, Error>
-windows_analysis_render_offscreen(const Input &input, const SourceView &view) {
+windows_analysis_render_offscreen(const Input &input, const SourceView &view,
+                                  const SourceView *previous) {
   using Out = Result<LinearSourceRef, Error>;
   try {
     Renderer renderer;
+    if (previous) {
+      // Reuse the same device, texture bindings and target across a transition.
+      auto prior = renderer.draw(input, *previous, nullptr);
+      if (!prior)
+        return Out::failure(prior.error());
+    }
     auto drawn = renderer.draw(input, view, nullptr);
     if (!drawn)
       return Out::failure(drawn.error());

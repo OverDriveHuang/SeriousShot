@@ -1,10 +1,11 @@
 #include "platform/windows/windows_d3d_export.hpp"
 #include "platform/windows/windows_d3d.hpp"
 #include "platform/windows/windows_color.hpp"
-#include "domain/annotation/annotation_compositing.hpp"
+#include "platform/windows/windows_annotation_upload.hpp"
 #include <bit>
 #include <limits>
 #include <mutex>
+#include <optional>
 
 namespace hdrshot {
 namespace {
@@ -88,7 +89,7 @@ RWStructuredBuffer<uint4> output : register(u0);
 RWStructuredBuffer<uint> stats : register(u1);
 cbuffer Params : register(b0) {
   uint width; uint height; uint mode; float white_nits;
-  uint max_code; uint3 padding;
+  uint max_code; uint has_annotations; uint2 padding;
 };
 groupshared uint light_max[256];
 groupshared uint2 light_sum[256];
@@ -108,7 +109,8 @@ void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
   light_max[lane]=0; light_sum[lane]=uint2(0,0);
   clipped_pixels[lane]=0; clipped_channels[lane]=0;
   if(gid<total) {
-    uint index=coverage[gid];
+    uint index=0;
+    [branch] if (has_annotations != 0) index=coverage[gid];
     float4 sample=index==0 ? float4(0,0,0,1) : colors[index-1];
     float3 p3=sample.rgb;
     if(sample.a>0) {
@@ -178,13 +180,24 @@ std::shared_ptr<CleanCompositionPort> windows_clean_composition() {
   return std::make_shared<WindowsCleanComposition>();
 }
 struct WindowsD3DExportPixelProcessor::Impl {
-  WindowsD3DDevice gpu;
-  winrt::com_ptr<ID3D11ComputeShader> compute;
+  // The context and shader are owned by exactly one device. Destroy them
+  // together on loss, keeping the processor and its callers' references valid.
+  struct Resources {
+    WindowsD3DDevice gpu;
+    winrt::com_ptr<ID3D11ComputeShader> compute;
+
+    Resources(void* context = nullptr, DeviceProbe probe = nullptr) {
+      if (probe) winrt::check_hresult(probe(context, gpu.device.get(), true));
+      auto blob=gpu.compile(shader,"main","cs_5_0");
+      winrt::check_hresult(gpu.device->CreateComputeShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,compute.put()));
+    }
+  };
+  std::optional<Resources> resources{std::in_place};
   std::mutex mutex;
-  Impl() {
-    auto blob=gpu.compile(shader,"main","cs_5_0");
-    winrt::check_hresult(gpu.device->CreateComputeShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,compute.put()));
-  }
+  std::uint64_t annotation_index_bytes{};
+  void* probe_context{};
+  DeviceProbe probe{};
+
   Result<Output,Error> run(const SelectionRoiView& source,const AnnotationPixelPlan& plan,
                           UINT mode,float white,UINT max_code) {
     const std::scoped_lock lock(mutex);
@@ -204,10 +217,13 @@ struct WindowsD3DExportPixelProcessor::Impl {
     const auto count=static_cast<std::size_t>(source.size_px.width)*source.size_px.height;
     if(count>std::numeric_limits<UINT>::max()/16U || source.row_stride_samples>std::numeric_limits<UINT>::max()/2U)
       return Result<Output,Error>::failure(invalid("gpu_resource_size_overflow"));
-    const auto upload=prepare_annotation_gpu_upload(cpu_plan.value());
+    const auto upload=prepare_windows_annotation_upload(cpu_plan.value());
     if(!upload) return Result<Output,Error>::failure(upload.error());
     if(upload.value().samples.size()>std::numeric_limits<UINT>::max()/16U) return Result<Output,Error>::failure(invalid("annotation_upload_overflow"));
-    try {
+    // Retry only the GPU work. The frozen ROI and upload stay alive, and
+    // neither the encoder nor a file/clipboard destination is invoked here.
+    const auto dispatch = [&](Resources& current) -> Result<Output,Error> {
+      auto& gpu = current.gpu;
       D3D11_TEXTURE2D_DESC desc{};
       desc.Width=source_view.size_px.width; desc.Height=source_view.size_px.height;
       desc.MipLevels=1; desc.ArraySize=1;
@@ -217,20 +233,23 @@ struct WindowsD3DExportPixelProcessor::Impl {
           static_cast<UINT>(source_view.row_stride_samples*source_view.sample_bytes()),0};
       winrt::com_ptr<ID3D11Texture2D> texture;
       winrt::check_hresult(gpu.device->CreateTexture2D(&desc,&input,texture.put()));
-      const auto indices=gpu.buffer(static_cast<UINT>(count*4U),D3D11_BIND_SHADER_RESOURCE,4,upload.value().indices.data());
+      const auto index_bytes=static_cast<UINT>(upload.value().indices.size()*sizeof(UINT));
+      const auto indices=gpu.buffer(index_bytes,D3D11_BIND_SHADER_RESOURCE,4,upload.value().indices.data());
+      annotation_index_bytes+=index_bytes;
       const auto samples=gpu.buffer(static_cast<UINT>(upload.value().samples.size()*16U),D3D11_BIND_SHADER_RESOURCE,16,upload.value().samples.data());
       const auto result=gpu.buffer(static_cast<UINT>(count*16U),D3D11_BIND_UNORDERED_ACCESS,16);
       const std::array<UINT,8> zeros{};
       const auto stats=gpu.buffer(32,D3D11_BIND_UNORDERED_ACCESS,4,zeros.data());
-      struct Params { UINT width,height,mode; float white; UINT max_code; UINT padding[3]; };
-      const Params params{desc.Width,desc.Height,mode,white,max_code,{}};
+      struct Params { UINT width,height,mode; float white; UINT max_code,has_annotations; UINT padding[2]; };
+      const Params params{desc.Width,desc.Height,mode,white,max_code,
+          cpu_plan.value().annotation_owned_spans.empty()?0U:1U,{}};
       const auto constants=gpu.buffer(sizeof(params),D3D11_BIND_CONSTANT_BUFFER,0,&params);
       const auto source_srv=gpu.srv(texture), index_view=gpu.srv(indices), color_view=gpu.srv(samples);
       const auto output_view=gpu.uav(result), stats_view=gpu.uav(stats);
       ID3D11ShaderResourceView* resources[]{source_srv.get(),index_view.get(),color_view.get()};
       ID3D11UnorderedAccessView* outputs[]{output_view.get(),stats_view.get()};
       ID3D11Buffer* constant_buffers[]{constants.get()};
-      gpu.context->CSSetShader(compute.get(),nullptr,0);
+      gpu.context->CSSetShader(current.compute.get(),nullptr,0);
       gpu.context->CSSetShaderResources(0,3,resources);
       gpu.context->CSSetUnorderedAccessViews(0,2,outputs,nullptr);
       gpu.context->CSSetConstantBuffers(0,1,constant_buffers);
@@ -241,25 +260,66 @@ struct WindowsD3DExportPixelProcessor::Impl {
       gpu.context->CSSetShaderResources(0,3,clear_resources);
       gpu.context->CSSetUnorderedAccessViews(0,2,clear_outputs,nullptr);
       Output out;
+      if (probe) winrt::check_hresult(probe(probe_context, gpu.device.get(), false));
       gpu.read_buffer(stats,out.stats.data(),32);
       if(out.stats[0]) return Result<Output,Error>::failure(invalid("non_finite_visible_source"));
       out.pixels.resize(count);
       gpu.read_buffer(result,out.pixels.data(),static_cast<UINT>(count*16U));
       return Result<Output,Error>::success(std::move(out));
-    } catch(const winrt::hresult_error& e) {
-      return Result<Output,Error>::failure(windows_d3d_error("WindowsD3DExport","compute_or_readback",e.code()));
-    } catch(const std::bad_alloc&) {
-      return Result<Output,Error>::failure(windows_d3d_error("WindowsD3DExport","allocation_failed"));
+    };
+
+    for (;;) {
+      // A previous request may have exhausted its one recreation attempt.
+      const bool recreating = !resources;
+      HRESULT failure;
+      try {
+        if (recreating) resources.emplace(probe_context, probe);
+        return dispatch(*resources);
+      } catch (const winrt::hresult_error& e) {
+        failure = e.code();
+      } catch (const std::bad_alloc&) {
+        // C++/WinRT also uses bad_alloc for a failed GPU allocation.
+        failure = E_OUTOFMEMORY;
+      }
+
+      if (!resources) {
+        // emplace failed. Leave the slot empty for the next request.
+        return Result<Output,Error>::failure(
+            windows_d3d_error("WindowsD3DExport", "recreate_device_or_shader", failure));
+      }
+      if (device_lost(failure, resources->gpu.device->GetDeviceRemovedReason())) {
+        resources.reset();
+        if (!recreating) continue;
+      }
+      const auto stage = failure == E_OUTOFMEMORY ? "allocation_failed" : "compute_or_readback";
+      return Result<Output,Error>::failure(windows_d3d_error("WindowsD3DExport", stage, failure));
     }
   }
 };
 WindowsD3DExportPixelProcessor::WindowsD3DExportPixelProcessor(std::unique_ptr<Impl> impl):impl_(std::move(impl)){}
 WindowsD3DExportPixelProcessor::~WindowsD3DExportPixelProcessor()=default;
+void WindowsD3DExportPixelProcessor::set_probe_for_testing(void* context, DeviceProbe probe) {
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->probe_context = context;
+  impl_->probe = probe;
+}
+bool WindowsD3DExportPixelProcessor::device_lost(std::int32_t failure, std::int32_t removed_reason) noexcept {
+  return failure == DXGI_ERROR_DEVICE_REMOVED || failure == DXGI_ERROR_DEVICE_RESET ||
+         failure == DXGI_ERROR_DEVICE_HUNG || failure == DXGI_ERROR_DRIVER_INTERNAL_ERROR ||
+         FAILED(removed_reason);
+}
+std::uint64_t WindowsD3DExportPixelProcessor::annotation_index_bytes() const {
+  const std::scoped_lock lock(impl_->mutex);
+  return impl_->annotation_index_bytes;
+}
 Result<std::unique_ptr<WindowsD3DExportPixelProcessor>,Error> WindowsD3DExportPixelProcessor::create() {
   try { return Result<std::unique_ptr<WindowsD3DExportPixelProcessor>,Error>::success(
       std::unique_ptr<WindowsD3DExportPixelProcessor>(new WindowsD3DExportPixelProcessor(std::make_unique<Impl>()))); }
   catch(const winrt::hresult_error& e) {
     return Result<std::unique_ptr<WindowsD3DExportPixelProcessor>,Error>::failure(windows_d3d_error("WindowsD3DExport","create_device_or_shader",e.code()));
+  } catch (const std::bad_alloc&) {
+    return Result<std::unique_ptr<WindowsD3DExportPixelProcessor>,Error>::failure(
+        windows_d3d_error("WindowsD3DExport", "create_device_or_shader", E_OUTOFMEMORY));
   }
 }
 Result<ExportPixelProcessResult,Error> WindowsD3DExportPixelProcessor::process(const ExportPixelProcessRequest& request) {

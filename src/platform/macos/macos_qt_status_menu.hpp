@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QCloseEvent>
 #include <QHideEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -10,6 +11,18 @@ namespace hdrshot {
 
 class MacStatusMenu final : public QMenu {
  protected:
+  void closeEvent(QCloseEvent* event) override {
+    if (!isVisible()) {
+      QMenu::closeEvent(event);
+      return;
+    }
+    // Our nonactivating NSPanel can be key. Cocoa closes popups on resign-key
+    // and then queries this same platform window. Dismiss the menu immediately
+    // but prevent QWindow::close() from destroying the window mid-callback.
+    event->ignore();
+    hide();
+  }
+
   void mousePressEvent(QMouseEvent* event) override {
     const auto button = event->button();
     if (button == Qt::LeftButton || button == Qt::RightButton) {

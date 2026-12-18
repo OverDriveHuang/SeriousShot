@@ -1,5 +1,6 @@
 #include "platform/windows/windows_d3d_export.hpp"
 #include "platform/windows/windows_color.hpp"
+#include "platform/windows/windows_annotation_upload.hpp"
 #include "domain/color/extended_p3_mapper.hpp"
 #include "domain/color/pq_reference_white_mapper.hpp"
 #include "domain/color/capture_edr_boundary.hpp"
@@ -12,11 +13,35 @@
 #include "test_support.hpp"
 #include "windows_mixed_clean_test_support.hpp"
 #include <iostream>
+#include <algorithm>
 #include <bit>
+#include <string_view>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+
+#include "application/export_workflow.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d11.h>
+#include <wrl/client.h>
+#include <future>
+#include <latch>
+#include <mutex>
+
+namespace hdrshot {
+struct WindowsD3DExportTestAccess {
+  static void install(WindowsD3DExportPixelProcessor& processor, void* context,
+                      WindowsD3DExportPixelProcessor::DeviceProbe probe) {
+    processor.set_probe_for_testing(context, probe);
+  }
+  static bool lost(HRESULT failure, HRESULT reason) {
+    return WindowsD3DExportPixelProcessor::device_lost(failure, reason);
+  }
+};
+}  // namespace hdrshot
 
 using namespace hdrshot;
 namespace {
@@ -33,6 +58,62 @@ AnnotationPixelPlan plan(PixelSize size) {
   for(int y=0;y<size.height;++y) p.source_visible_spans.push_back({y,0,size.width});
   return p;
 }
+// Manual high-memory regression. The physical ROI starts at (3,1) in a
+// wider allocation. A bad offset or stride consumes the guard value.
+void large_empty_export() {
+  constexpr int width=5000, height=2900, stride=width+5;
+  CanonicalFrameView backing{};
+  backing.size_px={stride,height+2};
+  backing.encoding=WindowsColor::linear_p3_encoding();
+  backing.rgba_half.assign(4ULL*stride*(height+2),0x4400);
+  for (int y=1;y<=height;++y)
+    std::fill_n(backing.rgba_half.begin()+4LL*(y*stride+3),4*width,std::uint16_t{0x3800});
+  auto roi=FrameCropper::view(backing);
+  roi.first_sample_offset=(stride+3)*4;
+  roi.source_rect_px={3,1,width,height};
+  roi.size_px={width,height};
+  auto empty=plan(roi.size_px);
+  const auto before=gpu->annotation_index_bytes();
+  {
+    auto png=gpu->process({&roi,&empty,{},PqDiffuseWhite::nits_203,HdrPqPrecision::bits_10});
+    HDRSHOT_CHECK(png && png.value().rgb_u16.size()==3ULL*width*height);
+    const int expected=ExtendedP3Mapper::quantize_unorm16(ExtendedP3Mapper::encode_extended_srgb(.5F));
+    for (auto code : png.value().rgb_u16) HDRSHOT_CHECK(std::abs(int(code)-expected)<=2);
+  }
+  HDRSHOT_CHECK(gpu->annotation_index_bytes()==before+4);
+  auto jpeg=gpu->render({&roi,&empty});
+  HDRSHOT_CHECK(jpeg && jpeg.value().maximum_linear_component==.5F);
+  HDRSHOT_CHECK(jpeg.value().source_visible_maximum_linear_component==.5F);
+  HDRSHOT_CHECK(gpu->annotation_index_bytes()==before+8);
+  std::cout<<"empty_5k png_indices_bytes=4 jpeg_indices_bytes=4 pixels="<<width*height<<'\n';
+}
+void empty_coverage_uses_constant_storage() {
+  for (int width : {1, 17}) {
+    auto source = frame({0.5F});
+    source.size_px.width = width;
+    source.rgba_half.resize(4*width, source.rgba_half.front());
+    auto roi = FrameCropper::view(source);
+    auto empty = plan(source.size_px);
+    const auto before = gpu->annotation_index_bytes();
+    auto png = gpu->process({&roi,&empty,{},PqDiffuseWhite::nits_203,HdrPqPrecision::bits_10});
+    HDRSHOT_CHECK(png && png.value().rgb_u16.size() == 3U*width);
+    auto jpeg = gpu->render({&roi,&empty});
+    HDRSHOT_CHECK(jpeg && jpeg.value().maximum_linear_component == .5F);
+    HDRSHOT_CHECK(gpu->annotation_index_bytes() == before + 2*sizeof(std::uint32_t));
+    // A source-only plan must still cover the entire ROI without gaps.
+    empty.source_visible_spans.clear();
+    HDRSHOT_CHECK(!gpu->render({&roi,&empty}));
+    HDRSHOT_CHECK(gpu->annotation_index_bytes() == before + 2*sizeof(std::uint32_t));
+  }
+  const auto empty = plan({5000,2900});
+  const auto original = prepare_annotation_gpu_upload(empty);
+  const auto current = prepare_windows_annotation_upload(empty);
+  HDRSHOT_CHECK(original && current);
+  const auto bytes = original.value().indices.size()*sizeof(std::uint32_t);
+  HDRSHOT_CHECK(bytes == 58000000U && current.value().indices.size() == 1);
+  std::cout << "empty_5k_reference_bytes=" << bytes
+            << " placeholder_bytes=" << current.value().indices.size()*sizeof(std::uint32_t) << '\n';
+}
 void sdr_encoding_and_no_clli() {
   auto source=frame({0,0.003F,0.18F,0.5F,1.0F,-0.2F});
   auto roi=FrameCropper::view(source); auto coverage=plan(source.size_px);
@@ -47,12 +128,14 @@ void sdr_encoding_and_no_clli() {
 }
 void mixed_native_clean_export_uses_constants_offsets_and_source_once() {
   auto fixture = test::windows_mixed_clean_fixture();
+  const auto before=gpu->annotation_index_bytes();
   const auto rendered = gpu->render({&fixture.roi, &fixture.plan});
   HDRSHOT_CHECK(rendered.has_value());
   const auto encoded = gpu->process({&fixture.roi, &fixture.plan,
       {OutputClass::hdr, EncodingIntent::hdr_pq, 16, "test"},
       PqDiffuseWhite::nits_203, HdrPqPrecision::bits_16});
   HDRSHOT_CHECK(encoded.has_value());
+  HDRSHOT_CHECK(gpu->annotation_index_bytes() == before + 8ULL*fixture.roi.size_px.width*fixture.roi.size_px.height);
   for (std::size_t p = 0; p < test::WindowsMixedCleanFixture::expected.size(); ++p)
     for (std::size_t c = 0; c < 3; ++c) {
       const auto expected = test::WindowsMixedCleanFixture::expected[p][c];
@@ -347,15 +430,230 @@ void capture_fp32_neighbors_and_hdr_near_white_preserved() {
   }
   HDRSHOT_CHECK(std::memcmp(before.data(),source.rgba_float.data(),before.size()*sizeof(float))==0);
 }
+
+// Keep each COM object alive so a reused address cannot look like the same device.
+// The original device stays faulty for every attempt made against it.
+struct DeviceFault {
+  using Device = Microsoft::WRL::ComPtr<ID3D11Device>;
+  WindowsD3DExportPixelProcessor& processor;
+  std::mutex mutex;
+  std::vector<Device> reads, creations;
+  HRESULT original{DXGI_ERROR_DEVICE_REMOVED}, second{S_OK}, creation{S_OK};
+
+  explicit DeviceFault(WindowsD3DExportPixelProcessor& owner) : processor(owner) {
+    WindowsD3DExportTestAccess::install(owner, this, probe);
+  }
+  ~DeviceFault() { WindowsD3DExportTestAccess::install(processor, nullptr, nullptr); }
+  static std::int32_t probe(void* context, ID3D11Device* device, bool creating) {
+    auto& self = *static_cast<DeviceFault*>(context);
+    const std::scoped_lock lock(self.mutex);
+    if (creating) {
+      self.creations.emplace_back(device);
+      return self.creation;
+    }
+    self.reads.emplace_back(device);
+    if (device == self.reads.front().Get()) return self.original;
+    return device == self.reads[1].Get() ? self.second : S_OK;
+  }
+  void check_replacement(std::size_t attempts) const {
+    HDRSHOT_CHECK(creations.size() == 1 && reads.size() == attempts);
+    HDRSHOT_CHECK(reads.front() && creations.front() && reads.front().Get() != creations.front().Get());
+    for (std::size_t i = 1; i < attempts; ++i)
+      HDRSHOT_CHECK(reads[i].Get() == creations.front().Get());
+  }
+};
+
+// Count publications independently of encoder chunking. Never use a system destination.
+struct Destination final : ClipboardPort, FileStorePort, ClockPort {
+  int copies{}, opens{}, commits{}, aborts{};
+  std::vector<std::uint8_t> bytes;
+  LocalDateTime now_local() const override { return {2026, 12, 12, 12, 0, 0, 480}; }
+  Result<ClipboardReceipt, Error> write(const ClipboardWriteRequest& request) override {
+    ++copies;
+    bytes.assign(request.bytes.begin(), request.bytes.end());
+    return Result<ClipboardReceipt, Error>::success({bytes.size(), request.mime_types});
+  }
+  Result<FileReceipt, Error> write(const WriteFileRequest&) override {
+    test::fail("unexpected non-atomic file write");
+  }
+  struct Sink final : AtomicFileSink {
+    Destination& owner;
+    std::string path;
+    Sink(Destination& destination, std::string name) : owner(destination), path(std::move(name)) {}
+    Result<std::size_t, Error> write(std::span<const std::uint8_t> data) override {
+      owner.bytes.insert(owner.bytes.end(), data.begin(), data.end());
+      return Result<std::size_t, Error>::success(data.size());
+    }
+    Result<FileReceipt, Error> commit() override {
+      ++owner.commits;
+      return Result<FileReceipt, Error>::success({path, owner.bytes.size()});
+    }
+    void abort() noexcept override { ++owner.aborts; }
+  };
+  Result<std::unique_ptr<AtomicFileSink>, Error> open_atomic(const OpenAtomicFileRequest& request) override {
+    ++opens;
+    return Result<std::unique_ptr<AtomicFileSink>, Error>::success(
+        std::make_unique<Sink>(*this, request.exact_path));
+  }
+  Result<ExportReceipt, Error> run(const ExportSnapshot& snapshot, bool copy) {
+    LibUltraHdrEncoder encoder;
+    WindowsLinearP3RangeProbe range;
+    auto result = copy
+        ? ExportWorkflow::copy(snapshot, *this, nullptr, gpu.get(), gpu.get(), &encoder, &range)
+        : ExportWorkflow::save_default(snapshot, *this, *this, nullptr, gpu.get(), gpu.get(), &encoder, &range);
+    HDRSHOT_CHECK(opens == (copy ? 0 : 1));
+    HDRSHOT_CHECK(copies == (copy && result ? 1 : 0));
+    HDRSHOT_CHECK(commits == (!copy && result ? 1 : 0));
+    HDRSHOT_CHECK(aborts == (!copy && !result ? 1 : 0));
+    HDRSHOT_CHECK(bytes.empty() == !result);
+    return result;
+  }
+};
+
+ExportSnapshot recovery_snapshot(SaveFormat format, DisplayDynamicRange range) {
+  constexpr LogicalRect bounds{0, 0, 32, 32};
+  auto image = fp32_capture(range == DisplayDynamicRange::hdr ? 4.0F : .75F);
+  for (std::size_t p = 0; p < 32U * 32U; ++p)
+    image.rgba_float[4 * p + 1] = static_cast<float>(p % 32) / 32.0F;
+  CanonicalFrameSegment segment{DisplayId{1}, bounds, 1.0, image.size_px,
+      PixelFormat::rgba32_float, image.encoding, range, {}, std::move(image.rgba_float)};
+  auto desktop = std::make_shared<const FrozenDesktop>(FrozenDesktop{FrameId{1}, 2, bounds, {segment}});
+  return {SessionId{8}, OperationId{9}, desktop, SelectionSnapshot{3, PixelRect{0, 0, 32, 32}},
+      AnnotationDocument::empty().snapshot(), nullptr, "/Pictures/SeriousShot", DisplayId{1}, format};
 }
-int main() {
+
+void export_recovers_and_publishes_once() {
+  for (auto format : {SaveFormat::ultra_hdr_jpeg, SaveFormat::png_display_p3_dual_range})
+    for (auto range : {DisplayDynamicRange::hdr, DisplayDynamicRange::sdr}) {
+      const auto input = recovery_snapshot(format, range);
+      Destination healthy;
+      const auto reference = healthy.run(input, true);
+      HDRSHOT_CHECK(reference.has_value());
+      HDRSHOT_CHECK(reference.value().output_encoding.transfer ==
+          (range == DisplayDynamicRange::hdr ? TransferFunction::pq : TransferFunction::srgb));
+      for (bool copy : {true, false}) {
+        const auto before = gpu->annotation_index_bytes();
+        DeviceFault fault(*gpu);
+        Destination recovered, next;
+        HDRSHOT_CHECK(recovered.run(input, copy).has_value());
+        fault.check_replacement(2);
+        HDRSHOT_CHECK(recovered.bytes == healthy.bytes);
+        HDRSHOT_CHECK(next.run(input, copy).has_value());
+        fault.check_replacement(3);
+        HDRSHOT_CHECK(next.bytes == healthy.bytes);
+        HDRSHOT_CHECK(gpu->annotation_index_bytes() == before + 3 * sizeof(std::uint32_t));
+      }
+    }
+}
+
+void check_d3d_error(const Error& error, std::string_view stage, HRESULT hr) {
+  HDRSHOT_CHECK(error.module == "WindowsD3DExport");
+  HDRSHOT_CHECK(error.safe_context.at("reason") == stage);
+  HDRSHOT_CHECK(error.safe_context.at("hresult") == std::to_string(static_cast<std::uint32_t>(hr)));
+}
+
+void failed_recovery_does_not_publish_and_next_request_recovers() {
+  for (bool fail_creation : {false, true})
+    for (bool copy : {true, false}) {
+      const auto input = recovery_snapshot(copy ? SaveFormat::ultra_hdr_jpeg : SaveFormat::png_display_p3_dual_range,
+                                           DisplayDynamicRange::hdr);
+      DeviceFault fault(*gpu);
+      if (fail_creation) fault.creation = E_OUTOFMEMORY;
+      else fault.second = DXGI_ERROR_DEVICE_RESET;
+      Destination failed, next;
+      const auto result = failed.run(input, copy);
+      HDRSHOT_CHECK(!result);
+      check_d3d_error(result.error(), fail_creation ? "recreate_device_or_shader" : "compute_or_readback",
+                      fail_creation ? fault.creation : fault.second);
+      fault.check_replacement(fail_creation ? 1 : 2);
+      fault.creation = S_OK;
+      HDRSHOT_CHECK(next.run(input, copy).has_value());
+      HDRSHOT_CHECK(fault.creations.size() == 2 && fault.reads.size() == (fail_creation ? 2U : 3U));
+      HDRSHOT_CHECK(fault.reads.back().Get() == fault.creations.back().Get());
+      HDRSHOT_CHECK(fault.creations.front().Get() != fault.creations.back().Get());
+    }
+}
+
+void ordinary_failure_and_invalid_request_do_not_rebuild() {
+  for (auto code : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG,
+                    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR})
+    HDRSHOT_CHECK(WindowsD3DExportTestAccess::lost(code, S_OK));
+  HDRSHOT_CHECK(WindowsD3DExportTestAccess::lost(E_FAIL, DXGI_ERROR_DEVICE_RESET));
+  HDRSHOT_CHECK(!WindowsD3DExportTestAccess::lost(E_INVALIDARG, S_OK));
+  HDRSHOT_CHECK(WindowsD3DExportTestAccess::lost(E_OUTOFMEMORY, DXGI_ERROR_DEVICE_REMOVED));
+  HDRSHOT_CHECK(!WindowsD3DExportTestAccess::lost(E_OUTOFMEMORY, S_OK));
+
+  DeviceFault fault(*gpu);
+  fault.original = E_INVALIDARG;
+  const auto source = frame({.5F});
+  const auto roi = FrameCropper::view(source);
+  auto coverage = plan(source.size_px);
+  coverage.source_visible_spans.clear();
+  HDRSHOT_CHECK(!gpu->process({&roi, &coverage}));
+  HDRSHOT_CHECK(!gpu->render({}));
+  HDRSHOT_CHECK(fault.reads.empty() && fault.creations.empty());
+  coverage = plan(source.size_px);
+  const auto result = gpu->render({&roi, &coverage});
+  HDRSHOT_CHECK(!result);
+  check_d3d_error(result.error(), "compute_or_readback", E_INVALIDARG);
+  HDRSHOT_CHECK(fault.reads.size() == 1 && fault.creations.empty());
+  fault.original = E_OUTOFMEMORY;
+  const auto exhausted = gpu->process({&roi, &coverage});
+  HDRSHOT_CHECK(!exhausted);
+  check_d3d_error(exhausted.error(), "allocation_failed", E_OUTOFMEMORY);
+  HDRSHOT_CHECK(fault.creations.empty() && fault.reads.size() == 2);
+  fault.original = S_OK;
+  HDRSHOT_CHECK(gpu->process({&roi, &coverage}).has_value());
+  HDRSHOT_CHECK(fault.creations.empty() && fault.reads.size() == 3);
+  HDRSHOT_CHECK(fault.reads.front().Get() == fault.reads.back().Get());
+}
+
+void concurrent_exports_share_replacement_and_preserve_annotations() {
+  const auto fixture = test::windows_mixed_clean_fixture();
+  const ExportPixelProcessRequest png{&fixture.roi, &fixture.plan,
+      {OutputClass::hdr, EncodingIntent::hdr_pq, 16, "test"},
+      PqDiffuseWhite::nits_100, HdrPqPrecision::bits_12};
+  const UltraHdrInputRenderRequest jpeg{&fixture.roi, &fixture.plan};
+  const auto expected_png = gpu->process(png);
+  const auto expected_jpeg = gpu->render(jpeg);
+  HDRSHOT_CHECK(expected_png && expected_png.value().content_light && expected_jpeg);
+  DeviceFault fault(*gpu);
+  fault.original = DXGI_ERROR_DEVICE_HUNG;
+  std::latch ready(2);
+  auto worker = std::async(std::launch::async, [&] {
+    ready.arrive_and_wait();
+    return gpu->process(png);
+  });
+  ready.arrive_and_wait();
+  const auto rendered = gpu->render(jpeg);
+  const auto encoded = worker.get();
+  HDRSHOT_CHECK(rendered && encoded);
+  fault.check_replacement(3);
+  HDRSHOT_CHECK(encoded.value().rgb_u16 == expected_png.value().rgb_u16);
+  HDRSHOT_CHECK(encoded.value().content_light == expected_png.value().content_light);
+  HDRSHOT_CHECK(encoded.value().luminance_clip == expected_png.value().luminance_clip);
+  HDRSHOT_CHECK(rendered.value().rgba_half == expected_jpeg.value().rgba_half);
+  HDRSHOT_CHECK(rendered.value().maximum_linear_component == expected_jpeg.value().maximum_linear_component);
+  HDRSHOT_CHECK(rendered.value().source_visible_maximum_linear_component ==
+                expected_jpeg.value().source_visible_maximum_linear_component);
+}
+}
+int main(int argc, char **argv) {
   auto result=WindowsD3DExportPixelProcessor::create();
   if(!result) {
     for(auto& [k,v]:result.error().safe_context) std::cerr<<k<<'='<<v<<' ';
     std::cerr<<'\n'; return 1;
   }
   gpu=std::move(result.value());
-  return hdrshot::test::run({{"SDR transfer and no cLLI",sdr_encoding_and_no_clli},
+  if (argc==2 && std::string_view(argv[1])=="--empty-5k")
+    return test::run({{"5K empty export at odd offset",large_empty_export}});
+  return hdrshot::test::run({
+      {"device removal recovers PNG/JPEG copy and save once",export_recovers_and_publishes_once},
+      {"failed recovery aborts output and permits next request",failed_recovery_does_not_publish_and_next_request_recovers},
+      {"ordinary errors and invalid input do not rebuild",ordinary_failure_and_invalid_request_do_not_rebuild},
+      {"concurrent requests share a replacement and preserve annotated pixels",concurrent_exports_share_replacement_and_preserve_annotations},
+      {"constant storage for empty coverage",empty_coverage_uses_constant_storage},
+      {"SDR transfer and no cLLI",sdr_encoding_and_no_clli},
       {"mixed native clean export constant offset and single composition",mixed_native_clean_export_uses_constants_offsets_and_source_once},
       {"HDR precision and clipping",hdr_pq_precision_and_clli},
       {"cLLI 64-bit carry and partial group",clli_carry_and_partial_workgroup},

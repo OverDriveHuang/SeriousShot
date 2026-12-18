@@ -62,6 +62,7 @@ struct Parameters {
   uint source_is_float32;
   uint source_offset_pixels;
   uint source_stride_pixels;
+  uint has_annotations;
 };
 
 float3 read_source(texture2d<float, access::read> source, device const float4* linear_source,
@@ -127,7 +128,7 @@ kernel void extended_p3_to_png_rgb16(
   }
   const uint2 position = uint2(gid % params.width, gid / params.width);
   const uint output = gid * 3u;
-  const uint annotation_index = annotation_mask[gid];
+  const uint annotation_index = params.has_annotations != 0u ? annotation_mask[gid] : 0u;
   float3 linear = float3(0.0f);
   float3 encoded = float3(0.0f);
   if (annotation_index == 0u) {
@@ -220,7 +221,7 @@ kernel void extended_p3_to_linear_rgba16f(
   const uint pixel_count = params.width * params.height;
   if (gid >= pixel_count) return;
   const uint2 position = uint2(gid % params.width, gid / params.width);
-  const uint annotation_index = annotation_mask[gid];
+  const uint annotation_index = params.has_annotations != 0u ? annotation_mask[gid] : 0u;
   float3 linear;
   if (annotation_index == 0u) {
     const float3 encoded = read_source(source, linear_source, params, position);
@@ -303,6 +304,7 @@ struct Parameters {
   std::uint32_t source_is_float32{};
   std::uint32_t source_offset_pixels{};
   std::uint32_t source_stride_pixels{};
+  std::uint32_t has_annotations{};
 };
 
 struct MacAnnotationBuffers {
@@ -322,7 +324,11 @@ Result<MacAnnotationBuffers, Error> annotation_buffers(id<MTLDevice> device,
     native = span.native_samples;
   }
   MacAnnotationBuffers out;
-  if (native) {
+  if (plan.annotation_owned_spans.empty()) {
+    // Metal still requires valid bindings. Neither kernel reads these placeholders.
+    out.mask = [device newBufferWithLength:sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    out.samples = [device newBufferWithLength:sizeof(std::array<float, 4>) options:MTLResourceStorageModeShared];
+  } else if (native) {
     const auto width=std::size_t(plan.output_size_px.width),height=std::size_t(plan.output_size_px.height);
     const auto count=native->sample_count();auto native_buffer=macos_sample_buffer(native);
     if(!native_buffer || native_buffer.device!=device || count>native_buffer.length/16 || count>=UINT32_MAX ||
@@ -583,6 +589,7 @@ Result<ExportPixelProcessResult, Error> MacMetalExportPixelProcessor::process(
       source.linear_source ? 2U : (source.rgba_float.empty() ? 0U : 1U),
       static_cast<std::uint32_t>(source.first_sample_offset / 4),
       static_cast<std::uint32_t>(source.row_stride_samples / 4),
+      plan.annotation_owned_spans.empty() ? 0U : 1U,
   };
   [encoder setComputePipelineState:impl_->pipeline];
   [encoder setTexture:source_texture atIndex:0];
@@ -731,7 +738,8 @@ Result<LinearDisplayP3HalfImage, Error> MacMetalExportPixelProcessor::render(
       source.encoding.transfer == TransferFunction::linear ? 1U : 0U,
       source.linear_source ? 2U : (source.rgba_float.empty() ? 0U : 1U),
       static_cast<std::uint32_t>(source.first_sample_offset / 4),
-      static_cast<std::uint32_t>(source.row_stride_samples / 4)};
+      static_cast<std::uint32_t>(source.row_stride_samples / 4),
+      plan.annotation_owned_spans.empty() ? 0U : 1U};
   [encoder setComputePipelineState:impl_->ultra_hdr_pipeline];
   [encoder setTexture:source_texture atIndex:0];
   [encoder setBuffer:mask offset:0 atIndex:0];

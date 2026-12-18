@@ -3,14 +3,15 @@
 #include "core/frame.hpp"
 #include "ports/export_ports.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <source_location>
 #include <vector>
 
 namespace hdrshot {
 
 using RecordingClock = std::chrono::steady_clock;
 
-enum class RecordingRange { sdr, hdr };
 enum class RecordingChroma { yuv420, yuv444 };
 
 inline constexpr auto initial_recording_range = RecordingRange::hdr;
@@ -53,6 +54,7 @@ struct RecordingAudioSelection {
 struct RecordingAudioPermission {
   RecordingAudioSource source;
   RecordingAudioStatus status;
+  std::optional<Error> error{};
 };
 
 struct RecordingPortCapabilities {
@@ -84,6 +86,9 @@ struct RecordingRequest {
   std::string output_directory;
   std::optional<RecordingClock::time_point> first_frame_deadline{};
   OperationId capability_query{};
+  // Monotonic start of the current detailed logging interval. max disables
+  // aggregation. Only the session writes this, no sink crosses to a worker.
+  std::shared_ptr<const std::atomic<RecordingClock::duration::rep>> diagnostic_since{};
 };
 
 enum class RecordingStopReason { user, startup_timeout, display_changed, interrupted, quit };
@@ -139,6 +144,31 @@ struct RecordingAudioLevel {
   RecordingClock::time_point at;
 };
 
+// Facts travel on the same serial channel as completion. Neither source
+// faults nor gaps are terminal events. Never pass native error text here.
+struct RecordingDiagnostic {
+  enum class Kind { fault, recovered, gap, cleanup, summary, fatal, backend_finish, effective_cutoff };
+  Kind kind{};
+  std::optional<RecordingAudioSource> source{};
+  std::string reason{};
+  RecordingClock::time_point at{RecordingClock::now()};
+  std::optional<std::int64_t> observed{}, expected{}, limit{}, native_code{};
+  std::optional<std::uint64_t> first_frame{}, end_frame{}, count{};
+  std::optional<RecordingClock::time_point> cutoff{};
+  std::optional<ErrorCode> error_code{};
+  // Optional native observations. The sink admits only known API, phase and
+  // reason codes. HRESULTs retain their original 32-bit pattern.
+  std::string phase{}, api{};
+  std::optional<std::uint32_t> hresult{};
+  std::optional<std::source_location> origin{};
+  std::optional<std::uint64_t> generation{}, flags{}, prev_position{}, position{},
+      prev_frames{}, frames{}, rate_hz{}, capture_capacity_frames{}, render_capacity_frames{},
+      queued_packets{}, max_packets{}, queued_frames{}, max_frames{};
+  std::optional<std::int64_t> qpc_delta_ns{}, poll_target_ns{}, poll_interval_ns{};
+  std::optional<RecordingStop> stop{};
+  std::optional<std::chrono::nanoseconds> duration{};
+};
+
 struct RecordingProtectionReady {
   RecordingProtectionGeneration generation;
 };
@@ -174,6 +204,7 @@ struct RecordingReceipt {
 struct RecordingFailure {
   Error error;
   std::optional<std::string> recovery_path;
+  std::optional<std::chrono::nanoseconds> verified_duration{};
 };
 
 struct RecordingCancelled {};
@@ -182,13 +213,14 @@ struct RecordingInterrupted {
   std::optional<RecordingInterruption> interruption{};
   // Supply the actual boundary so the session can send its versioned cutoff.
   std::optional<RecordingClock::time_point> at{};
+  RecordingClock::time_point observed_at{RecordingClock::now()};
 };
 
 using RecordingEvent = std::variant<RecordingFirstFrame, RecordingReceipt, RecordingFailure,
                                     RecordingCancelled, RecordingReleased, RecordingInterrupted,
                                     RecordingPauseApplied, RecordingPauseRejected, RecordingAudioLevel,
                                     RecordingProtectionReady, RecordingStopCutoffInstalled,
-                                    RecordingProtectionDrained>;
+                                    RecordingProtectionDrained, RecordingDiagnostic>;
 
 // Commands are called on the GUI thread. Completions must be posted back to that thread.
 // Each start must produce exactly one receipt, failure, or cancellation and one release.
@@ -206,6 +238,8 @@ class RecordingPort {
 
   virtual ~RecordingPort() = default;
   virtual void resolve(RecordingQuery query, ResolveCompletion complete) = 0;
+  // Invalidate only this subscriber. A shared OS request can still finish.
+  virtual void cancel_resolve(OperationId) {}
   virtual void start(RecordingRequest request, EventHandler events) = 0;
   virtual void stop_or_cancel(RecordingStop stop) = 0;
 

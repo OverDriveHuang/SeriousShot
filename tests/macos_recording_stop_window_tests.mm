@@ -176,6 +176,8 @@ void recording_menus_keep_the_original_toolbar_panel_and_window_number() {
   const auto menu_frame = global_rect(audio_list->parentWidget());
   HDRSHOT_CHECK(menu_frame.bottom() < bottom_anchor.top());
   const auto expanded_frame = panel.frame;
+  auto* permission = toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
+  HDRSHOT_CHECK(permission && !permission->isVisible());
   backend.defer_queries = true;
   for (const int row : {0, 1}) {
     click_audio_row(*audio_list, row);
@@ -183,12 +185,12 @@ void recording_menus_keep_the_original_toolbar_panel_and_window_number() {
     auto [query, complete] = std::move(backend.pending.front());
     backend.pending.clear();
     HDRSHOT_CHECK((query.audio == RecordingAudioSelection{true, row == 1}));
-    if (row == 1) {
-      auto* permission = toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
-      HDRSHOT_CHECK(permission && permission->isVisible());
-    }
+    HDRSHOT_CHECK(!begin->isEnabled() && !permission->isVisible() && backend.permission_requests == 0);
+    HDRSHOT_CHECK(visible_menu(toolbar) == audio_list && global_rect(begin) == bottom_anchor);
+    HDRSHOT_CHECK(global_rect(audio_list->parentWidget()) == menu_frame && NSEqualRects(panel.frame, expanded_frame));
     RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
     qApp->processEvents();
+    HDRSHOT_CHECK(begin->isEnabled() && !permission->isVisible() && backend.permission_requests == 0);
     HDRSHOT_CHECK(visible_menu(toolbar) == audio_list && global_rect(begin) == bottom_anchor);
     HDRSHOT_CHECK(global_rect(audio_list->parentWidget()) == menu_frame && NSEqualRects(panel.frame, expanded_frame));
     HDRSHOT_CHECK(view.window == panel && panel.windowNumber == number);

@@ -239,6 +239,26 @@ void clean_roi_bakes_annotation_once() {
   mark.length = 1;
   mark.edge_samples.push_back({.2f, .3f, .4f, .25f});
   plan.annotation_owned_spans.push_back(mark);
+  // A CPU view can pass valid_storage() even when its last row is short.
+  // Neither the compact FP32 path nor the fallback may read the missing data.
+  auto truncated = roi;
+  truncated.rgba_float = roi.rgba_float.first(7);
+  HDRSHOT_CHECK(!native.value().port->prepare(truncated, plan));
+  auto shifted = roi;
+  shifted.first_sample_offset = 4;
+  HDRSHOT_CHECK(!native.value().port->prepare(shifted, plan));
+  shifted.first_sample_offset = std::numeric_limits<std::size_t>::max();
+  HDRSHOT_CHECK(!native.value().port->prepare(shifted, plan));
+  auto narrow = roi;
+  narrow.row_stride_samples = 7;
+  HDRSHOT_CHECK(!native.value().port->prepare(narrow, plan));
+  auto rows = roi;
+  rows.size_px = {1, 2};
+  rows.source_rect_px = {0, 0, 1, 2};
+  AnnotationPixelPlan two_rows{0, {1, 2}, {{0, 0, 1}, {1, 0, 1}}, {}};
+  HDRSHOT_CHECK(!native.value().port->prepare(rows, two_rows));
+  rows.row_stride_samples = 4;
+  HDRSHOT_CHECK(native.value().port->prepare(rows, two_rows).has_value());
   auto expected = cpu->prepare(roi, plan),
        actual = native.value().port->prepare(roi, plan);
   HDRSHOT_CHECK(expected.has_value());

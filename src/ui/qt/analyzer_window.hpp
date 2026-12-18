@@ -34,7 +34,8 @@ public:
       std::function<void(analysis::ExportAction, analysis::ReportPlan)>
           handler);
   void set_present_handler(
-      std::function<void(analysis::SourceView, std::uintptr_t)> handler);
+      std::function<void(analysis::SourceView, std::uintptr_t)> handler,
+      EmptyOverlayPolicy empty_overlay = EmptyOverlayPolicy::transparent_image);
   void set_preferences_changed(std::function<void(std::string)> handler);
   void accept_result(analysis::ResultRef result);
   void accept_error(std::uint64_t revision, const QString &message);
@@ -120,6 +121,7 @@ private:
   std::function<void(analysis::ExportAction, analysis::ReportPlan)>
       export_handler_;
   std::function<void(analysis::SourceView, std::uintptr_t)> present_handler_;
+  EmptyOverlayPolicy empty_overlay_{EmptyOverlayPolicy::transparent_image};
   std::function<void(std::string)> preferences_changed_;
   std::function<bool()> confirm_close_;
   bool syncing_{}, report_mode_{}, gesture_active_{}, picker_{}, mask_armed_{},

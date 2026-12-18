@@ -6,6 +6,10 @@
 #include "platform/windows/windows_launch_options.hpp"
 #include "platform/windows/windows_capture_preparation.hpp"
 #include "platform/qt/qt_capture_runtime.hpp"
+#include "platform/qt/qt_capture_recording_exclusion.hpp"
+#include "platform/windows/windows_recording_port.hpp"
+#include "platform/windows/windows_recording_window.hpp"
+#include "ui/qt/recording_overlay.hpp"
 #include "ui/qt/capture_error_message.hpp"
 #include "platform/qt/update/application_paths.hpp"
 #include "platform/windows/update/windows_update_native.hpp"
@@ -55,8 +59,10 @@
 #include <QSystemTrayIcon>
 #include <QTimer>
 #include <QWindow>
+#include <algorithm>
 #include <atomic>
 #include <iostream>
+#include <map>
 #include <string_view>
 
 namespace {
@@ -68,6 +74,75 @@ std::optional<std::uint64_t> settings_window_token(QWidget* window) {
       reinterpret_cast<HWND>(window->internalWinId())));
 }
 constexpr const char* default_hotkey="Control+Shift+2";
+const RecordingHotkeyDefaults recording_defaults{"Control+Shift+9", "Control+Shift+8"};
+
+HotkeyClock::time_point hotkey_time(std::uint64_t tick) {
+  const auto now = GetTickCount64();
+  return HotkeyClock::now() - std::chrono::milliseconds(now - tick);
+}
+
+// Read current mode once per enumeration. ICC, DXGI and encoder work remain
+// on the media worker. The window catalog only needs geometry.
+std::vector<RecordingScreen> recording_screens(std::vector<WindowsDisplayInfo>* catalog = nullptr) {
+  std::vector<RecordingScreen> screens;
+  const auto ranges = catalog ? std::map<std::string, DisplayDynamicRange>{}
+                              : windows_recording_display_ranges();
+  for (auto* screen : QGuiApplication::screens()) {
+    const auto* native = screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+    MONITORINFOEXW monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!native || !GetMonitorInfoW(native->handle(), &monitor)) continue;
+    const auto& rect = monitor.rcMonitor;
+    const auto bounds = screen->geometry();
+    WindowsDisplayInfo info;
+    info.monitor = reinterpret_cast<std::uintptr_t>(native->handle());
+    info.physical_x = rect.left;
+    info.physical_y = rect.top;
+    info.snapshot = {{info.monitor}, {double(bounds.x()), double(bounds.y()), double(bounds.width()),
+                     double(bounds.height())}, screen->devicePixelRatio(),
+                     {int(rect.right - rect.left), int(rect.bottom - rect.top)}, DisplayDynamicRange::unknown};
+    if (!catalog) {
+      const auto mode = ranges.find(QString::fromWCharArray(monitor.szDevice).toStdString());
+      if (mode != ranges.end()) info.snapshot.dynamic_range = mode->second;
+    }
+    screens.push_back({screen, info.snapshot, 0, info.snapshot.capture_size_px, {}});
+    if (catalog) catalog->push_back(std::move(info));
+  }
+  return screens;
+}
+
+// The selection context owns this watch. Notifications are hints only. A
+// late async snapshot must never replace the current mode or cross sessions.
+struct RecordingDisplayWatch : std::enable_shared_from_this<RecordingDisplayWatch> {
+  std::shared_ptr<WindowsDisplayStateService> service;
+  std::function<void()> changed;
+  std::map<std::uintptr_t, WindowsDisplayStateService::Token> tokens;
+
+  ~RecordingDisplayWatch() {
+    for (const auto& entry : tokens) service->unsubscribe(entry.second);
+  }
+
+  std::vector<RecordingScreen> current() {
+    auto screens = recording_screens();
+    std::erase_if(tokens, [&](const auto& entry) {
+      if (std::ranges::any_of(screens, [&](const auto& screen) {
+            return screen.display.id.value == entry.first;
+          })) return false;
+      service->unsubscribe(entry.second);
+      return true;
+    });
+    for (const auto& screen : screens) {
+      const auto monitor = static_cast<std::uintptr_t>(screen.display.id.value);
+      if (tokens.contains(monitor)) continue;
+      const auto token = service->subscribe(monitor, [weak = weak_from_this()](auto) {
+        if (const auto watch = weak.lock()) watch->changed();
+      });
+      if (token) tokens.emplace(monitor, token);
+    }
+    return screens;
+  }
+};
+
 void print_error(const Error& error) {
   std::cerr<<error.module<<' '<<to_string(error.code);
   for (const auto &[key, value] : error.safe_context) {
@@ -98,6 +173,9 @@ class WindowsApplicationShell {
     if(capture_runtime_)capture_runtime_->shutdown();
     if(preparation_)preparation_->shutdown();
     if(capture_)capture_->shutdown();
+    recording_events_.reset();
+    recording_.reset();
+    recording_port_.reset();
     updater_.reset();
     delete settings_window_;
     if (tray_) tray_->setContextMenu(nullptr);
@@ -126,6 +204,13 @@ class WindowsApplicationShell {
     capture_=std::make_shared<WindowsCapturePort>(nullptr,WindowsCaptureOptions{},diagnostics_);
     displays_=std::make_shared<WindowsDisplayStateService>(nullptr,diagnostics_);
     store_=std::make_unique<QtSettingsStorePort>(paths.config.toStdString(),default_hotkey,paths.pictures.toStdString());
+    if (origin_ == WindowsLaunchOrigin::recording_smoke) {
+      SettingsPatch initial;
+      initial.recording_frame_rate = RecordingFrameRate::fps_120;
+      initial.recording_chroma = RecordingChromaPreference::fixed_420;
+      const auto saved = store_->save(initial);
+      if (!saved) { print_error(saved.error()); return false; }
+    }
     const auto loaded=store_->load();
     if(!loaded) { record_diagnostic_failure(diagnostics_.get(),"startup",loaded.error());print_error(loaded.error());return false; }
     settings_=loaded.value();
@@ -206,6 +291,9 @@ class WindowsApplicationShell {
     tray_->setToolTip(QStringLiteral("SeriousShot"));
     tray_menu_=new QMenu;
     capture_action_=tray_menu_->addAction(QString());
+    recording_action_=tray_menu_->addAction(QString());
+    QObject::connect(recording_action_, &QAction::triggered, &dispatch_context_,
+                     [this] { request_recording(); });
     update_capture_action_text();
     QObject::connect(capture_action_,&QAction::triggered,&dispatch_context_,[this] {start_capture();});
     auto* settings_action=tray_menu_->addAction(qtTrId("tray.settings"));
@@ -218,9 +306,18 @@ class WindowsApplicationShell {
       if(reason==QSystemTrayIcon::DoubleClick) show_settings();
     });
     tray_->show();
+    if (origin_ == WindowsLaunchOrigin::recording_smoke) {
+      // Use the regular tray route. Selecting a region and starting remain explicit.
+      capture_action_->setEnabled(false);
+      settings_action->setEnabled(false);
+      initialize_recording();
+      QTimer::singleShot(0, &dispatch_context_, [this] { recording_action_->trigger(); });
+      return true;
+    }
     hotkey_.set_timestamped_handler([this](std::uint64_t pressed) {
-      QTimer::singleShot(0, &dispatch_context_, [this, pressed] {
-        if (!capture_released_at_ || pressed > *capture_released_at_) start_capture();
+      const auto at = hotkey_time(pressed);
+      QTimer::singleShot(0, &dispatch_context_, [this, pressed, at] {
+        if (!capture_released_at_ || pressed > *capture_released_at_) start_capture(at);
       });
     });
     const auto registered=hotkey_.register_hotkey(settings_.global_capture_hotkey);
@@ -232,6 +329,7 @@ class WindowsApplicationShell {
       //% "Open Settings and change the capture shortcut."
       tray_->showMessage(title, qtTrId("tray.windows.change_shortcut"));
     }
+    initialize_recording();
     if(!smoke_folder_.isEmpty()) {
       if(smoke_pin()) show_settings();
       QTimer::singleShot(100,&dispatch_context_,[this] {start_capture();});
@@ -241,8 +339,8 @@ class WindowsApplicationShell {
     if(smoke_folder_.isEmpty()){
       auto update_native=update::native_installer();auto identity=update::runtime_identity(update_native->install_identity());
       updater_=std::make_unique<update::Runtime>(std::move(identity),std::move(update_native),
-        [this]{return !exit_.accepting_work()||exit_.synchronous_call_active()||!overlays_.empty()||executor_.pending()||(analyzer_&&analyzer_->has_windows())||(pinned_&&pinned_->has_windows());},
-        [this]{return exit_.shutdown_synchronously();});
+        [this]{return !exit_.accepting_work()||exit_.synchronous_call_active()||lifecycle_.active()||recording_->busy()||executor_.pending()||(analyzer_&&analyzer_->has_windows())||(pinned_&&pinned_->has_windows());},
+        [this]{return !recording_->busy() && exit_.shutdown_synchronously();});
       updater_->set_interactive_presentation_enabled(origin_==WindowsLaunchOrigin::manual);
       updater_->start();
       if(settings_window_)updater_->attach(*settings_window_);
@@ -254,7 +352,7 @@ class WindowsApplicationShell {
  private:
   UiRestartOutcome restart_application(UiLanguage language) {
     if (restart_request_ || !exit_.accepting_work() || exit_.synchronous_call_active() ||
-        lifecycle_.active() || session_ || !overlays_.empty() ||
+        recording_->busy() || lifecycle_.active() || session_ || !overlays_.empty() ||
         (capture_ && capture_->busy()) || (preparation_ && preparation_->busy()) ||
         executor_.pending() ||
         (analyzer_ && (analyzer_->has_windows() || analyzer_->has_pending_work())) ||
@@ -265,6 +363,104 @@ class WindowsApplicationShell {
     if (!exit_.shutdown_synchronously()) return UiRestartOutcome::cancelled;
     restart_request_ = std::move(request);
     return UiRestartOutcome::accepted;
+  }
+
+  void initialize_recording() {
+    recording_port_ = std::make_unique<WindowsRecordingPort>(files_, &recording_windows_);
+    recording_port_->set_display_changed_handler([this] {
+      QTimer::singleShot(0, &dispatch_context_, [weak = recording_displays_] {
+        if (const auto watch = weak.lock()) watch->changed();
+      });
+    });
+    recording_ = std::make_unique<RecordingOverlay>(*recording_port_, save_feedback_,
+        [this](const RecordingFailure& failure) {
+          if (!diagnostics_->detailed_logging())
+            record_diagnostic_failure(diagnostics_.get(), "recording", failure.error);
+          tray_->showMessage(QStringLiteral("SeriousShot"), recording_failure_message(failure),
+                             QSystemTrayIcon::Warning);
+        }, &activation_, RecordingHotkeyClockSample::now, &recording_windows_);
+    recording_->set_diagnostics(diagnostics_.get());
+    recording_->set_range_confirmed_handler([this](RecordingRange range) {
+      SettingsPatch patch;
+      patch.recording_range = range;
+      const auto saved = store_->save(patch);
+      if (!saved) {
+        record_diagnostic_failure(diagnostics_.get(), "recording.range", saved.error());
+        tray_->showMessage(QStringLiteral("SeriousShot"),
+            qtTrId("settings.recording.save_failed").arg(QString::fromStdString(to_string(saved.error().code))),
+            QSystemTrayIcon::Warning);
+        return;
+      }
+      settings_.recording_range = range;
+      settings_.revision = saved.value().revision;
+    });
+    recording_events_ = std::make_unique<WindowsRecordingSystemEvents>(
+        [this](auto at) { recording_->interrupt(at, RecordingStopReason::interrupted); },
+        [this](auto at) {
+          if (const auto watch = recording_displays_.lock(); watch && recording_->busy())
+            recording_->update_displays(watch->current(), at);
+        });
+    if (origin_ == WindowsLaunchOrigin::recording_smoke) return;
+    recording_hotkey_.set_timestamped_handler([this](std::uint64_t tick) {
+      request_recording(hotkey_time(tick));
+    });
+    for (const auto& candidate : recording_hotkey_candidates(settings_, input_, recording_defaults)) {
+      const auto bound = recording_hotkey_.register_hotkey(candidate);
+      if (bound) {
+        active_recording_hotkey_ = bound.value().active_hotkey;
+        if (settings_.legacy_recording_panel_hotkey || settings_.legacy_recording_toggle_hotkey) {
+          SettingsPatch patch;
+          patch.recording_hotkey = active_recording_hotkey_;
+          const auto saved = store_->save(patch);
+          if (!saved) record_diagnostic_failure(diagnostics_.get(), "recording.hotkey_migration", saved.error());
+          else if (const auto current = store_->load()) settings_ = current.value();
+        }
+        break;
+      }
+      record_diagnostic_failure(diagnostics_.get(), "recording.hotkey", bound.error());
+      if (bound.error().code != ErrorCode::hotkey_conflict) break;
+    }
+    if (active_recording_hotkey_.empty())
+      tray_->showMessage(QStringLiteral("SeriousShot"), recording_shortcut_failure_message(),
+                         QSystemTrayIcon::Warning);
+    update_capture_action_text();
+  }
+
+  void request_recording(std::optional<HotkeyClock::time_point> pressed = {}) {
+    if (!accepts_new_work() || exclusion_.blocks_recording(pressed)) return;
+    auto open = [this] {
+      if (recording_->busy()) return;
+      resume_recording_selection();
+      const SessionId session{next_session_++};
+      auto watch = std::make_shared<RecordingDisplayWatch>();
+      watch->service = displays_;
+      watch->changed = [this] {
+        if (const auto active = recording_displays_.lock(); active && recording_->selecting())
+          recording_->update_displays(active->current(), RecordingClock::now());
+      };
+      recording_displays_ = watch;
+      recording_->open(watch->current(), settings_, {session, window_catalog_.get(),
+          [this, session] {
+            auto displays = std::make_shared<std::vector<WindowsDisplayInfo>>();
+            recording_screens(displays.get());
+            window_catalog_->set_displays(std::move(displays), session, settings_window_token(settings_window_));
+          }, [watch] { return watch->current(); }});
+    };
+    auto resume = [this] {
+      if (settings_over_recording_ && settings_window_) settings_window_->hide();
+      resume_recording_selection();
+    };
+    auto request = pressed ? recording_->prepare_hotkey(*pressed, open, resume)
+                           : recording_->prepare_panel_request(open, resume);
+    if (request) QTimer::singleShot(0, &dispatch_context_, [this, pressed, request = std::move(request)] {
+      if (accepts_new_work() && !exclusion_.blocks_recording(pressed)) request();
+    });
+  }
+
+  void resume_recording_selection() {
+    if (!settings_over_recording_) return;
+    settings_over_recording_ = false;
+    recording_->set_settings_active(false);
   }
 
   bool initialize_language() {
@@ -321,6 +517,13 @@ class WindowsApplicationShell {
     analyzer_->open(std::move(snapshot),std::move(completed));
   }
   void finalize_exit(int code) {
+    const auto confirmed = RecordingClock::now();
+    (void)recording_hotkey_.unregister_hotkey();
+    if (recording_) recording_->quit(confirmed, [this, code] { finish_exit(code); });
+    else finish_exit(code);
+  }
+
+  void finish_exit(int code) {
     // Keep every accepted export's coordinator, ports and runtime alive while
     // drain publishes its completion callbacks. Those callbacks cannot admit
     // new work because the exit gate is already finalizing.
@@ -338,13 +541,16 @@ class WindowsApplicationShell {
     app_.exit(code);
   }
   void update_capture_action_text() {
+    if (recording_action_)
+      recording_action_->setText(active_recording_hotkey_.empty() ? qtTrId("tray.recording")
+          : qtTrId("tray.recording_with_shortcut").arg(QString::fromStdString(active_recording_hotkey_)));
     if(capture_action_) {
       capture_action_->setText(qtTrId("tray.capture_with_shortcut")
           .arg(QString::fromStdString(settings_.global_capture_hotkey)));
     }
   }
   void show_settings() {
-    if(!exit_.accepting_work() || settings_open_queued_) return;
+    if(origin_ == WindowsLaunchOrigin::recording_smoke || !exit_.accepting_work() || settings_open_queued_) return;
     settings_open_queued_=true;
     // All entry points, including tray double-click, must finish menu/input
     // dispatch before restoring the window. Match the Mac shell's ordering.
@@ -364,16 +570,30 @@ class WindowsApplicationShell {
       if (smoke_folder_.isEmpty()) settings_window_->set_restart_requester(
           [this](UiLanguage language) { return restart_application(language); });
       settings_window_->set_login_startup_port(&login_startup_);
+      settings_window_->set_hidden_handler([this] {
+        if (exit_.accepting_work()) resume_recording_selection();
+      });
+      settings_window_->set_recording_hotkey(recording_hotkey_, recording_defaults,
+          active_recording_hotkey_, [this](const std::string& active) {
+            active_recording_hotkey_ = active;
+            update_capture_action_text();
+          });
       settings_window_->set_applied([this](const SettingsSnapshot& settings){
         const bool enable_detail=!settings_.detailed_logging && settings.detailed_logging;
         settings_=settings;
+        recording_->apply_settings(settings_);
         if(capture_) capture_->set_capture_options(windows_capture_options_from_settings(settings_));
         diagnostics_->set_detailed_logging(settings_.detailed_logging);
+        recording_->set_diagnostics(diagnostics_.get());
         if(enable_detail){capture_->diagnostic_snapshot();preparation_->diagnostic_snapshot();}
         update_capture_action_text();
       });
     }
     if(updater_)updater_->attach(*settings_window_);
+    if (recording_->busy()) {
+      settings_over_recording_ = true;
+      recording_->set_settings_active(true);
+    }
     settings_window_->reload_and_show();
   }
   void report(const Error& error, bool log = true, bool capture_failure = false) {
@@ -389,8 +609,8 @@ class WindowsApplicationShell {
     tray_->showMessage(title, message, QSystemTrayIcon::Critical);
     if(!smoke_folder_.isEmpty()) QTimer::singleShot(0,&dispatch_context_,[this]{shutdown(1);});
   }
-  void start_capture() {
-    if(!accepts_new_work())return;
+  void start_capture(std::optional<HotkeyClock::time_point> pressed = {}) {
+    if (!accepts_new_work() || exclusion_.blocks_capture(pressed)) return;
     if(lifecycle_.active() || capture_->busy() || preparation_->busy()) {
       tray_->showMessage(QStringLiteral("SeriousShot"),capture_busy_message(lifecycle_.phase(),!lifecycle_.active() && (capture_->busy() || preparation_->busy())),QSystemTrayIcon::Information);return;
     }
@@ -441,7 +661,7 @@ class WindowsApplicationShell {
         for(auto& overlay:overlays_) if(overlay.host && overlay.display!=id) overlay.host->set_interaction_locked(true);
       });
       host->set_export_requested([this](UiCommand command,ExportSnapshot snapshot,QtOverlayHost::ExportCompleted completed,QWidget *source) {
-        return submit_export(command,std::move(snapshot),[this,completed=std::move(completed)](auto result) mutable {
+        return submit_export(command,std::move(snapshot),exclusion_.track_screenshot_export([this,completed=std::move(completed)](auto result) mutable {
           if(!result) report(result.error(),false); // Shared completion already logged it.
           else if(const auto* file=std::get_if<FileReceipt>(&result.value().destination)) {
             std::cout<<"exported="<<file->exact_path<<" bytes="<<file->bytes_written<<'\n';
@@ -451,7 +671,7 @@ class WindowsApplicationShell {
             smoke_completed();
           }
           completed(std::move(result));
-        },source);
+        }),source);
       },settings_);
       host->set_analysis_requested([this](auto snapshot,auto completed) {
         open_analysis(std::move(snapshot),std::move(completed));
@@ -609,6 +829,7 @@ class WindowsApplicationShell {
     if(expected.value==0) expected=lifecycle_.id();
     if(!lifecycle_.finish(expected)) return;
     capture_released_at_ = GetTickCount64();
+    exclusion_.screenshot_released();
     if(preparation_)preparation_->cancel(expected);
     if(session_) session_->cancel(expected,OperationId{1});
     for(auto& overlay:overlays_) if(overlay.host) {overlay.host->hide();overlay.host->deleteLater();}
@@ -678,6 +899,20 @@ class WindowsApplicationShell {
   std::shared_ptr<WindowsCapturePort> capture_;
   std::shared_ptr<MultiDisplayPreviewPresenterPort> preview_;
   std::shared_ptr<CaptureSession> session_;
+  QAction* recording_action_{};
+  WindowsGlobalHotkeyPort recording_hotkey_;
+  std::string active_recording_hotkey_;
+  bool settings_over_recording_{};
+  WindowsRecordingWindows recording_windows_;
+  std::weak_ptr<RecordingDisplayWatch> recording_displays_;
+  std::unique_ptr<WindowsRecordingPort> recording_port_;
+  std::unique_ptr<RecordingOverlay> recording_;
+  std::unique_ptr<WindowsRecordingSystemEvents> recording_events_;
+  QtCaptureRecordingExclusion exclusion_{
+      [this](auto pressed) {
+        return lifecycle_.active() || session_ || capture_->busy(pressed) || preparation_->busy(pressed);
+      },
+      [this](auto pressed) { return recording_ && recording_->busy(pressed); }};
 };
 }
 int main(int argc,char** argv) {
@@ -709,9 +944,19 @@ int main(int argc,char** argv) {
     return run_windows_capture_cli(app,command.value());
   const bool smoke_copy=argc==3 && std::string_view(argv[1])=="--smoke-copy";
   const bool smoke_sequence=argc==3 && std::string_view(argv[1])=="--smoke-sequence";
-  const bool smoke=smoke_copy || smoke_sequence || (argc==3 && std::string_view(argv[1])=="--smoke");
-  const auto smoke_folder=smoke?QFileInfo(QString::fromUtf8(argv[2])).absoluteFilePath():QString{};
-  if(smoke && (!QDir().mkpath(smoke_folder) || QFileInfo::exists(smoke_folder+QStringLiteral("/settings.ini")))) return 2;
+  const bool recording_smoke = launch.value().origin == WindowsLaunchOrigin::recording_smoke;
+  const bool smoke=recording_smoke || smoke_copy || smoke_sequence || (argc==3 && std::string_view(argv[1])=="--smoke");
+  QString smoke_folder;
+  if (recording_smoke) {
+    if (!launch.value().create_recording_smoke_folder()) {
+      std::cerr << "--smoke-recording requires a new directory under an existing parent\n";
+      return 2;
+    }
+    smoke_folder = launch.value().recording_smoke_folder;
+  } else if (smoke) {
+    smoke_folder = QFileInfo(QString::fromUtf8(argv[2])).absoluteFilePath();
+    if (!QDir().mkpath(smoke_folder) || QFileInfo::exists(smoke_folder+QStringLiteral("/settings.ini"))) return 2;
+  }
   const auto instance_name=update::isolated_testing(update::compiled_trust())?
       QStringLiteral("Local\\Overdrive.SeriousShot.Desktop.Testing"):
       QStringLiteral("Local\\Overdrive.SeriousShot.Desktop");

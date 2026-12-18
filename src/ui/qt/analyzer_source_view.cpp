@@ -214,7 +214,7 @@ void AnalyzerSourceView::draw_overlay(QPainter &p) {
     p.setPen(QPen(QColor("#f4f8fc"), 1.3, Qt::DashLine));
     p.drawPath(shape);
   }
-  if (picker_ && transient_visible()) {
+  if (picker_visible()) {
     const QRectF b = sample_bounds(*hover_, sample_size_);
     QRectF r(local_at(b.topLeft()), local_at(b.bottomRight()));
     p.save();
@@ -283,12 +283,21 @@ QImage AnalyzerSourceView::retained_overlay(double pixel_ratio) {
   report_mode_ = previous;
   return image;
 }
+bool AnalyzerSourceView::clear_empty_presentation_overlay() {
+  // Match draw_overlay's three sources of marks, including temporary picker
+  // suppression during report capture and multi-touch gestures.
+  if (mask_ || !pins_.empty() || picker_visible())
+    return false;
+  presentation_overlay_ = {};
+  return true;
+}
 QImage AnalyzerSourceView::presentation_overlay(double pixel_ratio) {
   const QSize size(int(std::lround(width() * pixel_ratio)),
                    int(std::lround(height() * pixel_ratio)));
   if (overlay_dirty_ || presentation_overlay_.size() != size ||
       presentation_overlay_.devicePixelRatio() != pixel_ratio) {
     presentation_overlay_ = QImage(size, QImage::Format_RGBA8888);
+    presentation_overlay_bytes_ += std::uint64_t(presentation_overlay_.sizeInBytes());
     presentation_overlay_.fill(Qt::transparent);
     presentation_overlay_.setDevicePixelRatio(pixel_ratio);
     QPainter p(&presentation_overlay_);

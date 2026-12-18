@@ -23,6 +23,8 @@ public:
   QWidget &host(int index) const;
   AnalyzerSourceView &source(int index) const;
   static QRect card_geometry(QRect anchor, QSize image, QRect available);
+  // An empty native size defers submission until the next surface event.
+  std::function<QSize(std::uintptr_t)> thumbnail_pixel_size;
   std::function<bool(int, analysis::SourceView, std::uintptr_t)> present;
   std::function<void(QWidget &)> configure_window;
 protected:

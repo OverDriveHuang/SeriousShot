@@ -157,6 +157,7 @@ enum class RecordingChromaPreference { fixed_420, prefer_444 };
 enum class RecordingFrameRate { fps_30 = 30, fps_60 = 60, fps_120 = 120 };
 enum class RecordingQuality { low, medium, high };
 enum class RecordingSdrGamut { bt709, display_p3 };
+enum class RecordingRange { sdr, hdr };
 
 struct SettingsSnapshot {
   std::uint32_t schema_version{5};
@@ -188,6 +189,7 @@ struct SettingsSnapshot {
   RecordingFrameRate recording_frame_rate{RecordingFrameRate::fps_30};
   RecordingQuality recording_quality{RecordingQuality::medium};
   RecordingSdrGamut recording_sdr_gamut{RecordingSdrGamut::bt709};
+  std::optional<RecordingRange> recording_range{};
 
   friend bool operator==(const SettingsSnapshot&, const SettingsSnapshot&) = default;
 };
@@ -215,6 +217,7 @@ struct SettingsPatch {
   std::optional<RecordingFrameRate> recording_frame_rate;
   std::optional<RecordingQuality> recording_quality;
   std::optional<RecordingSdrGamut> recording_sdr_gamut;
+  std::optional<RecordingRange> recording_range;
 };
 
 [[nodiscard]] inline bool valid_windows_scrgb_gain(const double gain) noexcept {

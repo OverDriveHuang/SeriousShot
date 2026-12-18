@@ -46,11 +46,23 @@ RecordingSession::RecordingSession(
     RecordingPort& port, StateChanged changed, Finished finished)
     : port_(port), changed_(std::move(changed)), finished_(std::move(finished)) {}
 
+RecordingSession::~RecordingSession() {
+  lifetime_.reset();
+  cancel_pending_query();
+}
+
+void RecordingSession::cancel_pending_query() {
+  if (!pending_query_) return;
+  const auto id = pending_query_->id;
+  pending_query_.reset();  // Discard even an inline completion during cancellation.
+  port_.cancel_resolve(id);
+}
+
 bool RecordingSession::open() {
   if (state_.phase != RecordingPhase::idle || quitting_) return false;
   state_.phase = RecordingPhase::selecting;
   state_.capabilities = port_.capabilities();
-  state_.audio = audio_;
+  state_.audio = audio_ = {};
   notify();
   return true;
 }
@@ -67,6 +79,11 @@ void RecordingSession::select(std::optional<RecordingSelection> selection,
   state_.selection = std::move(selection);
   format_ = format;
   state_.audio = audio_ = audio;
+  if (state_.requesting_permission && !audio.includes(*state_.requesting_permission)) {
+    // The OS prompt can outlive this selection and even a subsequent request.
+    ++permission_.value;
+    state_.requesting_permission.reset();
+  }
   if (state_.audio_permission && !audio.includes(state_.audio_permission->source))
     state_.audio_permission.reset();
   request_capability();
@@ -88,17 +105,19 @@ bool RecordingSession::request_audio_permission(RecordingAudioSource source) {
   const OperationId operation{++permission_.value};
   state_.requesting_permission = source;
   state_.audio_permission.reset();
-  ++query_.value;
-  pending_query_.reset();
+  const OperationId probe{++query_.value};
+  cancel_pending_query();
   state_.capability_query.reset();
   state_.capability_error.reset();
   state_.resolved.reset();
   const bool requested = port_.request_audio_permission(
-      source, [this, lifetime = std::weak_ptr{lifetime_}, operation, source](RecordingAudioPermission result) {
+      source, [this, lifetime = std::weak_ptr{lifetime_}, operation, source, probe,
+               started = RecordingClock::now()](RecordingAudioPermission result) {
         if (lifetime.expired() || operation != permission_ || source != state_.requesting_permission ||
             state_.phase != RecordingPhase::selecting || result.source != source) return;
         state_.requesting_permission.reset();
-        state_.audio_permission = result;
+        if (probe == query_ && result.error) diagnostics_.probe(probe, started, *result.error);
+        state_.audio_permission = std::move(result);
         request_capability();
       });
   if (operation == permission_ && state_.requesting_permission) {
@@ -115,7 +134,7 @@ bool RecordingSession::request_audio_permission(RecordingAudioSource source) {
 
 void RecordingSession::request_capability() {
   ++query_.value;
-  pending_query_.reset();
+  cancel_pending_query();
   state_.capability_query.reset();
   state_.resolved.reset();
   state_.capability_error.reset();
@@ -133,12 +152,13 @@ void RecordingSession::request_capability() {
       const RecordingQuery query{query_, *state_.selection, format_, audio_};
       pending_query_ = query;
       port_.resolve(query,
-          [this, lifetime = std::weak_ptr{lifetime_}, query](OperationId id,
-                                                            Result<ResolvedRecording, Error> result) {
+          [this, lifetime = std::weak_ptr{lifetime_}, query, started = RecordingClock::now()](
+              OperationId id, Result<ResolvedRecording, Error> result) {
             if (lifetime.expired() || state_.phase != RecordingPhase::selecting ||
                 id != query.id || pending_query_ != query) return;
             pending_query_.reset();
             if (!result) {
+              diagnostics_.probe(id, started, result.error());
               state_.capability_error = std::move(result.error());
             } else if (!matches_query(result.value(), query)) {
               state_.capability_error =
@@ -174,6 +194,7 @@ bool RecordingSession::start(std::string output_directory,
   RecordingRequest request{last_attempt_, *state_.resolved, std::move(output_directory),
                            first_frame_deadline, *state_.capability_query};
   const auto attempt = request.attempt;
+  diagnostics_.begin(request);
   notify();
   port_.start(std::move(request),
       [this, lifetime = std::weak_ptr{lifetime_}](SessionId id, RecordingEvent update) {
@@ -248,12 +269,14 @@ void RecordingSession::dispatch_stop() {
   if (startup_timeout_ && !dispatched_startup_timeout_ &&
       (!state_.stop || startup_timeout_->at < state_.stop->at)) {
     dispatched_startup_timeout_ = true;
+    diagnostics_.stop(*startup_timeout_);
     port_.stop_or_cancel(*startup_timeout_);
   }
   if (attempt != state_.attempt || finished_attempt_ || released_ ||
       !state_.stop || dispatched_stop_version_ == state_.stop->version) return;
   const auto version = state_.stop->version;
   dispatched_stop_version_ = version;
+  diagnostics_.stop(*state_.stop);
   port_.stop_or_cancel(*state_.stop);
   if (attempt == state_.attempt && state_.stop->version == version && !finished_attempt_) notify();
 }
@@ -268,7 +291,7 @@ void RecordingSession::enter_saving(RecordingClock::time_point at) {
 void RecordingSession::dismiss() {
   if (state_.phase != RecordingPhase::selecting) return;
   ++permission_.value;
-  pending_query_.reset();
+  cancel_pending_query();
   state_ = {};
   notify();
 }
@@ -309,6 +332,11 @@ void RecordingSession::event(SessionId attempt, RecordingEvent update) {
     return;
   }
   if (finished_attempt_) return;
+  if (const auto* diagnostic = std::get_if<RecordingDiagnostic>(&update)) {
+    if (!released_ && (!diagnostic->source || state_.audio.includes(*diagnostic->source)))
+      diagnostics_.observe(*diagnostic);
+    return;
+  }
 
   if (const auto* receipt = std::get_if<RecordingReceipt>(&update)) {
     const auto& mode = *state_.resolved;
@@ -325,6 +353,7 @@ void RecordingSession::event(SessionId attempt, RecordingEvent update) {
       std::holds_alternative<RecordingFailure>(update) ||
       std::holds_alternative<RecordingCancelled>(update)) {
     finished_attempt_ = true;
+    diagnostics_.finish(update);
     published_ = std::holds_alternative<RecordingReceipt>(update);
     state_.stop_cutoff_installed = false;
     enter_saving(state_.stop ? state_.stop->at : RecordingClock::now());
@@ -340,12 +369,14 @@ void RecordingSession::event(SessionId attempt, RecordingEvent update) {
     if (state_.stop && state_.stop->version == cutoff->version &&
         dispatched_stop_version_ == cutoff->version && !state_.stop_cutoff_installed) {
       state_.stop_cutoff_installed = true;
+      diagnostics_.stop(*state_.stop, true);
       notify();
     }
     return;
   }
   if (released_) return;
   if (const auto* interrupted = std::get_if<RecordingInterrupted>(&update)) {
+    diagnostics_.interrupted(*interrupted);
     if (state_.stop && (!interrupted->at || state_.stop->at <= *interrupted->at)) return;
     state_.interruption = interrupted->interruption;
     if (interrupted->at) {

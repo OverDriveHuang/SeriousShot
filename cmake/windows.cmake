@@ -102,6 +102,34 @@ if(HDRSHOT_ENABLE_QT_HOST)
       PRIVATE windowsapp CoreMessaging dwmapi dcomp d2d1)
   target_compile_definitions(hdrshot_windows_qt_pinned_screenshot PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_qt_pinned_screenshot)
+  include("${CMAKE_CURRENT_LIST_DIR}/windows_vpl.cmake")
+  add_library(hdrshot_windows_recording STATIC
+      src/platform/windows/windows_recording_port.cpp
+      src/platform/windows/windows_recording_window.cpp
+      src/platform/windows/windows_recording_video.cpp
+      src/platform/windows/windows_recording_qsv.cpp
+      src/platform/windows/windows_recording_audio.cpp
+      src/platform/windows/windows_recording_mp4.cpp
+      src/platform/qt/qt_recording_file.cpp)
+  target_link_libraries(hdrshot_windows_recording
+      PUBLIC hdrshot_recording_session hdrshot_recording_media Qt6::Widgets
+      PRIVATE hdrshot_windows_capture hdrshot_windows_icc VPL d3d11 dxgi d3dcompiler
+              windowsapp mfplat mfreadwrite mfuuid ole32 uuid)
+  target_compile_definitions(hdrshot_windows_recording PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  hdrshot_enable_warnings(hdrshot_windows_recording)
+  if(BUILD_TESTING)
+    foreach(component IN ITEMS port window video audio qsv)
+      set(test_name "hdrshot_windows_recording_${component}_tests")
+      add_executable(${test_name} tests/windows_recording_${component}_tests.cpp)
+      target_link_libraries(${test_name} PRIVATE hdrshot_windows_recording hdrshot_windows_qt_ports)
+      target_compile_definitions(${test_name} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+      hdrshot_enable_warnings(${test_name})
+      add_test(NAME ${test_name} COMMAND ${test_name})
+      set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 30)
+    endforeach()
+    target_link_libraries(hdrshot_windows_recording_audio_tests PRIVATE mfplat mfuuid ole32)
+    target_link_libraries(hdrshot_windows_recording_qsv_tests PRIVATE VPL d3d11 dxgi)
+  endif()
   add_executable(hdrshot_windows_app WIN32 tools/windows_app.cpp
       src/platform/windows/windows_capture_cli.cpp)
   add_executable(hdrshot_windows_icon_writer tools/windows_icon_writer.cpp)
@@ -120,11 +148,16 @@ if(HDRSHOT_ENABLE_QT_HOST)
   set_source_files_properties("${_hdrshot_windows_rc}" PROPERTIES OBJECT_DEPENDS "${_hdrshot_windows_icon}")
   target_sources(hdrshot_windows_app PRIVATE "${_hdrshot_windows_rc}")
   set_target_properties(hdrshot_windows_app PROPERTIES OUTPUT_NAME SeriousShot)
-  target_link_libraries(hdrshot_windows_app PRIVATE hdrshot_windows_qt_ports hdrshot_windows_d3d_export
+  target_link_libraries(hdrshot_windows_app PRIVATE hdrshot_windows_qt_ports hdrshot_windows_d3d_export hdrshot_windows_recording
       hdrshot_windows_login_startup hdrshot_windows_qt_analyzer hdrshot_windows_qt_pinned_screenshot hdrshot_headless_capture hdrshot_qt_update hdrshot_qt_capture_runtime
       hdrshot_windows_d3d_presenter hdrshot_capture_session hdrshot_interaction_controller
       hdrshot_multi_display_preview hdrshot_export_workflow hdrshot_ultra_hdr_codec
       hdrshot_qt_overlay_ui hdrshot_qt_settings hdrshot_qt_diagnostics hdrshot_freetype_text_rasterizer Qt6::Widgets)
+  if(MSVC)
+    # Screenshots must remain available on Windows without the Media Feature Pack.
+    target_link_libraries(hdrshot_windows_app PRIVATE delayimp)
+    target_link_options(hdrshot_windows_app PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
+  endif()
   target_compile_definitions(hdrshot_windows_app PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_app)
   add_custom_command(TARGET hdrshot_windows_app POST_BUILD
@@ -165,7 +198,8 @@ if(HDRSHOT_ENABLE_QT_HOST)
     set_tests_properties(hdrshot_windows_exit_safety_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 60 RUN_SERIAL TRUE)
     add_executable(hdrshot_windows_pinned_screenshot_tests tests/windows_pinned_screenshot_tests.cpp)
     target_link_libraries(hdrshot_windows_pinned_screenshot_tests PRIVATE
-        hdrshot_windows_qt_pinned_screenshot hdrshot_windows_d3d_export hdrshot_analysis_cpu)
+        hdrshot_windows_qt_pinned_screenshot hdrshot_windows_d3d_export hdrshot_analysis_cpu
+        hdrshot_ultra_hdr_codec)
     target_include_directories(hdrshot_windows_pinned_screenshot_tests PRIVATE tests)
     target_compile_definitions(hdrshot_windows_pinned_screenshot_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     hdrshot_enable_warnings(hdrshot_windows_pinned_screenshot_tests)

@@ -26,8 +26,15 @@ struct NativeAudioPacket {
   std::vector<float> interleaved;
 };
 
-std::optional<NativeAudioPacket> read_system_audio(CMSampleBufferRef sample);
-std::optional<NativeAudioPacket> read_microphone_audio(AVAudioPCMBuffer* buffer, AVAudioTime* timestamp);
+// Only fixed operation names and measured quantities cross the input callback.
+struct AudioIssue {
+  const char* reason{"packet_unreadable"};
+  std::optional<std::int64_t> observed{}, expected{}, limit{}, native_code{};
+};
+
+std::optional<NativeAudioPacket> read_system_audio(CMSampleBufferRef sample, AudioIssue* issue = nullptr);
+std::optional<NativeAudioPacket> read_microphone_audio(AVAudioPCMBuffer* buffer, AVAudioTime* timestamp,
+                                                       AudioIssue* issue = nullptr);
 
 // Adjacent observed anchors describe each native packet on the shared host clock.
 class RecordingAudioClock {
@@ -35,6 +42,7 @@ class RecordingAudioClock {
   struct Update {
     std::optional<recording_media::PcmBlock> block;
     bool discontinuity{};
+    AudioIssue issue{};
   };
 
   Update observe(NativeAudioPacket packet);
@@ -61,8 +69,10 @@ class RecordingPcmSpool {
   [[nodiscard]] recording_media::FrameIndex frames() const { return written_; }
 
  private:
+  friend struct RecordingPcmSpoolTestAccess;
   std::FILE* file_{};
   std::vector<unsigned> channels_;
+  bool rebuild_mix_{};
   recording_media::FrameIndex written_{};
   recording_media::FrameIndex read_{};
 };

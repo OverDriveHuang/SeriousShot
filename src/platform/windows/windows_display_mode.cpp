@@ -21,27 +21,50 @@ WindowsModeChoice windows_choose_display_mode(const WindowsModeEvidence& evidenc
   return choice;
 }
 
+DisplayDynamicRange windows_recording_range(const std::uint32_t detected_mode) {
+  switch (detected_mode) {
+    case 0:
+    case 1: return DisplayDynamicRange::sdr;
+    case 2: return DisplayDynamicRange::hdr;
+    default: return DisplayDynamicRange::unknown;
+  }
+}
+
 WindowsTargetMatch windows_match_target(const std::uint32_t adapter_low,
     const std::int32_t adapter_high, const std::string& gdi_source_name,
     const std::vector<WindowsTargetPath>& paths) {
   WindowsTargetMatch match{};
-  bool found = false;
-  std::uint32_t found_target = 0;
   for (std::size_t i = 0; i < paths.size(); ++i) {
     const auto& path = paths[i];
     if (path.adapter_low != adapter_low || path.adapter_high != adapter_high ||
         path.gdi_source_name != gdi_source_name) continue;
-    if (!found) {
-      found = true;
-      found_target = path.target_id;
+    if (match.status == WindowsTargetMatchStatus::missing) {
       match.status = WindowsTargetMatchStatus::exact;
       match.index = i;
-    } else if (path.target_id != found_target) {
+    } else if (path.target_id != paths[match.index].target_id ||
+               path.target_adapter_low != paths[match.index].target_adapter_low ||
+               path.target_adapter_high != paths[match.index].target_adapter_high) {
       match.status = WindowsTargetMatchStatus::ambiguous;
       return match;
     }
   }
   return match;
+}
+
+WindowsTargetMatch windows_match_recording_target(const std::string& name,
+    const std::vector<WindowsTargetPath>& paths) {
+  if (name.empty()) return {};
+  const WindowsTargetPath* source = nullptr;
+  for (const auto& path : paths) {
+    if (path.gdi_source_name.empty()) return {};
+    if (path.gdi_source_name != name) continue;
+    if (source && (source->adapter_low != path.adapter_low ||
+        source->adapter_high != path.adapter_high || source->source_id != path.source_id))
+      return {WindowsTargetMatchStatus::ambiguous};
+    source = &path;
+  }
+  if (!source) return {};
+  return windows_match_target(source->adapter_low, source->adapter_high, name, paths);
 }
 
 WindowsCaptureCapabilityPlan windows_plan_capture_capabilities(

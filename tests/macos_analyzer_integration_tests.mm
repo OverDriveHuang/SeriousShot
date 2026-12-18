@@ -302,6 +302,18 @@ void production_controller_window_export_and_close() {
   window->resize(1280, 720);
   window->set_close_confirmation([] { return false; });
   HDRSHOT_CHECK(!controller.close_windows() && window && window->isVisible());
+  // Wait for the production presenter to bind the base image. A zero byte
+  // count alone could also mean the first frame was never dispatched.
+  auto *source = window->source_widget();
+  HDRSHOT_CHECK(spin([&] {
+    NSView *native = (__bridge NSView *)(void *)source->presentation_widget()->internalWinId();
+    for (CALayer *layer in native.layer.sublayers)
+      if ([layer isKindOfClass:CAMetalLayer.class] &&
+          [layer.name isEqualToString:@"hdrshot.analysis.source"])
+        return true;
+    return false;
+  }));
+  HDRSHOT_CHECK(source->presentation_overlay_bytes() == 0);
   auto *save = window->findChild<QToolButton *>("analyzerSave");
   auto action_named = [save](const QString &name) -> QAction * {
     for (auto *action : save->menu()->actions())
@@ -339,6 +351,10 @@ void production_controller_window_export_and_close() {
   const auto report_rect = exports.back().selection.desktop_rect;
   check_png(report_file.value(), {report_rect.width, report_rect.height}, true);
   write_artifact(report_file.value(), "native_window_report");
+  HDRSHOT_CHECK(source->presentation_overlay_bytes() == 0);
+  source->set_pins({{1, {90, 56}, 1}});
+  HDRSHOT_CHECK(spin([&] { return source->presentation_overlay_bytes() > 0; }));
+  source->set_pins({});
   window->findChild<QComboBox *>("analyzerReferenceWhite")->setCurrentIndex(1);
   window->set_close_confirmation([&] {
     bool rejected = false;
@@ -368,6 +384,8 @@ void gpu_completion_recovery_is_current_and_acknowledged() {
   window.set_close_confirmation([] {return true;});
   window.resize(1280,720);
   window.set_present_handler([&](auto view,auto surface) {
+    // Callers that did not opt in still receive a full transparent image.
+    HDRSHOT_CHECK(view.operation_overlay && view.operation_overlay->size == view.target_size);
     auto submitted=presenter.present(prepared.value().input,view,surface);
     HDRSHOT_CHECK(submitted.has_value());
   });

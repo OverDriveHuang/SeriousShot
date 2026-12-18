@@ -1670,6 +1670,10 @@ Details: %1</source>
             <source>No H.265 hardware encoder is available on this computer.</source>
             <translation>本机没有可用的 H.265 硬编码器。</translation>
         </message>
+        <message id="recording.intel_unavailable">
+            <source>Intel hardware H.265 encoding is unavailable for this display. Check the Intel graphics driver or select another display.</source>
+            <translation>当前屏幕无法使用 Intel H.265 硬件编码。请检查 Intel 显卡驱动或选择其他屏幕。</translation>
+        </message>
         <message id="recording.format_unavailable">
             <source>The selected recording format is unavailable.</source>
             <translation>当前录制规格不可用。</translation>
@@ -1717,8 +1721,8 @@ Details: %1</source>
             <translation>高</translation>
         </message>
         <message id="recording.starting">
-            <source>Waiting for the first frame…</source>
-            <translation>正在等待第一帧…</translation>
+            <source>Waiting</source>
+            <translation>等待中</translation>
         </message>
         <message id="recording.chroma_fallback">
             <source>4:4:4 unavailable for this recording</source>

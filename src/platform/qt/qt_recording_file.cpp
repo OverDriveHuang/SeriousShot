@@ -8,8 +8,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <QDebug>
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <QDebug>
 #include <cerrno>
 #include <cstdio>
 #else
@@ -37,6 +39,17 @@ Result<QString, Error> QtRecordingFile::prepare(
 QString QtRecordingFile::prepare_trimmed_path() {
   return pending_->filePath(QStringLiteral("trimmed-%1.mp4").arg(++trim_sequence_));
 }
+
+#if defined(_WIN32) || defined(__APPLE__)
+void QtRecordingFile::discard_trimmed(const QString& path) {
+  if (!pending_ || !pending_->isValid() || !pending_->autoRemove() || !trim_sequence_ ||
+      path != pending_->filePath(QStringLiteral("trimmed-%1.mp4").arg(trim_sequence_)))
+    return;
+  QFile movie(path);
+  if (!movie.remove())
+    qWarning() << "QtRecordingFile: deferred obsolete movie cleanup" << movie.error();
+}
+#endif
 
 std::string QtRecordingFile::retain(const QString& verified_path) {
   QDir directory(pending_->path());

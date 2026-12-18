@@ -12,6 +12,8 @@
 
 namespace hdrshot {
 
+enum class EmptyOverlayPolicy { transparent_image, omit };
+
 struct AnalyzerSourceTransform {
   bool fit{true};
   double scale{1.};
@@ -59,6 +61,11 @@ public:
   void set_report_mode(bool active);
   [[nodiscard]] QImage retained_overlay(double pixel_ratio);
   [[nodiscard]] QImage presentation_overlay(double pixel_ratio);
+  // True only when no marks need drawing. Drops the previous raster if so.
+  [[nodiscard]] bool clear_empty_presentation_overlay();
+  [[nodiscard]] std::uint64_t presentation_overlay_bytes() const {
+    return presentation_overlay_bytes_;
+  }
   // Explicit test injection. Production uses presentation_surface(), never this
   // SDR bitmap for measurement, HDR display, or final report composition.
   void set_fixture_image(QImage image);
@@ -82,6 +89,7 @@ protected:
   void wheelEvent(QWheelEvent *) override;
 
 private:
+  [[nodiscard]] bool picker_visible() const { return picker_ && transient_visible(); }
   void draw_overlay(QPainter &);
   void update_hover(QPointF local);
   void finish_gesture(QPointF local, bool cancel);
@@ -100,6 +108,7 @@ private:
   std::vector<AnalyzerSourcePin> pins_;
   QImage fixture_image_;
   QImage presentation_overlay_;
+  std::uint64_t presentation_overlay_bytes_{};
   bool overlay_dirty_{true};
   bool native_presentation_{};
   std::optional<QPointF> hover_;

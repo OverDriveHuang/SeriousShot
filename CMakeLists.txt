@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
       "Minimum supported macOS version")
 endif()
 
-project(HDRShot VERSION 0.2.5 LANGUAGES CXX)
+project(HDRShot VERSION 0.2.7 LANGUAGES CXX)
 set(HDRSHOT_UPDATE_TEST_VERSION "" CACHE STRING "Isolated update POC version; requires testing build")
 if(HDRSHOT_UPDATE_TEST_VERSION)
   if(NOT HDRSHOT_UPDATE_TESTING OR NOT HDRSHOT_UPDATE_TEST_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -1655,6 +1655,7 @@ if(WIN32)
     # The offscreen plugin cannot discover Windows fonts by itself. Without
     # these real glyphs, visual fixtures measure missing-glyph rectangles.
     set_property(TEST hdrshot_analyzer_ui_tests hdrshot_analyzer_scope_regression_tests
+      hdrshot_settings_window_tests hdrshot_settings_window_english_tests hdrshot_recording_overlay_tests
       APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
   endif()
 endif()

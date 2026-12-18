@@ -190,7 +190,10 @@ void OverlayEditorWidget::clear_window_candidate() {
 void OverlayEditorWidget::interrupt_pointer_gesture() {
   pending_annotation_move_.reset();
   brush_builder_.cancel();
-  brush_active_ = false;
+  if (brush_active_) {
+    brush_active_ = false;
+    update_history_controls();
+  }
   brush_preview_scheduled_ = false;
   pending_brush_points_.clear();
   pending_reuse_.reset();
@@ -357,15 +360,8 @@ void OverlayEditorWidget::build_controls() {
     button->setToolTip(label);
     button->setAccessibleName(label);
     button->setFixedSize(toolbar_style::button_size, toolbar_style::button_size);
-    connect(button, &QToolButton::clicked, this, [this, command] {
-      if (command == UiCommand::undo) {
-        apply_document_command(UndoAnnotation{});
-      } else if (command == UiCommand::redo) {
-        apply_document_command(RedoAnnotation{});
-      } else {
-        request_action(command);
-      }
-    });
+    connect(button, &QToolButton::clicked, this,
+            [this, command] { request_action(command); });
     toolbar_layout_->addWidget(button);
   };
   //% "Undo"
@@ -605,6 +601,19 @@ bool OverlayEditorWidget::apply_document_command(const AnnotationCommand& comman
 }
 
 void OverlayEditorWidget::request_action(const UiCommand command) {
+  if (command == UiCommand::undo || command == UiCommand::redo) {
+    const auto& snapshot = document_.snapshot();
+    if (command == UiCommand::undo && snapshot.undo_available)
+      apply_document_command(UndoAnnotation{});
+    else if (command == UiCommand::redo && snapshot.redo_available)
+      apply_document_command(RedoAnnotation{});
+    else if (dragging_annotation_ || dragging_annotation_transform_) {
+      // A history shortcut still cancels the in-progress preview on an empty stack.
+      interrupt_pointer_gesture();
+      layout_annotation_controls();
+    }
+    return;
+  }
   if (command == UiCommand::cancel_capture)
     interrupt_pointer_gesture();
   else if (!finish_pending_pointer_edit())
@@ -669,7 +678,15 @@ bool OverlayEditorWidget::apply_selection_candidate(SelectionSnapshot candidate)
   return true;
 }
 
+void OverlayEditorWidget::update_history_controls() {
+  // Both history actions also cancel an uncommitted brush stroke.
+  const auto& snapshot = document_.snapshot();
+  toolbar_->findChild<QToolButton*>("actionUndo")->setEnabled(brush_active_ || snapshot.undo_available);
+  toolbar_->findChild<QToolButton*>("actionRedo")->setEnabled(brush_active_ || snapshot.redo_available);
+}
+
 void OverlayEditorWidget::update_property_controls() {
+  update_history_controls();
   const AnnotationObject* selected_object = nullptr;
   if (document_.snapshot().selected_object_id.has_value()) {
     const auto id = *document_.snapshot().selected_object_id;
@@ -1362,13 +1379,7 @@ void OverlayEditorWidget::keyPressEvent(QKeyEvent* event) {
     QWidget::keyPressEvent(event);
     return;
   }
-  if (*command == UiCommand::undo) {
-    apply_document_command(UndoAnnotation{});
-  } else if (*command == UiCommand::redo) {
-    apply_document_command(RedoAnnotation{});
-  } else {
-    request_action(*command);
-  }
+  request_action(*command);
   event->accept();
 }
 
@@ -2166,6 +2177,7 @@ bool OverlayEditorWidget::begin_brush_stroke(QPointF point) {
   if (!result)
     return false;
   brush_active_ = true;
+  update_history_controls();
   dragging_annotation_ = true;
   last_brush_point_ = first;
   pending_brush_points_.clear();
@@ -2215,6 +2227,7 @@ bool OverlayEditorWidget::finish_brush_stroke(StrokePoint final) {
     return false;
   ++next_object_id_.value;
   brush_active_ = false;
+  update_history_controls();
   dragging_annotation_ = false;
   brush_preview_scheduled_ = false;
   brush_builder_.cancel();

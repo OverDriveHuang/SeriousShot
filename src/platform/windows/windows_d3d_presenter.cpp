@@ -4,7 +4,7 @@
 #include "platform/windows/windows_analysis_shader_math.hpp"
 #include <atomic>
 #include "application/clean_content_cache.hpp"
-#include "domain/annotation/annotation_compositing.hpp"
+#include "platform/windows/windows_annotation_upload.hpp"
 #include "ports/diagnostics_port.hpp"
 #include <algorithm>
 #include <cmath>
@@ -25,7 +25,7 @@ Texture2D<float4> card_ui:register(t3);
 cbuffer Params:register(b0) {
   uint width; uint height; float white_scale; float outside_factor;
   int4 selection;
-  float ui_white; int border_width; int2 padding;
+  float ui_white; int border_width; uint has_annotations; int padding;
   int4 magnifier_rect; int4 magnifier_source;
 };
 struct Vertex { float4 pos:SV_Position; float2 uv:TEXCOORD; };
@@ -36,7 +36,8 @@ Vertex vs(uint id:SV_VertexID) {
 float4 ps(Vertex v):SV_Target {
   uint2 xy=min(uint2(v.uv*float2(width,height)),uint2(width-1,height-1));
   float3 p3=pixels.Load(int3(xy,0)).rgb;
-  uint clean_index=clean_indices[xy.y*width+xy.x];
+  uint clean_index=0;
+  [branch] if (has_annotations != 0) clean_index=clean_indices[xy.y*width+xy.x];
   if(clean_index>0) p3=clean_colors[clean_index-1].rgb;
   bool inside=selection.z>0 && selection.w>0 && int(xy.x)>=selection.x && int(xy.y)>=selection.y &&
       int(xy.x)<selection.x+selection.z && int(xy.y)<selection.y+selection.w;
@@ -114,12 +115,13 @@ struct WindowsD3DPreviewPresenter::Impl {
   winrt::com_ptr<ID3D11Buffer> clean_index_buffer, clean_color_buffer;
   winrt::com_ptr<ID3D11ShaderResourceView> clean_index_view, clean_color_view;
   std::shared_ptr<const CleanContentSnapshot> loaded_clean_content;
+  bool loaded_annotations{};
   FrameId loaded_frame{};
   LinearSourceRef loaded_source;
   FrozenDesktopRef loaded_desktop;
   struct Counters {
     std::atomic<std::uint64_t> source_texture_uploads{}, clean_content_uploads{},
-        background_draws{}, background_presents{}, card_draws{}, card_presents{}, card_ui_uploads{};
+        background_draws{}, background_presents{}, card_draws{}, card_presents{}, card_ui_uploads{}, clean_index_bytes{};
   } resource_counters;
   HWND card_hwnd{};
   struct CardSurface {
@@ -480,20 +482,20 @@ struct WindowsD3DPreviewPresenter::Impl {
       auto prepared_source=prepare_source(model.frozen_desktop,*segment);
       if(!prepared_source) return Result<PresentReceipt,Error>::failure(prepared_source.error());
       if (loaded_clean_content != model.clean_content || !clean_index_view || !clean_color_view) {
-        const auto count = static_cast<std::size_t>(segment->size_px.width) * segment->size_px.height;
         AnnotationGpuUpload upload;
+        bool has_annotations=false;
         if (model.clean_content && !model.clean_content->owned.empty()) {
           auto plan = model.clean_content->roi_plan(
               {0,0,segment->size_px.width,segment->size_px.height}, model.annotation_document.revision);
           if (!plan) return Result<PresentReceipt,Error>::failure(plan.error());
           auto cpu = materialize_annotation_plan(plan.value());
           if (!cpu) return Result<PresentReceipt,Error>::failure(cpu.error());
-          auto prepared = prepare_annotation_gpu_upload(cpu.value());
+          has_annotations=!cpu.value().annotation_owned_spans.empty();
+          auto prepared = prepare_windows_annotation_upload(cpu.value());
           if (!prepared) return Result<PresentReceipt,Error>::failure(prepared.error());
           upload = std::move(prepared.value());
         } else {
-          upload.indices.assign(count, 0U);
-          upload.samples.push_back({0,0,0,0});
+          upload = windows_empty_annotation_upload();
         }
         clean_index_view = nullptr; clean_color_view = nullptr;
         clean_index_buffer = gpu.buffer(static_cast<UINT>(upload.indices.size()*sizeof(UINT)),
@@ -502,15 +504,17 @@ struct WindowsD3DPreviewPresenter::Impl {
             D3D11_BIND_SHADER_RESOURCE, sizeof(std::array<float,4>), upload.samples.data());
         clean_index_view = gpu.srv(clean_index_buffer);
         clean_color_view = gpu.srv(clean_color_buffer);
+        resource_counters.clean_index_bytes+=upload.indices.size()*sizeof(UINT);
+        loaded_annotations=has_annotations;
         loaded_clean_content = model.clean_content;
         ++resource_counters.clean_content_uploads;
       }
       const auto rect=preview_selection_rect(model);
-      struct Params { UINT width,height;float white_scale,outside;int selection[4];float ui_white;int border;int padding[2]; int magnifier_rect[4]; int magnifier_source[4]; };
+      struct Params { UINT width,height;float white_scale,outside;int selection[4];float ui_white;int border;UINT has_annotations;int padding; int magnifier_rect[4]; int magnifier_source[4]; };
       const Params params{static_cast<UINT>(segment->size_px.width),static_cast<UINT>(segment->size_px.height),
           display_transform->white_scale(),model.overlay_style.outside_linear_dim_factor,
           {rect.x,rect.y,rect.width,rect.height},display.advanced_color_mode==2?model.overlay_style.ui_white_edr:1.0F,
-          model.overlay_style.selection_border_width_px,{},
+          model.overlay_style.selection_border_width_px,loaded_annotations?1U:0U,0,
           {model.magnifier.viewport.x,model.magnifier.viewport.y,model.magnifier.viewport.width,model.magnifier.viewport.height},
           {model.magnifier.center.x,model.magnifier.center.y,model.magnifier.zoom,model.magnifier.visible?1:0}};
       const auto constants=gpu.buffer(sizeof(params),D3D11_BIND_CONSTANT_BUFFER,0,&params);
@@ -549,7 +553,7 @@ WindowsPreviewResourceCounters WindowsD3DPreviewPresenter::resource_counters() c
   const auto& c=impl_->resource_counters;
   return {c.source_texture_uploads.load(),c.clean_content_uploads.load(),
       c.background_draws.load(),c.background_presents.load(),c.card_draws.load(),
-      c.card_presents.load(),c.card_ui_uploads.load()};
+      c.card_presents.load(),c.card_ui_uploads.load(),c.clean_index_bytes.load()};
 }
 Result<std::vector<std::uint16_t>,Error> WindowsD3DPreviewPresenter::render_offscreen(const PresentPreviewRequest& request) {
   const std::scoped_lock lock(impl_->drawing);

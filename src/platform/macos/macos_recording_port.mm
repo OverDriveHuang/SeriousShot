@@ -10,10 +10,10 @@
 #import <Metal/Metal.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
-#import <os/log.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -37,18 +37,40 @@ constexpr auto source_lag = 750ms;
 constexpr auto heartbeat = 20ms;
 constexpr auto resume_snapshot_delay = 120ms;
 constexpr auto resume_timeout = 1500ms;
-constexpr auto source_watchdog = 2s;
 constexpr auto writer_watchdog = 8s;
 constexpr std::array audio_sources{recording_media::Source::system, recording_media::Source::microphone};
 using MediaTime = recording_media::Time;
+using Source = recording_media::Source;
+using SourceState = recording_media::SourceState;
+using GapReason = recording_media::GapReason;
+using DiagnosticKind = RecordingDiagnostic::Kind;
+constexpr recording_media::QueueLimits audio_limits{384000 * 3, 3072};
+constexpr auto max_audio_details = 64U;
 
-Error recording_error(ErrorCode code, const char* reason, std::string detail = {}) {
+Error recording_error(ErrorCode code, const char* reason, std::string detail = {},
+                      std::source_location origin = std::source_location::current()) {
   return {code, "MacRecording", Retryability::after_user_action,
-          {{"reason", reason}, {"detail", std::move(detail)}}};
+          {{"reason", reason}, {"detail", std::move(detail)}}, origin};
 }
 
-std::string native_error(NSError* error) {
-  return error ? error.localizedDescription.UTF8String : "";
+Error recording_error(ErrorCode code, const char* reason, NSError* error,
+                      std::source_location origin = std::source_location::current()) {
+  auto problem = recording_error(code, reason, error ? error.localizedDescription.UTF8String : "", origin);
+  if (error) {
+    problem.safe_context["nativeCode"] = std::to_string(error.code);
+    problem.safe_context["nativeDomain"] = error.domain.UTF8String;
+  }
+  return problem;
+}
+
+Error recording_error(ErrorCode code, const char* reason, OSStatus status,
+                      std::source_location origin = std::source_location::current()) {
+  auto problem = recording_error(code, reason, std::to_string(status), origin);
+  if (status) {
+    problem.safe_context["nativeCode"] = std::to_string(status);
+    problem.safe_context["nativeDomain"] = "OSStatus";
+  }
+  return problem;
 }
 
 SCWindow* owned_window(SCShareableContent* content, std::uint32_t number) {
@@ -235,14 +257,14 @@ ResolveResult resolve_mode(RecordingQuery query) {
     mode.chroma = RecordingChroma::yuv444;
     const auto status = test(mode);
     if (!status) return ResolveResult::success(mode);
-    mode.fallback = recording_error(ErrorCode::unsupported_encoding, "chroma_444", std::to_string(status));
+    mode.fallback = recording_error(ErrorCode::unsupported_encoding, "chroma_444", status);
     mode.chroma = RecordingChroma::yuv420;
   }
   const auto status = test(mode);
   if (!status) return ResolveResult::success(mode);
   return ResolveResult::failure(recording_error(ErrorCode::unsupported_encoding,
       has_hardware_hevc() ? "current_format" : "hardware_hevc_unavailable",
-      std::to_string(status)));
+      status));
 }
 
 std::optional<Error> open_with_chroma_fallback(ResolvedRecording& mode,
@@ -553,6 +575,35 @@ struct CaptureCallbackGate {
   std::weak_ptr<Capture> capture;
 };
 
+// One Capture owns one attempt. A callback gate belongs to just one native
+// stream. Replacement at startup detaches that gate and retires its whole FIFO.
+struct AudioInput {
+  struct Entry {
+    RecordingClock::time_point at{RecordingClock::now()};
+    std::uint64_t sequence{};
+    std::uint64_t count{1};
+    std::unique_ptr<std::remove_pointer_t<CMSampleBufferRef>, decltype(&CFRelease)> sample{nullptr, CFRelease};
+    std::optional<NativeAudioPacket> packet{};
+    AudioIssue issue{};
+  };
+
+  // Protected by Capture::mutex. A full queue has at most one extra loss
+  // marker at the tail, followed only by an irreversible input closure.
+  std::deque<Entry> queue;
+  std::uint64_t sequence{};
+  bool transferring{};
+  bool closed{};
+
+  // Media thread only. A pending block still owns its ingress slot.
+  RecordingAudioClock clock;
+  std::optional<recording_media::PcmBlock> pending;
+  std::optional<MediaTime> begin, last_end;
+  RecordingClock::time_point pending_at{}, received{}, last_level{}, last_event{};
+  std::uint64_t rejected{};
+  bool faulted{};
+  bool had_fault{};
+};
+
 struct Capture : std::enable_shared_from_this<Capture> {
   Capture(RecordingRequest request, RecordingPort::EventHandler events, FileStorePort& files,
           WindowLookup windows = {})
@@ -639,11 +690,28 @@ struct Capture : std::enable_shared_from_this<Capture> {
   }
 
   void failed(Error problem) {
-    const auto at = RecordingClock::now();
     std::lock_guard lock(mutex);
-    if (!failure) failure = std::move(problem);
-    remember_stop({request.attempt, RecordingStopReason::interrupted, at});
+    fail_locked(std::move(problem), RecordingClock::now());
     condition.notify_one();
+  }
+
+  // Publish the primary failure before stopCapture or writer cleanup can
+  // report a secondary failure. Never change an earlier, genuine user cut.
+  void fail_locked(Error problem, RecordingClock::time_point at) {
+    if (failure) return;
+    const bool installed = remember_stop({request.attempt, RecordingStopReason::interrupted, at});
+    failure = std::move(problem);
+    RecordingDiagnostic fact{.kind = DiagnosticKind::fatal, .at = at, .error_code = failure->code};
+    if (installed) fact.cutoff = at;
+    const auto& context = failure->safe_context;
+    if (auto why = context.find("reason"); why != context.end()) fact.reason = why->second;
+    if (auto code = context.find("nativeCode"); code != context.end()) {
+      const auto* end = code->second.data() + code->second.size();
+      std::int64_t value{};
+      auto parsed = std::from_chars(code->second.data(), end, value);
+      if (parsed.ec == std::errc{} && parsed.ptr == end) fact.native_code = value;
+    }
+    post(std::move(fact));
   }
 
   // Requires mutex. Keep the genuine stop even when an earlier provisional
@@ -692,41 +760,118 @@ struct Capture : std::enable_shared_from_this<Capture> {
     return host_snapshot + (time - media_time(host_pts).value_or(time));
   }
 
-  void stage_system_audio(CMSampleBufferRef sample) {
-    std::lock_guard lock(mutex);
-    if (!audio_ingress) return;
-    if (system_packets.size() >= max_audio_packets) {
-      if (!audio_problem) audio_problem = std::pair{recording_media::Source::system, "recording_audio_queue"};
-    } else if (sample) {
-      CFRetain(sample);
-      system_packets.push_back(sample);
-    }
-    condition.notify_one();
-  }
+  AudioInput& input(Source source) { return audio_inputs[static_cast<std::size_t>(source)]; }
 
-  void stage_microphone_audio(std::optional<NativeAudioPacket> packet) {
+  void stage_audio(Source source, AudioInput::Entry entry) {
     std::lock_guard lock(mutex);
-    if (!audio_ingress) return;
-    if (!packet || microphone_packets.size() >= max_audio_packets) {
-      if (!audio_problem) audio_problem = std::pair{recording_media::Source::microphone,
-          packet ? "recording_audio_queue" : "recording_audio_continuity"};
+    auto& lane = input(source);
+    if (!audio_ingress || lane.closed || !request.resolved.audio.includes(public_audio_source(source))) return;
+    entry.sequence = ++lane.sequence;
+    const auto occupied = lane.queue.size() + lane.transferring;
+    if (occupied >= max_audio_packets) {
+      if (occupied > max_audio_packets) {
+        ++lane.queue.back().count;
+        return;
+      }
+      AudioInput::Entry rejected{entry.at, entry.sequence};
+      rejected.issue = entry.packet || entry.sample
+          ? AudioIssue{.reason = "ingress_full", .observed = occupied, .limit = max_audio_packets}
+          : entry.issue;
+      lane.queue.push_back(std::move(rejected));
     } else {
-      microphone_packets.push_back(std::move(*packet));
+      lane.queue.push_back(std::move(entry));
     }
     condition.notify_one();
   }
 
-  void microphone_changed() {
+  void stage_system_audio(CMSampleBufferRef sample) {
+    AudioInput::Entry entry;
+    if (sample) {
+      CFRetain(sample);
+      entry.sample.reset(sample);
+    }
+    stage_audio(Source::system, std::move(entry));
+  }
+
+  void stage_microphone_audio(std::optional<NativeAudioPacket> packet, AudioIssue issue = {}) {
+    AudioInput::Entry entry;
+    entry.packet = std::move(packet);
+    entry.issue = issue;
+    stage_audio(Source::microphone, std::move(entry));
+  }
+
+  void microphone_changed(bool permission_denied = false) {
     std::lock_guard lock(mutex);
-    if (!audio_ingress || audio_problem) return;
-    audio_problem = std::pair{recording_media::Source::microphone, "microphone_input"};
+    auto& lane = input(Source::microphone);
+    if (!audio_ingress || lane.closed || !request.resolved.audio.microphone) return;
+    lane.closed = true;
+    auto& end = lane.queue.emplace_back();
+    end.sequence = ++lane.sequence;
+    end.issue.reason = permission_denied ? "microphone_permission_denied" : "microphone_input";
+    // Serialize loss of the microphone with first-frame admission, including
+    // the interval while VideoToolbox is accepting the first candidate.
+    if (!first_accepted)
+      fail_locked(recording_error(permission_denied ? ErrorCode::permission_denied : ErrorCode::capture_failed,
+                                  end.issue.reason), end.at);
     condition.notify_one();
   }
 
-  void audio_interrupted(recording_media::Source source, const char* reason, MediaTime at,
-                         ErrorCode code = ErrorCode::capture_failed) {
-    if (audio) audio->set_state(request.attempt.value, source, recording_media::SourceState::interrupted);
-    interrupt_at({public_audio_source(source), recording_error(code, reason)}, at);
+  // Called only by the media worker. Logging toggles never mutate the clocks,
+  // ingress queues, fault state or actual PCM.
+  bool sync_audio_logging(RecordingClock::time_point at) {
+    if (!request.diagnostic_since) return true;
+    const auto since = RecordingClock::time_point{RecordingClock::duration{request.diagnostic_since->load()}};
+    if (since != log_since) {
+      log_since = since;
+      audio_details = 0;
+      omitted_details = 0;
+      for (auto& ranges : committed_gaps) ranges.clear();
+      for (auto& lane : audio_inputs) {
+        lane.had_fault = false;
+        lane.rejected = 0;
+      }
+    }
+    return at >= since;
+  }
+
+  void audio_detail(RecordingDiagnostic detail, bool first = false) {
+    if (detail.at < log_since) return;
+    if (audio_details < max_audio_details || first) {
+      ++audio_details;
+      post(std::move(detail));
+    } else {
+      ++omitted_details;
+      last_omission = detail.at;
+    }
+  }
+
+  void mark_source_fault(Source source, const AudioIssue& issue, RecordingClock::time_point at,
+                         std::uint64_t lost = 0) {
+    auto& lane = input(source);
+    const bool logging = sync_audio_logging(at);
+    if (logging) lane.rejected += lost;
+    const std::string_view reason{issue.reason};
+    const bool denied = reason == "microphone_permission_denied";
+    const bool disconnected = reason == "microphone_input";
+    const auto state = denied ? SourceState::unauthorized :
+                       disconnected ? SourceState::disconnected : SourceState::interrupted;
+    if (lane.faulted && state == SourceState::interrupted && (!logging || lane.had_fault)) return;
+    lane.faulted = true;
+    lane.last_event = at;
+    audio->set_state(request.attempt.value, source, state);
+    audio_detail({.kind = DiagnosticKind::fault, .source = public_audio_source(source),
+        .reason = issue.reason, .at = at, .observed = issue.observed, .expected = issue.expected,
+        .limit = issue.limit, .native_code = issue.native_code, .count = lost}, !lane.had_fault);
+    if (logging) lane.had_fault = true;
+    if (!timeline.origin()) {
+      const auto category = denied || disconnected ? issue.reason :
+          reason == "ingress_full" ? "recording_audio_queue" : "recording_audio_continuity";
+      interrupt_at({public_audio_source(source), recording_error(
+          denied ? ErrorCode::permission_denied : ErrorCode::capture_failed, category)},
+          media_time(source_time(at)).value_or(0ns));
+      return;
+    }
+    report_levels(RecordingClock::now(), source);
   }
 
   void interrupt_at(RecordingInterruption event, MediaTime at) {
@@ -786,80 +931,161 @@ struct Capture : std::enable_shared_from_this<Capture> {
     return true;
   }
 
-  void accept_audio(recording_media::Source source, std::optional<NativeAudioPacket> packet) {
-    if (stalled_audio_prefix) return;
-    const auto index = static_cast<std::size_t>(source);
-    auto& clock = audio_clocks[index];
-    const auto now = media_time(source_time(RecordingClock::now())).value_or(0ns);
-    const auto at = clock.last_anchor();
-    if (!packet || packet->start > now + source_lag) {
-      os_log_error(OS_LOG_DEFAULT, "recording_audio_continuity source=%{public}zu stage=%{public}s "
-          "lead_ns=%{public}lld rate=%{public}u channels=%{public}u", index,
-          packet ? "future_clock" : "packet_unreadable",
-          static_cast<long long>(packet ? (packet->start - now).count() : 0),
-          packet ? packet->sample_rate : 0, packet ? packet->channels : 0);
-      audio_interrupted(source, "recording_audio_continuity", at.value_or(now));
-      return;
+  void accept_audio(Source source, AudioInput::Entry entry, std::optional<MediaTime> stop) {
+    auto& lane = input(source);
+    const auto now = media_time(source_time(entry.at)).value_or(0ns);
+    const auto anchor = lane.clock.last_anchor();
+    // At most one anchor on the far side of the cut can prove a leading
+    // packet. No later samples may occupy the shared PCM queue.
+    if (stop && anchor && *anchor >= *stop) return;
+    if (entry.sample) entry.packet = read_system_audio(entry.sample.get(), &entry.issue);
+    const auto reject = [&](AudioIssue issue) {
+      lane.clock = {};
+      mark_source_fault(source, issue, entry.at, entry.count);
+    };
+    if (!entry.packet) return reject(entry.issue);
+    const auto start = entry.packet->start;
+    if (stop && !anchor && start >= *stop) return;
+    if (start < 0ns) return reject({"packet_time"});
+    if (start > now + source_lag)
+      return reject({.reason = "future_clock", .observed = (start - now).count(),
+                     .limit = MediaTime{source_lag}.count()});
+    if (lane.last_end && start <= *lane.last_end)
+      return reject({"clock_regression", (start - *lane.last_end).count()});
+    if (entry.packet->channels != (source == Source::system ? 2U : 1U)) return reject({"packet_format"});
+
+    auto update = lane.clock.observe(std::move(*entry.packet));
+    if (update.discontinuity) {
+      // observe retains a trustworthy new anchor on a forward clock step.
+      mark_source_fault(source, update.issue, entry.at, 1);
+    } else if (update.block) {
+      lane.pending = std::move(*update.block);
+      lane.pending_at = entry.at;
     }
-    const auto start = packet->start;
-    const auto rate = packet->sample_rate;
-    const auto channels = packet->channels;
-    const auto values = packet->interleaved.size();
-    auto result = clock.observe(std::move(*packet));
-    if (result.discontinuity) {
-      os_log_error(OS_LOG_DEFAULT, "recording_audio_continuity source=%{public}zu stage=anchor "
-          "delta_ns=%{public}lld rate=%{public}u channels=%{public}u values=%{public}zu",
-          index, static_cast<long long>((start - at.value_or(start)).count()), rate, channels, values);
-      audio_interrupted(source, "recording_audio_continuity", at.value_or(now));
-      return;
-    }
-    if (!result.block) return;
-    const auto interval = result.block->source_time;
-    const auto pushed = audio->push(request.attempt.value, source, timeline, std::move(*result.block));
-    using recording_media::PushResult;
-    if (pushed != PushResult::accepted && pushed != PushResult::discarded) {
-      if (pushed == PushResult::full && audio_batch_started &&
-          RecordingClock::now() - *audio_batch_started >= source_lag) {
-        stop_for_audio_writer_stall();
-        return;
-      }
-      audio_interrupted(source, pushed == PushResult::full ? "recording_audio_queue" : "recording_audio_continuity",
-          interval.begin);
-      return;
-    }
-    if (!source_begins[index]) {
-      source_begins[index] = interval.begin;
-      std::lock_guard lock(mutex);
-      startup_audio_mask |= 1U << index;
-    }
-    audio->settle(request.attempt.value, source, interval.end);
   }
 
-  void drain_audio_ingress() {
-    std::deque<CMSampleBufferRef> system;
-    std::deque<NativeAudioPacket> microphone;
-    std::optional<std::pair<recording_media::Source, const char*>> problem;
+  bool transfer_audio(Source source, std::optional<MediaTime> stop) {
+    auto& lane = input(source);
+    if (lane.pending) {
+      const auto interval = lane.pending->source_time;
+      using recording_media::PushResult;
+      bool has_native_sample = false;
+      const auto result = stop && interval.begin >= *stop ? PushResult::discarded :
+          audio->push_recovering(request.attempt.value, source, timeline,
+                                 std::move(*lane.pending), &has_native_sample);
+      if (result == PushResult::full) {
+        if (!timeline.origin()) {
+          mark_source_fault(source, {"ingress_full"}, lane.pending_at, 1);
+        } else {
+          return false;
+        }
+      } else if (result == PushResult::accepted) {
+        if (!lane.begin) lane.begin = interval.begin;
+        if (has_native_sample) lane.received = lane.pending_at;
+        lane.last_end = interval.end;
+        if (lane.faulted && has_native_sample) {
+          lane.faulted = false;
+          sync_audio_logging(lane.received);
+          lane.last_event = lane.received;
+          audio->set_state(request.attempt.value, source, SourceState::available);
+          audio->refresh_levels(timeline);
+          audio_detail({.kind = DiagnosticKind::recovered, .source = public_audio_source(source),
+                        .reason = "source_resumed", .at = lane.received});
+          report_levels(RecordingClock::now(), source);
+        }
+      } else if (result == PushResult::discarded) {
+        if (sync_audio_logging(lane.pending_at)) ++lane.rejected;
+      } else {
+        lane.clock = {};
+        mark_source_fault(source, {"pcm_rejected"}, lane.pending_at, 1);
+      }
+      lane.pending.reset();
+    }
+    std::lock_guard lock(mutex);
+    lane.transferring = false;
+    return true;
+  }
+
+  // Offer the finite snapshot that precedes this turn's expiry watermark.
+  // Later callbacks must not indefinitely delay settlement on either lane.
+  void drain_audio_ingress(std::optional<MediaTime> stop) {
+    if (!audio || stalled_audio_prefix) return;
+    std::array<std::size_t, 2> remaining{};
     {
       std::lock_guard lock(mutex);
-      system.swap(system_packets);
-      microphone.swap(microphone_packets);
-      problem = std::exchange(audio_problem, std::nullopt);
+      for (std::size_t i = 0; i < remaining.size(); ++i)
+        remaining[i] = audio_inputs[i].queue.size() + audio_inputs[i].transferring;
     }
-    if (!audio) {
-      for (auto sample : system) CFRelease(sample);
-      return;
+    while (remaining[0] || remaining[1]) {
+      for (auto source : audio_sources) {
+        auto& left = remaining[static_cast<std::size_t>(source)];
+        if (!left) continue;
+        auto& lane = input(source);
+        if (!lane.pending) {
+          AudioInput::Entry entry;
+          {
+            std::lock_guard lock(mutex);
+            entry = std::move(lane.queue.front());
+            lane.queue.pop_front();
+            lane.transferring = true;
+          }
+          @autoreleasepool { accept_audio(source, std::move(entry), stop); }
+        }
+        // A blocked packet stays at the head for the next turn after pull.
+        if (transfer_audio(source, stop)) --left;
+        else left = 0;
+      }
     }
-    for (auto sample : system) {
-      @autoreleasepool { accept_audio(recording_media::Source::system, read_system_audio(sample)); }
-      CFRelease(sample);
+  }
+
+  // Requires mutex. Wake immediately for arrivals after the snapshot.
+  bool audio_backlog() const {
+    return std::ranges::any_of(audio_inputs, [](const auto& lane) {
+      return !lane.queue.empty() && !lane.transferring;
+    });
+  }
+
+  void advance_audio(MediaTime through, MediaTime expired, GapReason reason) {
+    for (auto source : audio_sources) {
+      if (!request.resolved.audio.includes(public_audio_source(source))) continue;
+      auto& lane = input(source);
+      // A received packet blocked on PCM capacity is not missing, even when
+      // the writer took longer than the normal late-arrival allowance.
+      const auto limit = lane.pending ? std::min(expired, lane.pending->source_time.begin) : expired;
+      const bool gap = audio->advance_gaps(request.attempt.value, source, timeline, through, limit, reason);
+      // A delayed settlement of a historical gap must not undo recovery.
+      if (gap && !lane.faulted && (!lane.last_end || *lane.last_end <= limit)) {
+        const auto at = RecordingClock::now();
+        const auto wait = std::chrono::duration_cast<MediaTime>(at - lane.received);
+        const char* cause = reason == GapReason::capacity ? "gap_capacity" :
+                            reason == GapReason::final ? "gap_final" : "source_timeout";
+        mark_source_fault(source, {.reason = cause, .observed = wait.count(),
+                          .limit = MediaTime{source_lag}.count()}, at);
+      }
     }
-    for (auto& packet : microphone) accept_audio(recording_media::Source::microphone, std::move(packet));
-    if (problem) {
-      const auto [source, reason] = *problem;
-      const auto through = audio_clocks[static_cast<std::size_t>(source)].last_anchor();
-      audio_interrupted(source, reason, through.value_or(media_time(
-          source_time(RecordingClock::now())).value_or(0ns)));
+  }
+
+  MediaTime audio_through(MediaTime now, std::optional<MediaTime> stop) {
+    auto through = stop ? std::min(*stop, now) : now - resume_snapshot_delay;
+    if (resume_command) through = std::min(through, *media_time(source_time(resume_command->at)));
+    if (stop && !resume_frame && !resume_command) timeline.stop(*stop);
+    return through;
+  }
+
+  bool service_audio(MediaTime through, MediaTime now, bool finishing = false, bool waiting_for_tail = false) {
+    // Do not expire pending ingress on shutdown. Only when an actual
+    // capacity limit is hit may an older hole need to be settled first.
+    const auto expired = finishing || waiting_for_tail || timeline.cutoff() ? MediaTime::min() :
+        std::min(through, now - source_lag);
+    advance_audio(through, expired, GapReason::expired);
+    for (auto source : audio_sources) {
+      auto& lane = input(source);
+      if (!lane.pending) continue;
+      const auto frames = lane.pending->interleaved.size() / (source == Source::system ? 2U : 1U);
+      if (auto release = audio->release_through(source, frames); release && *release > expired)
+        advance_audio(through, std::min(*release, through), GapReason::capacity);
     }
+    return feed_audio(through, finishing);
   }
 
   void log_startup_video_rejection(Pending frame, const char* stage,
@@ -870,48 +1096,98 @@ struct Capture : std::enable_shared_from_this<Capture> {
     const auto relative = CMTimeConvertScale(CMTimeSubtract(frame.source, host_pts),
                                               1000000000, kCMTimeRoundingMethod_Default);
     const auto observed = std::chrono::duration_cast<std::chrono::nanoseconds>(observed_at - host_snapshot);
-    os_log_error(OS_LOG_DEFAULT,
-        "recording_first_sync stage=%{public}s snapshot=%{public}d source_valid=%{public}d "
-        "source_scale=%{public}d source_epoch=%{public}lld host_epoch=%{public}lld "
-        "source_from_start_ns=%{public}lld observed_from_start_ns=%{public}lld",
-        stage, frame.snapshot, CMTIME_IS_NUMERIC(relative), frame.source.timescale,
-        static_cast<long long>(frame.source.epoch), static_cast<long long>(host_pts.epoch),
-        static_cast<long long>(relative.value), static_cast<long long>(observed.count()));
+    post(RecordingDiagnostic{.kind = DiagnosticKind::fault, .reason = stage, .at = observed_at,
+        .observed = CMTIME_IS_NUMERIC(relative) ? std::optional{relative.value} : std::nullopt,
+        .expected = observed.count(), .count = frame.snapshot ? 1U : 0U});
   }
 
-  void first_sync_failed(const char* stage, std::string detail = {},
+  void first_sync_failed(const char* stage, std::optional<std::int64_t> native_code = {},
+                         std::optional<std::int64_t> drift = {},
                          ErrorCode code = ErrorCode::capture_failed) {
-    os_log_error(OS_LOG_DEFAULT, "recording_first_sync stage=%{public}s detail=%{public}s",
-                 stage, detail.c_str());
-    failed(recording_error(code, "recording_first_sync", std::string(stage) + ": " + detail));
+    post(RecordingDiagnostic{.kind = DiagnosticKind::fault, .reason = stage,
+                              .observed = drift, .native_code = native_code});
+    auto problem = recording_error(code, "recording_first_sync", std::string(stage));
+    if (native_code) problem.safe_context["nativeCode"] = std::to_string(*native_code);
+    failed(std::move(problem));
   }
 
   bool audio_ready_for_start(MediaTime start) const {
     for (auto source : audio_sources) {
       if (!request.resolved.audio.includes(public_audio_source(source))) continue;
-      const auto begin = source_begins[static_cast<std::size_t>(source)];
+      const auto begin = audio_inputs[static_cast<std::size_t>(source)].begin;
       if (!begin || *begin > start) return false;
     }
     return true;
   }
 
-  void report_levels(RecordingClock::time_point now) {
-    if (!audio || !timeline.recording() || now < next_level) return;
+  void report_levels(RecordingClock::time_point now, std::optional<Source> changed = {}) {
+    if (!audio || !timeline.recording() || (!changed && now < next_level)) return;
     {
       std::lock_guard lock(mutex);
       if (boundary) return;
     }
-    next_level = now + 100ms;
+    if (!changed) next_level = now + 100ms;
     audio->refresh_levels(timeline);
     for (auto source : audio_sources) {
+      if (changed && *changed != source) continue;
       if (!request.resolved.audio.includes(public_audio_source(source))) continue;
       const auto level = audio->level(source);
-      if (level.state == recording_media::SourceState::waiting) continue;
-      post(RecordingAudioLevel{public_audio_source(source),
-          level.state == recording_media::SourceState::available ? RecordingAudioStatus::available
-                                                                 : RecordingAudioStatus::unavailable,
-          std::clamp(level.peak, 0.0F, 1.0F), now});
+      if (level.state == SourceState::waiting) continue;
+      auto& lane = input(source);
+      const auto status = level.state == SourceState::available ? RecordingAudioStatus::available :
+          level.state == SourceState::unauthorized ? RecordingAudioStatus::permission_denied :
+                                                   RecordingAudioStatus::unavailable;
+      lane.last_level = std::max(now, lane.last_level + RecordingClock::duration{1});
+      post(RecordingAudioLevel{public_audio_source(source), status,
+          status == RecordingAudioStatus::available ? std::clamp(level.peak, 0.0F, 1.0F) : 0.0F,
+          lane.last_level});
     }
+  }
+
+  // Only fully submitted, all-track batches count. Retain bounded ranges
+  // until the latest stop/rebuild decision has fixed the playable prefix.
+  void note_gaps(const recording_media::Batch& batch) {
+    if (batch.gaps.empty() || !sync_audio_logging(RecordingClock::now())) return;
+    const auto first_visible = log_since > host_snapshot
+        ? audio->target_frames(timeline, media_time(source_time(log_since)).value_or(0ns)) : 0;
+    for (const auto& gap : batch.gaps) {
+      if (gap.end_frame <= first_visible) continue;
+      const auto first = std::max(first_visible, gap.first_frame);
+      auto& ranges = committed_gaps[static_cast<std::size_t>(gap.source)];
+      const auto cause = gap.reason == GapReason::expired ? "gap_expired" :
+                         gap.reason == GapReason::capacity ? "gap_capacity" : "gap_final";
+      if (!ranges.empty() && ranges.back().reason == cause && ranges.back().end_frame == first) {
+        ranges.back().end_frame = gap.end_frame;
+      } else if (ranges.size() < max_audio_details / 2) {
+        ranges.push_back({.kind = DiagnosticKind::gap, .source = public_audio_source(gap.source),
+            .reason = cause, .first_frame = first, .end_frame = gap.end_frame});
+      } else {
+        ++omitted_details;
+        last_omission = RecordingClock::now();
+      }
+    }
+  }
+
+  void flush_audio_diagnostics(recording_media::FrameIndex frames) {
+    if (!sync_audio_logging(RecordingClock::now())) return;
+    if (diagnostics_flushed) return;
+    diagnostics_flushed = true;
+    for (auto source : audio_sources) {
+      const auto& lane = input(source);
+      for (auto detail : committed_gaps[static_cast<std::size_t>(source)]) {
+        if (*detail.first_frame >= frames) break;
+        detail.end_frame = std::min(frames, *detail.end_frame);
+        audio_detail(std::move(detail));
+      }
+      if (lane.had_fault || lane.rejected) {
+        post(RecordingDiagnostic{.kind = DiagnosticKind::summary, .source = public_audio_source(source),
+            .reason = lane.faulted ? "source_unavailable" : "source_available",
+            .at = lane.had_fault ? lane.last_event : lane.received, .count = lane.rejected});
+      }
+    }
+    if (omitted_details)
+      post(RecordingDiagnostic{.kind = DiagnosticKind::summary, .reason = "diagnostics_omitted",
+                                .at = last_omission, .count = omitted_details});
   }
 
   bool feed_audio(MediaTime through, bool finishing = false) {
@@ -922,8 +1198,12 @@ struct Capture : std::enable_shared_from_this<Capture> {
         if (audio_batch) audio_batch_started = RecordingClock::now();
       }
       if (!audio_batch) {
-        if (auto missing = audio->missing_sample())
-          audio_interrupted(missing->source, "recording_audio_continuity", missing->source_time);
+        if (auto missing = audio->missing_sample()) {
+          post(RecordingDiagnostic{.kind = DiagnosticKind::fault, .source = public_audio_source(missing->source),
+                                   .reason = "recording_audio_continuity"});
+          failed(recording_error(ErrorCode::capture_failed, "recording_audio_continuity"));
+          return false;
+        }
         return true;
       }
       const auto result = writer.offer_audio(*audio_batch);
@@ -940,11 +1220,12 @@ struct Capture : std::enable_shared_from_this<Capture> {
       }
       if (result == Writer::AudioWrite::failed || !pcm.append(*audio_batch)) {
         failed(recording_error(ErrorCode::path_not_writable, "recording_audio_finalize",
-            native_error(writer.writer.error)));
+            writer.writer.error));
         return false;
       }
       last_writer_progress = now;
       audio_committed = audio_batch->source_sample_end;
+      note_gaps(*audio_batch);
       audio_batch.reset();
       audio_batch_started.reset();
     }
@@ -979,6 +1260,14 @@ struct Capture : std::enable_shared_from_this<Capture> {
           submitted ? *submitted + 2us : *requested);
       const auto cut = std::max(*requested, committed);
       if (timeline.pause(*requested, committed)) {
+        if (audio) {
+          // The next active segment must not redisplay a pre-pause peak.
+          for (auto source : audio_sources) {
+            if (audio->level(source).state != SourceState::available) continue;
+            audio->set_state(request.attempt.value, source, SourceState::waiting);
+            audio->set_state(request.attempt.value, source, SourceState::available);
+          }
+        }
         post(RecordingPauseApplied{command.sequence, true, steady_time(cut), timeline.elapsed(cut), {}});
       } else {
         post(RecordingPauseRejected{command.sequence, recording_error(ErrorCode::capture_failed,
@@ -989,6 +1278,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
 
   void admit_first(void* token, CMTime raw, MediaTime origin, RecordingClock::time_point accepted_at) {
     std::lock_guard lock(mutex);
+    if (failure || input(Source::microphone).closed) return;
     if (!first_accepted) {
       const auto deadline = request.first_frame_deadline;
       if ((deadline && accepted_at >= *deadline) ||
@@ -1061,7 +1351,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
     CFRelease(surface);
     if (status || (information & kVTEncodeInfo_FrameDropped)) finish_submission(token);
     if (status) {
-      failed(recording_error(ErrorCode::capture_failed, "hevc_submit", std::to_string(status)));
+      failed(recording_error(ErrorCode::capture_failed, "hevc_submit", status));
       return false;
     }
     if (information & kVTEncodeInfo_FrameDropped) return true;
@@ -1099,6 +1389,8 @@ struct Capture : std::enable_shared_from_this<Capture> {
           }
           resume_command.reset();
           last_submitted = core_media_time(frame.source);
+          next_level = {};
+          if (audio) audio->refresh_levels(timeline);
           post(RecordingPauseApplied{frame.command.sequence, false, steady_time(frame.source), frame.effective,
                                      protection_generation()});
         }
@@ -1110,19 +1402,18 @@ struct Capture : std::enable_shared_from_this<Capture> {
           const auto* stage = result.status ? "vt_first_status" :
               (result.flags & kVTEncodeInfo_FrameDropped) ? "vt_first_dropped" :
               !ready ? "vt_first_not_ready" : !matches_time ? "vt_first_pts" : "vt_first_non_sync";
-          first_sync_failed(stage, "status=" + std::to_string(result.status) +
-              " flags=" + std::to_string(result.flags) + " expected_scale=" + std::to_string(expected.timescale) +
-              " actual_scale=" + std::to_string(actual.timescale) + " drift_valid=" +
-              std::to_string(CMTIME_IS_NUMERIC(drift)) + " drift_ns=" + std::to_string(drift.value));
+          first_sync_failed(stage, result.status ? std::optional{result.status} : std::nullopt,
+                            CMTIME_IS_NUMERIC(drift) ? std::optional{drift.value} : std::nullopt);
         } else if (result.status || (ready && !matches_time)) {
-          failed(recording_error(ErrorCode::capture_failed, "hevc_output", std::to_string(result.status)));
+          failed(recording_error(ErrorCode::capture_failed, "hevc_output", result.status));
         } else if (matches_time && (first || first_sync) && (!result.submission.first || first)) {
           writer.receive(result.sample);
           if (writer.failed) {
-            if (first) first_sync_failed("writer_first_append", native_error(writer.writer.error),
-                                         ErrorCode::path_not_writable);
+            if (first) first_sync_failed("writer_first_append",
+                writer.writer.error ? std::optional{writer.writer.error.code} : std::nullopt,
+                {}, ErrorCode::path_not_writable);
             else failed(recording_error(ErrorCode::path_not_writable, "writer_append",
-                                        native_error(writer.writer.error)));
+                                        writer.writer.error));
           } else {
             if (first) first_sync = writer.tail != nullptr;
             last_writer_progress = RecordingClock::now();
@@ -1135,32 +1426,32 @@ struct Capture : std::enable_shared_from_this<Capture> {
 
   void request_current_frame(const RecordingPauseCommand& command);
 
-  void check_audio_sources(MediaTime now) {
-    const auto elapsed = steady_time(now);
-    if (elapsed < next_source_check) return;
-    next_source_check = elapsed + 250ms;
+  void check_audio_sources(RecordingClock::time_point now) {
+    if (live_microphone && now >= next_source_check) {
+      next_source_check = now + 250ms;
+      if (microphone_authorization() != RecordingAudioStatus::available) microphone_changed(true);
+    }
+    if (!timeline.origin()) return;
     for (auto source : audio_sources) {
       if (!request.resolved.audio.includes(public_audio_source(source))) continue;
-      const auto anchor = audio_clocks[static_cast<std::size_t>(source)].last_anchor();
-      if (source == recording_media::Source::microphone && live_microphone &&
-          microphone_authorization() != RecordingAudioStatus::available) {
-        audio_interrupted(source, "microphone_permission_denied", anchor.value_or(now), ErrorCode::permission_denied);
-        return;
+      const auto& lane = input(source);
+      if (lane.faulted || lane.pending || now < lane.received + source_lag) continue;
+      {
+        std::lock_guard lock(mutex);
+        if (!lane.queue.empty()) continue;
       }
-      if (anchor && now - *anchor > source_watchdog) {
-        audio_interrupted(source, "recording_audio_continuity", *anchor);
-        return;
-      }
+      mark_source_fault(source, {.reason = "source_timeout",
+          .observed = std::chrono::duration_cast<MediaTime>(now - lane.received).count(),
+          .limit = MediaTime{source_lag}.count()}, now);
     }
   }
 
   template <typename Converter>
-  void process_pending(Converter& converter) {
+  void process_pending(Converter& converter, std::function<void()> release_microphone = {}) {
     std::optional<RecordingClock::time_point> drain_started;
     for (;;) {
       @autoreleasepool {
         process_encoded();
-        drain_audio_ingress();
         if (stalled_audio_prefix) return;
         service_pause_commands();
         auto now = RecordingClock::now();
@@ -1170,6 +1461,18 @@ struct Capture : std::enable_shared_from_this<Capture> {
           expire_startup(now);
           if (failure || stopped_without_frames()) return;
           stop = cutoff();
+        }
+        drain_audio_ingress(stop);
+        bool close_microphone;
+        {
+          std::lock_guard lock(mutex);
+          if (failure || stopped_without_frames()) return;
+          stop = cutoff();
+          close_microphone = input(Source::microphone).closed;
+        }
+        if (close_microphone && release_microphone) {
+          live_microphone = false;
+          std::exchange(release_microphone, {})();
         }
         if (!stop) refresh_recording_filter(now);
         const auto host_now = media_time(source_time(now)).value_or(0ns);
@@ -1200,24 +1503,9 @@ struct Capture : std::enable_shared_from_this<Capture> {
         if (audio && first_sync) {
           // While the UI can still install earlier operations, hold a short
           // mutable suffix. Late cutoffs beyond it are rebuilt from PCM.
-          const auto through = stop.value_or(resume_command
-              ? std::min(host_now - resume_snapshot_delay, *media_time(source_time(resume_command->at)))
-              : host_now - resume_snapshot_delay);
-          if (!feed_audio(through) || stalled_audio_prefix) return;
-          if (!stop) {
-            check_audio_sources(host_now);
-            const auto proof = audio->progress(timeline, through);
-            if (proof.video_through && proof.common_through &&
-                *proof.video_through - *proof.common_through > source_watchdog) {
-              for (auto source : audio_sources) {
-                const auto source_end = proof.source_through[static_cast<std::size_t>(source)];
-                if (source_end && *source_end == *proof.common_through) {
-                  audio_interrupted(source, "recording_audio_continuity", *source_end);
-                  break;
-                }
-              }
-            }
-          }
+          const auto through = audio_through(host_now, stop);
+          if (!service_audio(through, host_now, false, stop.has_value()) || stalled_audio_prefix) return;
+          if (!stop) check_audio_sources(now);
           report_levels(now);
         }
 
@@ -1262,7 +1550,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
           lock.unlock();
           const auto status = VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid);
           if (status) {
-            failed(recording_error(ErrorCode::capture_failed, "hevc_drain", std::to_string(status)));
+            failed(recording_error(ErrorCode::capture_failed, "hevc_drain", status));
             return;
           }
           lock.lock();
@@ -1270,11 +1558,16 @@ struct Capture : std::enable_shared_from_this<Capture> {
         }
         if (stop && pending.empty() && encoded_samples.empty() && !audio_batch) {
           // Let each selected source supply a packet spanning the frozen
-          // cutoff, plus the following clock anchor. No synthetic silence.
+          // cutoff, plus the following clock anchor, for up to source_lag.
           if (!audio || !first_sync || !timeline.origin()) return;
           const auto proof = audio->progress(timeline, *stop);
           if (proof.video_through == proof.common_through || now >= *drain_started + source_lag) return;
         }
+        if (audio_backlog() || (!audio_batch && std::ranges::any_of(audio_sources, [&](Source source) {
+              const auto& pending = input(source).pending;
+              return pending && !audio->release_through(source,
+                  pending->interleaved.size() / (source == Source::system ? 2U : 1U));
+            }))) continue;
         condition.wait_for(lock, heartbeat);
       }
     }
@@ -1353,8 +1646,8 @@ struct Capture : std::enable_shared_from_this<Capture> {
     const auto found = capture.in_flight.find(token);
     if (found == capture.in_flight.end()) return;
     if (capture.encoded_samples.size() >= max_encoded_samples) {
-      if (!capture.failure) capture.failure = recording_error(ErrorCode::capture_failed, "recording_media_stalled");
-      capture.remember_stop({capture.request.attempt, RecordingStopReason::interrupted, RecordingClock::now()});
+      capture.fail_locked(recording_error(ErrorCode::capture_failed, "recording_media_stalled"),
+                          RecordingClock::now());
     } else {
       if (sample) CFRetain(sample);
       capture.encoded_samples.push_back({token, found->second, status, flags, sample});
@@ -1385,12 +1678,14 @@ struct Capture : std::enable_shared_from_this<Capture> {
   bool first_sync{};
   bool audio_ingress{true};
   bool live_microphone{};
-  std::deque<CMSampleBufferRef> system_packets;
-  std::deque<NativeAudioPacket> microphone_packets;
-  std::optional<std::pair<recording_media::Source, const char*>> audio_problem;
+  dispatch_group_t retired_inputs{dispatch_group_create()};
+  std::array<AudioInput, 2> audio_inputs;
+  std::array<std::vector<RecordingDiagnostic>, 2> committed_gaps;
+  unsigned audio_details{};
+  RecordingClock::time_point log_since{};
+  std::uint64_t omitted_details{};
+  RecordingClock::time_point last_omission{};
   std::optional<RecordingInterruption> interruption;
-  std::array<RecordingAudioClock, 2> audio_clocks;
-  std::array<std::optional<MediaTime>, 2> source_begins;
   std::optional<recording_media::Audio> audio;
   RecordingPcmSpool pcm;
   recording_media::Timeline timeline;
@@ -1399,7 +1694,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
   std::optional<RecordingClock::time_point> audio_batch_started;
   std::optional<MediaTime> stalled_audio_prefix;
   RecordingClock::time_point last_writer_progress = RecordingClock::now();
-  unsigned startup_audio_mask{};
+  bool diagnostics_flushed{};
   std::optional<ResumeFrame> resume_frame;
   std::deque<RecordingPauseCommand> pause_commands;
   std::uint64_t last_pause_sequence{};
@@ -1506,7 +1801,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
     return;
   }
   auto problem = hdrshot::recording_error(hdrshot::ErrorCode::capture_failed,
-      "screen_stream_stopped", hdrshot::native_error(error));
+      "screen_stream_stopped", error);
   capture->stop({capture->request.attempt, hdrshot::RecordingStopReason::interrupted, at}, problem);
   capture->post(hdrshot::RecordingInterrupted{hdrshot::RecordingInterruption{std::nullopt, std::move(problem)}, at});
 }
@@ -1574,7 +1869,7 @@ FilterLookup Capture::make_filter() {
   }
   if (!display) {
     return FilterLookup::failure(RecordingFailure{recording_error(
-        ErrorCode::display_configuration_changed, "display_lookup", native_error(content->second)), {}});
+        ErrorCode::display_configuration_changed, "display_lookup", content->second), {}});
   }
   const auto snapshot = windows ? windows(request.attempt) : WindowSnapshot{};
   auto excluded = resolve_exclusions(content->first, snapshot, display_id, {}, &initial_windows);
@@ -1592,8 +1887,8 @@ FilterLookup Capture::make_filter() {
                                   excluded, &snapshot);
   }
   if (excluded.windows.size() < snapshot.current.size()) {
-    os_log_error(OS_LOG_DEFAULT, "SeriousShot recording initialized with %zu of %zu control windows excluded",
-                 excluded.windows.size(), snapshot.current.size());
+    post(RecordingDiagnostic{.kind = DiagnosticKind::fault, .reason = "window_exclusion",
+                             .observed = excluded.windows.size(), .expected = snapshot.current.size()});
   }
   auto* filter = display_filter(display, excluded);
   if (filter) installed_windows = std::move(excluded);
@@ -1753,8 +2048,8 @@ void Capture::request_current_frame(const RecordingPauseCommand& command) {
               capture.startup_snapshot_in_flight = false;
             }
             if (error || !sample)
-              os_log_error(OS_LOG_DEFAULT, "recording_first_sync stage=startup_snapshot_output code=%{public}ld",
-                           static_cast<long>(error.code));
+              capture.post(RecordingDiagnostic{.kind = DiagnosticKind::fault, .reason = "startup_snapshot_output",
+                  .native_code = error ? std::optional{error.code} : std::nullopt});
             capture.condition.notify_one();
           }
           if (error || !sample) return;
@@ -1766,6 +2061,7 @@ void Capture::request_current_frame(const RecordingPauseCommand& command) {
 
 class RecordingMicrophone {
  public:
+  explicit RecordingMicrophone(dispatch_group_t retired) : retired_(retired) {}
   ~RecordingMicrophone() { stop(); }
 
   std::optional<Error> start(const std::shared_ptr<Capture>& capture) {
@@ -1787,7 +2083,9 @@ class RecordingMicrophone {
       [input_ installTapOnBus:0 bufferSize:1024 format:format
                          block:^(AVAudioPCMBuffer* buffer, AVAudioTime* timestamp) {
         gate->receive([&](Capture& current) {
-          current.stage_microphone_audio(read_microphone_audio(buffer, timestamp));
+          AudioIssue issue;
+          auto packet = read_microphone_audio(buffer, timestamp, &issue);
+          current.stage_microphone_audio(std::move(packet), issue);
         });
       }];
       tapped_ = true;
@@ -1801,22 +2099,28 @@ class RecordingMicrophone {
       const auto detail = exception.reason.UTF8String;
       return recording_error(ErrorCode::capture_failed, "microphone_input", detail ? detail : "");
     }
-    return recording_error(ErrorCode::capture_failed, "microphone_input", native_error(error));
+    return recording_error(ErrorCode::capture_failed, "microphone_input", error);
   }
 
   void stop() {
     if (gate_) gate_->detach();
     gate_.reset();
-    if (listener_) [[NSNotificationCenter defaultCenter] removeObserver:listener_];
-    listener_ = nil;
-    if (tapped_) [input_ removeTapOnBus:0];
-    tapped_ = false;
-    [engine_ stop];
-    input_ = nil;
-    engine_ = nil;
+    if (!engine_) return;
+    // The retired tap cannot reach this or any subsequent Capture. A slow
+    // device teardown must not stall the remaining source or MP4 finalization.
+    id listener = std::exchange(listener_, nil);
+    auto input = std::exchange(input_, nil);
+    auto engine = std::exchange(engine_, nil);
+    const bool tapped = std::exchange(tapped_, false);
+    dispatch_group_async(retired_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      if (listener) [[NSNotificationCenter defaultCenter] removeObserver:listener];
+      if (tapped) [input removeTapOnBus:0];
+      [engine stop];
+    });
   }
 
  private:
+  dispatch_group_t retired_{};
   AVAudioEngine* engine_{};
   AVAudioInputNode* input_{};
   id listener_{};
@@ -1845,23 +2149,23 @@ RecordingEvent Capture::record() {
   if (selected_audio.system || selected_audio.microphone) {
     audio.emplace(request.attempt.value,
         recording_media::Selection{selected_audio.system, selected_audio.microphone},
-        recording_audio_rate, recording_media::QueueLimits{384000 * 3, 512});
+        recording_audio_rate, audio_limits);
     if (!pcm.open(path.value(), audio->tracks()))
       return RecordingFailure{recording_error(ErrorCode::path_not_writable, "recording_audio_finalize"), {}};
   }
   const auto layout = audio ? audio->tracks() : std::span<const recording_media::Track>{};
   if (!writer.open(file_url(path.value()), &error, layout))
-    return RecordingFailure{recording_error(ErrorCode::path_not_writable, "writer_open", native_error(error)), {}};
+    return RecordingFailure{recording_error(ErrorCode::path_not_writable, "writer_open", error), {}};
   std::unique_ptr<MetalConverter> converter;
   const auto open = [&](const ResolvedRecording& mode) -> std::optional<Error> {
     auto candidate = std::make_unique<MetalConverter>();
     NSError* setup_error = nil;
     if (!candidate->open(mode, &setup_error))
-      return recording_error(ErrorCode::capture_failed, "metal_setup", native_error(setup_error));
+      return recording_error(ErrorCode::capture_failed, "metal_setup", setup_error);
     const auto status = make_encoder(mode, &Capture::encoded, this, &encoder);
     if (status) {
       dispose_encoder(std::exchange(encoder, nullptr));
-      return recording_error(ErrorCode::unsupported_encoding, "hevc_open", std::to_string(status));
+      return recording_error(ErrorCode::unsupported_encoding, "hevc_open", status);
     }
     converter = std::move(candidate);
     return std::nullopt;
@@ -1890,20 +2194,27 @@ RecordingEvent Capture::record() {
     stream = [[SCStream alloc] initWithFilter:candidate configuration:config delegate:observer];
     NSError* stream_error = nil;
     if (![stream addStreamOutput:observer type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&stream_error])
-      return RecordingFailure{recording_error(ErrorCode::capture_failed, "stream_output", native_error(stream_error)), {}};
+      return RecordingFailure{recording_error(ErrorCode::capture_failed, "stream_output", stream_error), {}};
     if (audio_queue && ![stream addStreamOutput:observer type:SCStreamOutputTypeAudio
         sampleHandlerQueue:audio_queue error:&stream_error])
-      return RecordingFailure{recording_error(ErrorCode::capture_failed, "system_audio_input", native_error(stream_error)), {}};
+      return RecordingFailure{recording_error(ErrorCode::capture_failed, "system_audio_input", stream_error), {}};
     return std::nullopt;
   };
   const auto remove_outputs = [&] {
     [observer detach];
-    [stream removeStreamOutput:observer type:SCStreamOutputTypeScreen error:nullptr];
-    if (audio_queue) [stream removeStreamOutput:observer type:SCStreamOutputTypeAudio error:nullptr];
+    for (auto type : {SCStreamOutputTypeScreen, SCStreamOutputTypeAudio}) {
+      if (type == SCStreamOutputTypeAudio && !audio_queue) continue;
+      NSError* problem = nil;
+      if (![stream removeStreamOutput:observer type:type error:&problem])
+        post(RecordingDiagnostic{.kind = DiagnosticKind::cleanup,
+            .source = type == SCStreamOutputTypeAudio ? std::optional{RecordingAudioSource::system} : std::nullopt,
+            .reason = "stream_output_remove",
+            .native_code = problem ? std::optional{problem.code} : std::nullopt});
+    }
   };
   if (auto failure = configure_stream(filter)) return *failure;
 
-  RecordingMicrophone microphone;
+  RecordingMicrophone microphone(retired_inputs);
   if (auto stopped = stopped_before_begin()) return std::move(*stopped);
   if (selected_audio.microphone) {
     if (auto error = microphone.start(shared_from_this())) return RecordingFailure{std::move(*error), {}};
@@ -1938,13 +2249,14 @@ RecordingEvent Capture::record() {
   if (retry_without_exclusions()) {
     if (auto stopped = stopped_before_begin()) return std::move(*stopped);
     if (auto* fallback = display_filter(display, {})) {
+      post(RecordingDiagnostic{.kind = DiagnosticKind::fault, .reason = "stream_start",
+                                .native_code = (*started).code});
       remove_outputs();
       {
         std::lock_guard lock(mutex);
         for (const auto& item : pending) CFRelease(item.pixel);
         pending.clear();
-        for (auto sample : system_packets) CFRelease(sample);
-        system_packets.clear();
+        input(Source::system).queue.clear();
       }
       active_filter = fallback;
       installed_windows = {};
@@ -1956,8 +2268,11 @@ RecordingEvent Capture::record() {
     [observer acceptStartForStream:stream];
     active_stream = stream;
     protection_ready();
-    process_pending(*converter);
+    process_pending(*converter, [&] { microphone.stop(); });
     active_stream = nil;
+  } else if (started && *started) {
+    post(RecordingDiagnostic{.kind = DiagnosticKind::fatal, .reason = "stream_start",
+                              .native_code = (*started).code, .error_code = ErrorCode::capture_failed});
   }
 
   {
@@ -1970,8 +2285,17 @@ RecordingEvent Capture::record() {
   remove_outputs();
   if (started && !*started) {
     const auto stopped = dispatch_semaphore_create(0);
-    [stream stopCaptureWithCompletionHandler:^(NSError*) { dispatch_semaphore_signal(stopped); }];
-    dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+    __block NSError* stop_problem = nil;
+    [stream stopCaptureWithCompletionHandler:^(NSError* problem) {
+      stop_problem = problem;
+      dispatch_semaphore_signal(stopped);
+    }];
+    if (dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)))
+      post(RecordingDiagnostic{.kind = DiagnosticKind::cleanup, .reason = "stream_stop_timeout",
+                                .limit = MediaTime{4s}.count()});
+    else if (stop_problem)
+      post(RecordingDiagnostic{.kind = DiagnosticKind::cleanup, .reason = "stream_stop",
+                                .native_code = stop_problem.code});
   }
   stream = nil;
   observer = nil;
@@ -1979,11 +2303,12 @@ RecordingEvent Capture::record() {
   if (!started || *started) {
     if (auto stopped_attempt = stopped_before_begin()) return std::move(*stopped_attempt);
     return RecordingFailure{recording_error(ErrorCode::capture_failed, "stream_start",
-                                            started ? native_error(*started) : std::string{}), {}};
+                                            started ? *started : nil), {}};
   }
   const auto flush = VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid);
+  if (flush)
+    post(RecordingDiagnostic{.kind = DiagnosticKind::cleanup, .reason = "hevc_drain", .native_code = flush});
   process_encoded(true);
-  drain_audio_ingress();
 
   return finish_recording(path.value(), flush);
 }
@@ -1994,11 +2319,12 @@ RecordingEvent Capture::finish_recording(const QString& path, OSStatus flush,
   std::optional<MediaTime> raw_stop;
   {
     std::lock_guard lock(mutex);
+    audio_ingress = false;
     if (auto result = stopped_without_frames()) return std::move(*result);
     if (flush || writer.failed || !writer.tail || !in_flight.empty() || !encoded_samples.empty() ||
         (first_token && !first_sync) || failure)
       return RecordingFailure{failure.value_or(recording_error(
-          ErrorCode::capture_failed, "hevc_drain", std::to_string(flush))), {}};
+          ErrorCode::capture_failed, "hevc_drain", flush)), {}};
     raw_stop = cutoff();
   }
   if (!raw_stop)
@@ -2006,21 +2332,29 @@ RecordingEvent Capture::finish_recording(const QString& path, OSStatus flush,
 
   if (audio) {
     if (!stalled_audio_prefix) {
-      const auto proof = audio->progress(timeline, *raw_stop);
-      if (proof.video_through != proof.common_through && proof.common_through) {
-        for (auto source : audio_sources) {
-          if (proof.source_through[static_cast<std::size_t>(source)] != proof.common_through) continue;
-          audio_interrupted(source, "recording_audio_continuity", *proof.common_through);
-          raw_stop = std::min(*raw_stop, *proof.common_through);
-          break;
+      // Admission is closed. Drain at most two bounded FIFOs, alternating
+      // transfer and writes so a full PCM queue cannot prevent tail delivery.
+      bool drained = false;
+      for (size_t pass = 0; pass <= 2 * (max_audio_packets + 2); ++pass) {
+        {
+          std::lock_guard lock(mutex);
+          raw_stop = cutoff().value_or(*raw_stop);
         }
+        timeline.stop(*raw_stop);
+        drain_audio_ingress(raw_stop);
+        drained = std::ranges::all_of(audio_inputs, [](const auto& lane) {
+          return lane.queue.empty() && !lane.pending;
+        });
+        if (drained) {
+          advance_audio(*raw_stop, *raw_stop, GapReason::final);
+          if (!feed_audio(*raw_stop, true)) break;
+        } else if (!service_audio(*raw_stop, *raw_stop, true)) break;
+        if (drained || stalled_audio_prefix) break;
       }
-      timeline.stop(*raw_stop);
-      if (!feed_audio(*raw_stop, true)) {
-        std::lock_guard lock(mutex);
-        return RecordingFailure{failure.value_or(recording_error(ErrorCode::path_not_writable,
-            "recording_audio_finalize", native_error(writer.writer.error))), {}};
-      }
+      std::lock_guard lock(mutex);
+      if (failure) return RecordingFailure{*failure, {}};
+      if (!drained && !stalled_audio_prefix)
+        return RecordingFailure{recording_error(ErrorCode::state_inconsistent, "recording_audio_continuity"), {}};
     }
     if (stalled_audio_prefix) {
       std::lock_guard lock(mutex);
@@ -2060,9 +2394,10 @@ RecordingEvent Capture::finish_recording(const QString& path, OSStatus flush,
               : writer.finish(limit);
   if (!sealed)
     return RecordingFailure{recording_error(ErrorCode::path_not_writable,
-        audio ? "recording_audio_finalize" : "writer_finish", native_error(writer.writer.error)), {}};
+        audio ? "recording_audio_finalize" : "writer_finish", writer.writer.error), {}};
 
-  auto validated_path = path;
+  auto movie = path;
+  bool remuxed = true;
   auto duration = rebuild ? 0ns : verify(file_url(path), mode);
   for (;;) {
     MediaTime candidate{};
@@ -2077,30 +2412,35 @@ RecordingEvent Capture::finish_recording(const QString& path, OSStatus flush,
       if (candidate <= 0ns || (audio && (candidate_frames == 0 || candidate_frames > pcm.frames())))
         return RecordingFailure{recording_error(ErrorCode::capture_failed, "mp4_trim_duration"), {}};
 
+      // Source, encoding and track layout are fixed for this attempt. Decide
+      // whether the result still applies and publish under the same lock.
       if (!rebuild && candidate == finalized_end && candidate_frames == finalized_frames) {
+        if (!remuxed)
+          return RecordingFailure{recording_error(ErrorCode::capture_failed, "mp4_trim"), {}};
         if (duration <= 0ns || std::chrono::abs(duration - candidate) > 1667ns)
-          return RecordingFailure{recording_error(ErrorCode::capture_failed, "mp4_verify"), {}};
-        auto published = file.publish(validated_path);
-        if (!published) return std::move(published.error());
+          return RecordingFailure{recording_error(ErrorCode::capture_failed,
+              movie == path ? "mp4_verify" : "mp4_trim_duration"), {}};
+        flush_audio_diagnostics(finalized_frames);
+        auto published = file.publish(movie);
+        if (!published) {
+          auto retained = published.error();
+          retained.verified_duration = duration;
+          return retained;
+        }
         return RecordingReceipt{mode, duration, std::move(published.value()), interruption};
       }
     }
 
-    const auto trimmed = file.prepare_trimmed_path();
-    const auto tracks = audio ? audio->tracks() : std::span<const recording_media::Track>{};
-    const bool remuxed = remux_prefix(file_url(path), file_url(trimmed), core_media_time(candidate),
-                                      tracks, audio ? &pcm : nullptr, candidate_frames);
-    duration = remuxed ? verify(file_url(trimmed), mode) : 0ns;
-    {
-      std::lock_guard lock(mutex);
-      // A narrower cutoff can supersede this result while the MP4 is copied.
-      const auto latest = cutoff();
-      if (latest && effective_end(*latest) < candidate) continue;
-      if (!remuxed || duration <= 0ns || std::chrono::abs(duration - candidate) > 1667ns)
-        return RecordingFailure{recording_error(ErrorCode::capture_failed,
-            remuxed ? "mp4_trim_duration" : "mp4_trim"), {}};
+    // A superseded result (even a failed copy) is never a source. Drain
+    // AVFoundation temporaries before discarding it on the next iteration.
+    if (movie != path) file.discard_trimmed(movie);
+    movie = file.prepare_trimmed_path();
+    @autoreleasepool {
+      const auto tracks = audio ? audio->tracks() : std::span<const recording_media::Track>{};
+      remuxed = remux_prefix(file_url(path), file_url(movie), core_media_time(candidate),
+                             tracks, audio ? &pcm : nullptr, candidate_frames);
+      duration = remuxed ? verify(file_url(movie), mode) : 0ns;
     }
-    validated_path = trimmed;
     finalized_end = candidate;
     finalized_frames = candidate_frames;
     rebuild = false;
@@ -2115,19 +2455,20 @@ void Capture::run() {
       expire_startup(RecordingClock::now());
       if (auto stopped = stopped_without_frames()) outcome = std::move(*stopped);
     }
+    flush_audio_diagnostics(pcm.frames());
     dispose_encoder(std::exchange(encoder, nullptr));
     for (auto item : pending) CFRelease(item.pixel);
     pending.clear();
     for (auto& result : encoded_samples) if (result.sample) CFRelease(result.sample);
     encoded_samples.clear();
-    for (auto sample : system_packets) CFRelease(sample);
-    system_packets.clear();
+    for (auto& lane : audio_inputs) lane.queue.clear();
     writer.close();
     pcm.close();
     file = {};
     post(std::move(outcome));
     // Release is queued after run() returns, on the same serial GUI channel.
     drain_protection();
+    dispatch_group_wait(retired_inputs, DISPATCH_TIME_FOREVER);
   }
 }
 
