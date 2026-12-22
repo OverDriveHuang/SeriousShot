@@ -85,4 +85,38 @@ if(BUILD_TESTING)
       set_tests_properties("${_target}_english" PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
     endif()
   endforeach()
+
+  # Reading names are cached on first use. Start a separate process for each
+  # language, preserving the native test's mode, platform and skip semantics.
+  function(hdrshot_english_reading_test test_name target)
+    if(NOT TEST "${test_name}")
+      return()
+    endif()
+    add_test(NAME "${test_name}_english"
+      COMMAND "${target}" ${ARGN} --english-language-regression)
+    foreach(property IN ITEMS ENVIRONMENT TIMEOUT SKIP_RETURN_CODE RUN_SERIAL)
+      get_property(property_set TEST "${test_name}" PROPERTY "${property}" SET)
+      if(property_set)
+        get_property(value TEST "${test_name}" PROPERTY "${property}")
+        set_property(TEST "${test_name}_english" PROPERTY "${property}" "${value}")
+      endif()
+    endforeach()
+  endfunction()
+  if(WIN32)
+    foreach(_test IN ITEMS hdrshot_qt_overlay_host_tests hdrshot_analyzer_ui_tests_english)
+      if(TEST "${_test}")
+        set_property(TEST "${_test}" APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
+      endif()
+    endforeach()
+  endif()
+  hdrshot_english_reading_test(hdrshot_qt_overlay_host_tests hdrshot_qt_overlay_host_tests)
+  hdrshot_english_reading_test(hdrshot_macos_magnifier_native_raster_tests
+    hdrshot_qt_overlay_host_tests --magnifier-native-raster)
+  hdrshot_english_reading_test(hdrshot_macos_qt_overlay_window_tests hdrshot_macos_qt_overlay_window_tests)
+  hdrshot_english_reading_test(hdrshot_windows_magnifier_native_raster_tests
+    hdrshot_qt_overlay_host_tests --magnifier-native-raster)
+  hdrshot_english_reading_test(hdrshot_windows_magnifier_screen_tests
+    hdrshot_windows_overlay_session_tests --visual-readings)
+  hdrshot_english_reading_test(hdrshot_windows_card_screen_tests
+    hdrshot_windows_overlay_session_tests --visual-card-readings)
 endif()

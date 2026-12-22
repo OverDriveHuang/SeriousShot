@@ -5,6 +5,7 @@
 #include "domain/analysis/math.hpp"
 #include "ui/qt/analyzer_layout.hpp"
 #include "ui/qt/analyzer_scope_plot.hpp"
+#include "ui/qt/analyzer_reading_grid.hpp"
 #include "ui/qt/analyzer_swatch_panel.hpp"
 #include "ui/qt/source_presentation_controller.hpp"
 
@@ -67,7 +68,7 @@ protected:
     // consistently to the report's offscreen image, even with a local style.
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(QPen(isEnabled() ? QColor("#d6dbe3") : QColor("#747982"),
+    painter.setPen(QPen(isEnabled() ? QColor("#dbdbdb") : QColor("#797979"),
                         1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     const QPointF center(width() - 10., height() * .5);
     painter.drawPolyline(QPolygonF{center + QPointF(-3.5, -1.5),
@@ -82,7 +83,7 @@ QIcon icon(int kind, bool ellipse = false) {
   p.scale(2, 2);
   p.setRenderHint(QPainter::Antialiasing);
   p.setPen(
-      QPen(QColor("#e9ebef"), 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+      QPen(QColor("#ebebeb"), 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
   if (kind == 0) {
     QPolygonF shape{{4, 3}, {20, 10}, {13, 12}, {11, 20}, {4, 3}};
     p.drawPolyline(shape);
@@ -94,7 +95,7 @@ QIcon icon(int kind, bool ellipse = false) {
     p.drawLine(13, 4, 22, 13);
     p.drawLine(17, 5, 21, 1);
   } else if (kind == 2 || kind == 3) {
-    p.setPen(QPen(QColor("#e9ebef"), 1.7, Qt::DashLine));
+    p.setPen(QPen(QColor("#ebebeb"), 1.7, Qt::DashLine));
     if (ellipse)
       p.drawEllipse(QRectF(4, 4, 16, 16));
     else
@@ -317,7 +318,9 @@ AnalyzerWindow::~AnalyzerWindow() {
     source_->hover_changed = {};
     source_->mask_changed = {};
     source_->pin_requested = {};
+    source_->pin_moved = {};
     source_->gesture_changed = {};
+    source_->cancel_gesture();
   }
   for (auto *plot : {wave_, hist_, vector_})
     if (plot) {
@@ -327,10 +330,8 @@ AnalyzerWindow::~AnalyzerWindow() {
   for (auto *pane : split_)
     if (pane)
       pane->changed = {};
-  if (swatches_) {
+  if (swatches_)
     swatches_->removeSwatch = {};
-    swatches_->set_reading_formatter({});
-  }
 }
 void AnalyzerWindow::set_request_handler(
     std::function<void(analysis::Request)> h) {
@@ -357,44 +358,46 @@ void AnalyzerWindow::set_close_confirmation(std::function<bool()> h) {
 }
 
 void AnalyzerWindow::build_ui() {
+  // Apply the accent to each styled control, including dynamic checkboxes.
+  // The neutral sRGB colors preserve the previous linear BT.709 luminance.
   setStyleSheet(
-      "QWidget#analyzerWindow{background:#202124;color:#e9ebef;} "
-      "QMessageBox#analyzerCloseConfirmation{background:#202124;color:#e9ebef;} "
+      "QWidget#analyzerWindow{background:#212121;color:#ebebeb;} "
+      "QMessageBox#analyzerCloseConfirmation{background:#212121;color:#ebebeb;} "
       "QMessageBox#analyzerCloseConfirmation QPushButton:default,"
-      "QMessageBox#analyzerCloseConfirmation QPushButton:focus{border-color:#9fb4c3;} "
-      "QWidget{color:#e9ebef;font-size:12px;} "
-      "QFrame[analyzerPanel=true]{background:#292b2f;border:1px solid "
-      "#424750;border-radius:7px;} "
-      "QWidget[analyzerHeader=true]{background:#292b2f;border-bottom:1px solid "
-      "#424750;} "
-      "QToolButton,QPushButton,QComboBox,QLineEdit{background:#30343b;border:"
-      "1px solid #4b515c;border-radius:5px;padding:4px 6px;min-height:20px;} "
-      "QToolButton:hover,QPushButton:hover{background:#424750;} "
-      "QToolButton:checked{background:#405460;border-color:#9fb4c3;} "
-      "QToolButton::menu-button{width:16px;border-left:1px solid #626873;} "
+      "QMessageBox#analyzerCloseConfirmation QPushButton:focus{border-color:#b1b1b1;} "
+      "QWidget{color:#ebebeb;font-size:12px;selection-background-color:#6b6b6b;"
+      "selection-color:#ffffff;accent-color:#6b6b6b;} "
+      "QFrame[analyzerPanel=true]{background:#2b2b2b;border:1px solid "
+      "#474747;border-radius:7px;} "
+      "QWidget[analyzerHeader=true]{background:#2b2b2b;border-bottom:1px solid "
+      "#474747;} "
+      "QToolButton,QPushButton,QComboBox,QLineEdit{background:#343434;border:"
+      "1px solid #515151;border-radius:5px;padding:4px 6px;min-height:20px;} "
+      "QToolButton:hover,QPushButton:hover{background:#474747;} "
+      "QToolButton:checked{background:#515151;border-color:#b1b1b1;} "
+      "QToolButton::menu-button{width:16px;border-left:1px solid #686868;} "
       "QToolButton::menu-arrow{image:none;} "
       "QComboBox{padding-right:22px;} "
       "QComboBox::down-arrow{image:none;} "
       "QComboBox::drop-down{width:18px;border:0;} QComboBox "
-      "QAbstractItemView{background:#30343b;color:#e9ebef;selection-background-color:#526e85;"
-      "selection-color:#ffffff;outline:0;} "
+      "QAbstractItemView{background:#343434;color:#ebebeb;outline:0;} "
       "QComboBox QAbstractItemView::item{min-height:24px;padding:3px 8px;border:0;} "
       "QComboBox QAbstractItemView::item:selected,QComboBox QAbstractItemView::item:hover"
-      "{background:#526e85;color:#ffffff;} "
+      "{background:#6b6b6b;color:#ffffff;} "
       "QLabel{background:transparent;border:0;} QCheckBox{spacing:5px;} "
       "QScrollArea{border:0;background:transparent;} "
-      "QScrollBar:vertical{background:#292b2f;width:9px;} "
-      "QScrollBar::handle:vertical{background:#626873;border-radius:4px;min-"
-      "height:22px;} QMenu{background:#30343b;border:1px solid #626873;} "
-      "QMenu::item{padding:5px 20px;} QMenu::item:selected{background:#526e85;color:#ffffff;} "
-      "QFrame#analyzerReferencePopup{background:#30343b;border:1px solid "
-      "#626873;border-radius:7px;}" + analyzer_control_style::danger_qss());
+      "QScrollBar:vertical{background:#2b2b2b;width:9px;} "
+      "QScrollBar::handle:vertical{background:#686868;border-radius:4px;min-"
+      "height:22px;} QMenu{background:#343434;border:1px solid #686868;} "
+      "QMenu::item{padding:5px 20px;} QMenu::item:selected{background:#6b6b6b;color:#ffffff;} "
+      "QFrame#analyzerReferencePopup{background:#343434;border:1px solid "
+      "#686868;border-radius:7px;}" + analyzer_control_style::danger_qss());
   auto *root = new QVBoxLayout(this);
   root->setContentsMargins(12, 10, 12, 10);
   root->setSpacing(7);
   auto *top = header(this);
   auto *brand = new QLabel(
-      QStringLiteral("<b>SeriousShot</b> <span style='color:#abb1bb'>%1</span>")
+      QStringLiteral("<b>SeriousShot</b> <span style='color:#b1b1b1'>%1</span>")
           .arg(/*% "· Image Analysis" */ qtTrId("analyzer.brand_analysis")
                    .toHtmlEscaped()),
       top);
@@ -559,7 +562,7 @@ void AnalyzerWindow::build_ui() {
       separator->setObjectName("analyzerToolSeparator" + QString::number(i));
       separator->setFrameShape(QFrame::VLine);
       separator->setFixedSize(1, 22);
-      separator->setStyleSheet("background:#59616d;");
+      separator->setStyleSheet("background:#606060;");
       add(source_tools, separator);
     }
     connect(tools_[std::size_t(i)], &QToolButton::clicked, this, [this, i] {
@@ -591,6 +594,7 @@ void AnalyzerWindow::build_ui() {
           [this, sizes](int index) {
             if (syncing_ || index < 0 || index >= int(sizes.size()))
               return;
+            first_hover_revision_ = request_.revision + 1;
             sample_size_ = sizes[std::size_t(index)];
             source_->set_sample_size(sample_size_);
             set_tool(1);
@@ -648,6 +652,7 @@ void AnalyzerWindow::build_ui() {
           });
   add(source_panel_, source_tools);
   source_ = new AnalyzerSourceView(source_panel_);
+  source_->setMinimumHeight(50);
   source_->overlay_changed = [this] { present(); };
   static_cast<QVBoxLayout *>(source_panel_->layout())->addWidget(source_, 1);
   false_legend_ = new QLabel(source_panel_);
@@ -655,26 +660,27 @@ void AnalyzerWindow::build_ui() {
   false_legend_->setContentsMargins(8, 3, 8, 3);
   false_legend_->setTextFormat(Qt::RichText);
   add(source_panel_, false_legend_);
-  readout_ = new QLabel(source_panel_);
+  const auto comparison = AnalyzerReadingGrid::Layout::comparison;
+  readout_ = new AnalyzerReadingGrid(comparison, source_panel_);
   readout_->setObjectName("analyzerHoverReadout");
-  readout_->setContentsMargins(9, 4, 9, 4);
-  readout_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  // Rows are explicit and reserve their height even while hover is absent.
-  // Do not let changing numeric strings advertise different wrapped heights
-  // while a Source gesture is in progress.
-  readout_->setWordWrap(false);
-  readout_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
   add(source_panel_, readout_);
   coordinate_ = new QLabel(source_panel_);
-  coordinate_->setContentsMargins(9, 3, 9, 4);
-  coordinate_->setStyleSheet(
-      "color:#abb1bb;font-size:11px;border-top:1px solid #424750;");
-  add(source_panel_, coordinate_);
-  mask_readout_ = new QLabel(source_panel_);
+  coordinate_->setObjectName("analyzerReadingCoordinates");
+  mask_title_ = new QLabel(source_panel_);
+  mask_title_->setObjectName("analyzerMaskTitle");
+  for (auto *line : {coordinate_, mask_title_}) {
+    line->setTextFormat(Qt::PlainText);
+    line->setContentsMargins(9, 2, 9, 2);
+    line->setStyleSheet(
+        "color:#b1b1b1;font-size:11px;border-top:1px solid #474747;");
+    line->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    line->ensurePolished();
+    line->setMinimumHeight(line->fontMetrics().height() + 5);
+    line->setMaximumHeight(std::max(23, line->minimumHeight()));
+    add(source_panel_, line);
+  }
+  mask_readout_ = new AnalyzerReadingGrid(comparison, source_panel_);
   mask_readout_->setObjectName("analyzerMaskReadout");
-  mask_readout_->setWordWrap(true);
-  mask_readout_->setContentsMargins(9, 5, 9, 5);
-  mask_readout_->setStyleSheet("border-top:1px solid #424750;");
   add(source_panel_, mask_readout_);
   source_->view_changed = [this] {
     const QSignalBlocker blocker(source_zoom_);
@@ -690,10 +696,15 @@ void AnalyzerWindow::build_ui() {
                : std::nullopt;
     };
     const bool changed = pixel(hover_) != pixel(point);
+    if (!point)
+      first_hover_revision_ = request_.revision + 1;
     hover_ = point;
+    if (gesture_active_)
+      return; // Gesture start already hid the transient values.
     if (changed)
       schedule_request();
-    refresh_readouts();
+    else
+      refresh_readouts();
   };
   source_->mask_changed = [this](std::optional<AnalyzerSourceMask> mask) {
     set_mask(mask);
@@ -701,9 +712,26 @@ void AnalyzerWindow::build_ui() {
   source_->pin_requested = [this](QPointF point, int size) {
     add_swatch(point, size);
   };
+  source_->pin_moved = [this](std::uint64_t id, QPoint pixel) {
+    const auto sample = std::find_if(request_.samples.begin(), request_.samples.end(),
+                                     [id](const auto &s) { return s.id == id; });
+    if (!id || sample == request_.samples.end())
+      return;
+    sample->x = pixel.x();
+    sample->y = pixel.y();
+    refresh_swatches(false);
+    schedule_request();
+  };
   source_->gesture_changed = [this](bool active) {
     gesture_active_ = active;
-    refresh_readouts();
+    if (active)
+      first_hover_revision_ = request_.revision + 1;
+    // Requests issued during the gesture omit transient sample 0. A stationary
+    // release must restore it even if the cursor pixel hasn't changed.
+    if (!active && hover_)
+      schedule_request();
+    else
+      refresh_readouts();
     if (!active)
       update_minimum_height();
   };
@@ -788,10 +816,6 @@ void AnalyzerWindow::build_ui() {
     apply_layout();
     schedule_request();
   };
-  swatches_->set_reading_formatter(
-      [this](const analysis::Readout &readout, bool fallback) {
-        return reading_text(readout, fallback);
-      });
   static_cast<QVBoxLayout *>(swatch_panel_->layout())
       ->addWidget(swatches_, 1);
   status_ = new QLabel(this);
@@ -1148,12 +1172,15 @@ void AnalyzerWindow::schedule_request() {
       !analysis::same_statistics_request(*painted_request_, request_);
   for (auto *plot : {wave_, hist_, vector_})
     plot->set_pending(pending);
-  const bool readings_pending =
-      !result_ || result_->settings != request_.settings;
   refresh_readouts();
-  if (readings_pending_ != readings_pending) {
-    readings_pending_ = readings_pending;
-    refresh_swatches();
+  // A second space/white/blur change can arrive while still pending.
+  if (reading_settings_ != request_.settings) {
+    reading_settings_ = request_.settings;
+    for (auto *plot : {wave_, hist_, vector_})
+      plot->set_mask_enabled(request_.mask.enabled && result_ &&
+                             result_->settings == request_.settings &&
+                             painted_request_ && painted_request_->mask == request_.mask);
+    refresh_swatches(false);
   }
 }
 void AnalyzerWindow::dispatch_request() {
@@ -1252,7 +1279,6 @@ void AnalyzerWindow::accept_result(analysis::ResultRef result) {
   // A Vector refinement must not force all Waveform bitmaps to regenerate.
   const bool rebuild_density = !painted_request_;
   painted_request_ = *dispatched_request_;
-  readings_pending_ = false;
   for (auto *plot : {wave_, hist_, vector_}) {
     plot->set_mask_enabled(request_.mask.enabled);
     plot->set_result(result_, rebuild_density);
@@ -1263,21 +1289,24 @@ void AnalyzerWindow::accept_result(analysis::ResultRef result) {
   // Update existing cards on every accepted result; the panel rebuilds only
   // when sample or pair structure changes.
   if (swatches_)
-    swatches_->set_samples_and_result(request_, result_);
+    swatches_->set_samples_and_result(request_, result_, AnalyzerReadings{readings_});
   if (source_work_changed && false_color_)
     present();
   // The true data-domain extent is only known after the first statistics pass.
   // If it exceeds the visible calibration, refine from cached projections.
   if (source_work_changed || vector_domain_changed)
     schedule_refinement();
-  if (status_->property("analysisError").toBool()) {
+  if (!status_->property("error").toBool() ||
+      status_->property("analysisError").toBool())
+    restore_sample_status();
+}
+void AnalyzerWindow::restore_sample_status() {
+  if (status_->property("error").toBool()) {
     status_->setProperty("analysisError", false);
     status_->setProperty("error", false);
-    status_->setStyleSheet("color:#abb1bb;");
+    status_->setStyleSheet("color:#b1b1b1;");
   }
-  if (status_->property("error").toBool())
-    return;
-  if (result_->invalid_count) {
+  if (result_ && result_->invalid_count) {
     status_->setText(invalid_sample_text(result_->invalid_count));
     status_->show();
   } else
@@ -1298,12 +1327,7 @@ void AnalyzerWindow::show_display_error(const QString &message) {
 void AnalyzerWindow::clear_display_error() {
   if (!status_->property("displayError").toBool()) return;
   status_->setProperty("displayError", false);
-  status_->setProperty("error", false);
-  status_->setStyleSheet("color:#abb1bb;");
-  if (result_ && result_->invalid_count) {
-    status_->setText(invalid_sample_text(result_->invalid_count));
-    status_->show();
-  } else status_->hide();
+  restore_sample_status();
 }
 void AnalyzerWindow::accept_error(std::uint64_t revision,
                                   const QString &message) {
@@ -1316,10 +1340,10 @@ void AnalyzerWindow::set_export_busy(bool busy) {
   // Fast exports must not flash both buttons through their disabled palette.
   // Gate actions independently of their visual state, including menu actions.
   export_busy_ = busy;
-  if (!busy && !status_->property("displayError").toBool()) {
-    status_->setProperty("error", false);
-    status_->hide();
-  }
+  if (!busy && status_->property("error").toBool() &&
+      !status_->property("displayError").toBool() &&
+      !status_->property("analysisError").toBool())
+    restore_sample_status();
 }
 analysis::SourceView AnalyzerWindow::source_view() const {
   return presentation_->view();
@@ -1357,62 +1381,67 @@ void AnalyzerWindow::apply_layout() {
       editor.frame->raise();
   present();
 }
-QString AnalyzerWindow::reading_text(const analysis::Readout &r,
-                                     bool fallback) const {
-  if (!result_ || result_->settings != request_.settings)
-    return "—";
-  if (!r.valid_count)
-    return qtTrId("analyzer.no_valid_samples");
-  return analyzer_reading_rows(r,AnalyzerReadings{readings_},request_.settings.working_space,fallback).join('\n');
-}
 void AnalyzerWindow::refresh_readouts() {
-  const auto count=analyzer_reading_rows({},AnalyzerReadings{readings_},request_.settings.working_space).size();
-  readout_->setFixedHeight(std::max(2,int(count))*16+8);
-  const analysis::SampleResult *hover_result = nullptr;
-  if (result_)
+  const AnalyzerReadings fields{readings_};
+  const auto space = request_.settings.working_space;
+  const int rows = int(analyzer_reading_groups({}, fields, space).size());
+  const bool current = result_ && result_->settings == request_.settings &&
+                       painted_request_ && painted_request_->mask == request_.mask;
+  const bool show_hover = hover_ && !gesture_active_ && !report_mode_;
+  const analysis::SampleResult *hover = nullptr;
+  if (show_hover && current && result_->revision >= first_hover_revision_) {
+    // Keep the last compatible completion while moving. Coordinates, count
+    // and values must all come from that same sample, never the live cursor.
     for (const auto &sample : result_->samples)
-      // A completed compatible sample remains visible until its replacement
-      // arrives. Exact cursor equality blanks every frame during motion.
-      if (!sample.request.id && hover_ &&
+      if (!sample.request.id && sample.request.respect_mask &&
           sample.request.side == std::uint32_t(sample_size_)) {
-        hover_result = &sample;
+        hover = &sample;
         break;
       }
-  const bool hover_visible =
-      hover_.has_value() && !gesture_active_ && !report_mode_;
-  const bool mask_current =
-      painted_request_ && painted_request_->mask == request_.mask;
+  }
   for (auto *plot : {wave_, hist_, vector_})
     if (plot)
-      plot->set_transient_hidden(!hover_visible || !hover_result || !mask_current ||
-                                !result_ || result_->settings != request_.settings);
-  readout_->setText(hover_visible ? (hover_result && mask_current
-                                         ? reading_text(hover_result->mean)
-                                         : "—")
-                                  : QString());
-  readout_->setToolTip(readout_->text());
+      plot->set_transient_hidden(!hover);
+
+  const auto show = [&](AnalyzerReadingGrid *grid, const analysis::Readout *mean,
+                        bool active) {
+    if (!active || !rows)
+      grid->set_status(rows, {});
+    else if (!mean)
+      grid->set_status(rows, "—");
+    else if (!mean->valid_count)
+      grid->set_status(rows, qtTrId("analyzer.no_valid_samples"));
+    else
+      grid->set_groups(analyzer_reading_groups(*mean, fields, space));
+  };
+  show(readout_, hover ? &hover->mean : nullptr, show_hover);
+  readout_->setVisible(rows > 0);
   const auto size = input_.source ? input_.source->size_px() : PixelSize{};
-  coordinate_->setText(hover_visible && hover_result && mask_current
-                           ? QString("Linear P3 · EDR　 %1, %2 · %3×%3 / %4 px")
-                                 .arg(hover_result->request.x)
-                                 .arg(hover_result->request.y)
-                                 .arg(hover_result->request.side)
-                                 .arg(hover_result->mean.valid_count)
-                           : QString("Linear P3 · EDR　 %1 × %2")
-                                 .arg(size.width)
-                                 .arg(size.height));
+  const auto position = hover ? QString("%1, %2 · %3×%3 / %4 px")
+                                    .arg(hover->request.x)
+                                    .arg(hover->request.y)
+                                    .arg(hover->request.side)
+                                    .arg(hover->mean.valid_count)
+                              : QString("%1 × %2").arg(size.width).arg(size.height);
+  coordinate_->setText(linear_p3_reading_name() + "　 " + position);
+
+  // Freeze only visibility while drawing a new mask. If a previously visible
+  // mask is being replaced, remove its count and readings immediately.
   if (!gesture_active_) {
-    mask_readout_->setVisible(request_.mask.enabled);
-    mask_readout_->setText(
-        request_.mask.enabled
-            ? /*% "Mask mean · %1 px\n%2" */ qtTrId("analyzer.mask.mean")
-                  .arg(result_ && mask_current ? result_->mask_mean.valid_count
-                                               : 0)
-                  .arg(result_ && mask_current
-                           ? reading_text(result_->mask_mean)
-                           : "—")
-            : QString());
+    mask_title_->setVisible(request_.mask.enabled);
+    mask_readout_->setVisible(request_.mask.enabled && rows > 0);
   }
+  const auto *mean = request_.mask.enabled && current ? &result_->mask_mean : nullptr;
+  show(mask_readout_, mean, request_.mask.enabled);
+  QString title;
+  if (request_.mask.enabled) {
+    //% "Mask mean · %1 px"
+    title = qtTrId("analyzer.mask.mean").arg(mean ? QString::number(mean->valid_count)
+                                                : QString("—"));
+    if (!rows && mean && !mean->valid_count)
+      title += " · " + qtTrId("analyzer.no_valid_samples");
+  }
+  mask_title_->setText(title);
 }
 void AnalyzerWindow::add_swatch(QPointF point, int size) {
   request_.samples.push_back({next_swatch_id_++, int(std::floor(point.x())),
@@ -1431,7 +1460,7 @@ void AnalyzerWindow::clear_swatches() {
   apply_layout();
   schedule_request();
 }
-void AnalyzerWindow::refresh_swatches() {
+void AnalyzerWindow::refresh_swatches(bool relayout) {
   if (!swatches_)
     return;
   std::vector<AnalyzerSourcePin> pins;
@@ -1441,8 +1470,9 @@ void AnalyzerWindow::refresh_swatches() {
     pins.push_back({sample.id, QPointF(sample.x, sample.y), int(sample.side)});
   }
   source_->set_pins(std::move(pins));
-  swatches_->set_samples_and_result(request_, result_);
-  apply_layout();
+  swatches_->set_samples_and_result(request_, result_, AnalyzerReadings{readings_});
+  if (relayout)
+    apply_layout();
 }
 
 bool AnalyzerWindow::reference_intensity(bool hist) const {
@@ -1710,6 +1740,21 @@ bool AnalyzerWindow::eventFilter(QObject *object, QEvent *event) {
   auto *widget = qobject_cast<QWidget *>(object);
   if (!widget || (widget != this && !isAncestorOf(widget)))
     return QWidget::eventFilter(object, event);
+  if (widget == source_panel_ && event->type() == QEvent::Resize)
+    fit_source_contents();
+  if (report_mode_ && widget == status_ && event->type() == QEvent::Paint &&
+      status_->property("error").toBool()) {
+    // An earlier request can fail while the displayed result is still
+    // exportable. Keep the live row's exact geometry, but only paint the
+    // completed result's persistent warning, if any, into the report.
+    if (result_ && result_->invalid_count) {
+      QPainter painter(status_);
+      painter.setPen(QColor("#b1b1b1"));
+      painter.drawText(status_->contentsRect(), Qt::AlignLeft | Qt::AlignVCenter,
+                       invalid_sample_text(result_->invalid_count));
+    }
+    return true;
+  }
   if (event->type() == QEvent::Polish && analyzer_style_ &&
       !widget->property("analyzerRasterStyle").toBool()) {
     widget->setProperty("analyzerRasterStyle", true);
@@ -1839,13 +1884,49 @@ void AnalyzerWindow::showEvent(QShowEvent *) {
 void AnalyzerWindow::update_minimum_height() {
   if (!source_)
     return;
-  const int rows = analyzer_reading_rows({},AnalyzerReadings{readings_},request_.settings.working_space).size();
-  const int source_required = 110 + std::max(2, rows) * 16 +
-                              (request_.mask.enabled ? (rows + 1) * 16 : 0) +
-                              (false_color_ ? 40 : 0) + 90;
+  const int tables = readout_->sizeHint().height() + coordinate_->maximumHeight() +
+      (request_.mask.enabled ? mask_title_->maximumHeight() + mask_readout_->sizeHint().height() : 0);
+  // Reserve two wrapped header rows at the narrowest Source split even
+  // before the window is shown. Keep the original 90 DIP canvas allowance.
+  const int source_required = 130 + tables + (false_color_ ? 48 : 0) + 90;
   const int available = screen() ? screen()->availableGeometry().height() - 32 : 10000;
-  setMinimumHeight(std::min(std::max(640, source_required + 220), std::max(1, available)));
+  setMinimumHeight(std::min(std::max(640, source_required + 240), std::max(1, available)));
   split_[0]->set_minimum_spans(source_required, 130);
+  fit_source_contents();
+}
+
+void AnalyzerWindow::fit_source_contents() {
+  // The split can be smaller than its requested minimum after screen
+  // clamping or when the status line appears. Account for actual wrapping
+  // before reserving the canvas, or QBoxLayout overlaps its fixed children.
+  const auto area = source_panel_->contentsRect();
+  int remaining = area.height();
+  std::vector<QLayout *> headers;
+  auto *layout = source_panel_->layout();
+  for (int i = 0; i < layout->count(); ++i) {
+    auto *item = layout->itemAt(i);
+    if (item->isEmpty() || item->widget() == source_)
+      continue;
+    if (item->widget()->property("analyzerHeader").toBool()) {
+      auto *flow = item->widget()->layout();
+      headers.push_back(flow);
+      const auto m = flow->contentsMargins();
+      remaining -= flow->heightForWidth(area.width()) - m.top() - m.bottom();
+    } else {
+      remaining -= std::max(item->minimumSize().height(),
+                            item->minimumHeightForWidth(area.width()));
+    }
+  }
+  // Reclaim the header's vertical inset first, then relax the 50 DIP
+  // canvas minimum. The two comparison grids keep their full font height.
+  constexpr int canvas = 50;
+  const int edges = 2 * int(headers.size());
+  const int inset = std::clamp((remaining - canvas) / std::max(1, edges), 1, 6);
+  for (auto *flow : headers) {
+    const auto m = flow->contentsMargins();
+    flow->setContentsMargins(m.left(), inset, m.right(), inset);
+  }
+  source_->setMinimumHeight(std::clamp(remaining - edges * inset, 1, canvas));
 }
 
 analysis::ReportPlan AnalyzerWindow::report_plan() {
@@ -1861,10 +1942,14 @@ analysis::ReportPlan AnalyzerWindow::report_plan() {
     for (auto *child : widget->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
       self(self, child);
   };
-  if (display_error && !status_hidden) {
+  if (display_error && !status_hidden)
     status_->hide();
-    activate_layouts(activate_layouts, this);
-  }
+  // Apply synchronous menu changes before measuring the native surface.
+  // Pumping application events here could accept a different revision.
+  refresh_readouts();
+  if (swatches_)
+    swatches_->sync_pair_rows();
+  activate_layouts(activate_layouts, this);
   const double dpr = devicePixelRatioF();
   analysis::ReportPlan plan;
   plan.revision = result_ ? result_->revision : request_.revision;
@@ -1879,7 +1964,6 @@ analysis::ReportPlan AnalyzerWindow::report_plan() {
   const QString gain_style = gain_->styleSheet();
   gain_->setText(QString::number(scope_gain_, 'g', 8));
   gain_->setStyleSheet({});
-  refresh_readouts();
   source_->set_report_mode(true);
   for (auto *plot : {wave_, hist_, vector_})
     plot->set_transient_hidden(true);
@@ -1935,7 +2019,8 @@ void AnalyzerWindow::export_action(analysis::ExportAction action) {
   }
   const bool fixed_current = result_ && std::all_of(request_.samples.begin(), request_.samples.end(), [&](const auto &s) {
     return !s.id || std::any_of(result_->samples.begin(), result_->samples.end(), [&](const auto &r) {
-      return r.request.id == s.id && r.request.x == s.x && r.request.y == s.y && r.request.side == s.side;
+      return r.request.id == s.id && r.request.x == s.x && r.request.y == s.y &&
+             r.request.side == s.side && r.request.respect_mask == s.respect_mask;
     });
   });
   const auto &scopes = request_.scopes;
@@ -1958,10 +2043,8 @@ void AnalyzerWindow::export_action(analysis::ExportAction action) {
     status_->setProperty("analysisError", true);
     return;
   }
-  if (!status_->property("displayError").toBool()) {
-    status_->setProperty("error", false);
-    status_->hide();
-  }
+  // A retry clears its previous delivery error on completion, not before
+  // measuring the source and swatch viewport for this report.
   export_handler_(action, original ? analysis::ReportPlan{} : report_plan());
 }
 void AnalyzerWindow::update_export_buttons() {

@@ -5,6 +5,7 @@
 #include "domain/color/pq_reference_white_mapper.hpp"
 #include "domain/color/capture_edr_boundary.hpp"
 #include "domain/color/display_p3_icc_profile.hpp"
+#include "domain/output/screenshot_tone_map.hpp"
 #include "domain/png/png_encoder.hpp"
 #include "adapters/shared/libultrahdr_encoder.hpp"
 #include "ultra_hdr_metadata_test_support.hpp"
@@ -189,6 +190,7 @@ void uhdr_aa_ownership_and_invalid_source() {
   HDRSHOT_CHECK_NEAR(*result.value().source_visible_maximum_linear_component,0.5,1e-6);
   HDRSHOT_CHECK_NEAR(result.value().maximum_linear_component,1.4,1e-6);
   HDRSHOT_CHECK(jpeg_output_kind(result.value())==JpegOutputKind::display_p3_sdr);
+  HDRSHOT_CHECK(result.value().sdr_rgba8.empty());
   HDRSHOT_CHECK_NEAR(ExtendedP3Mapper::decode_binary16(result.value().rgba_half[4]).value(),1.4,0.001);
   coverage.annotation_owned_spans[1].edge_samples={{{0.1F,0,0,0.5F}}};
   HDRSHOT_CHECK(!gpu->render({&roi,&coverage}));
@@ -210,6 +212,7 @@ void frozen_sdr_jpeg_clamps_output_and_statistics() {
     const auto jpeg=gpu->render({&roi,&coverage});
     HDRSHOT_CHECK(jpeg.has_value());
     HDRSHOT_CHECK(jpeg_output_kind(jpeg.value())==JpegOutputKind::display_p3_sdr);
+    HDRSHOT_CHECK(jpeg.value().sdr_rgba8.empty());
     HDRSHOT_CHECK_NEAR(jpeg.value().maximum_linear_component,1.0,0);
     HDRSHOT_CHECK_NEAR(*jpeg.value().source_visible_maximum_linear_component,1.0,0);
     for(std::size_t p=0;p<2;++p) for(std::size_t c=0;c<3;++c)
@@ -243,12 +246,44 @@ void captured_hdr_jpeg_threshold() {
   auto roi=FrameCropper::view(source);
   const auto white=gpu->render({&roi,&coverage});
   HDRSHOT_CHECK(white && jpeg_output_kind(white.value())==JpegOutputKind::display_p3_sdr);
+  HDRSHOT_CHECK(white.value().sdr_rgba8.empty());
   source=frame({1.25F});
   source.display_dynamic_range=DisplayDynamicRange::hdr;
   roi=FrameCropper::view(source);
   const auto extended=gpu->render({&roi,&coverage});
   HDRSHOT_CHECK(extended && jpeg_output_kind(extended.value())==JpegOutputKind::ultra_hdr);
   HDRSHOT_CHECK_NEAR(*extended.value().source_visible_maximum_linear_component,1.25,0);
+}
+void uhdr_gpu_base_matches_portable_reference() {
+  // A partial final threadgroup, K=103, repeated levels, zero-fill, partial
+  // ties at the cut and several strengths of the +6 percentage-point boost.
+  constexpr unsigned pixels=101U*101U;
+  for (unsigned hot : {1U,8U,32U,103U,260U,pixels}) {
+    CanonicalFrameView source{};
+    source.size_px={101,101};
+    source.encoding=WindowsColor::linear_p3_encoding();
+    source.display_dynamic_range=DisplayDynamicRange::hdr;
+    source.rgba_half.reserve(pixels*4U);
+    for (unsigned i=0;i<pixels;++i) {
+      const float v=i<hot ? (i==0 ? 4.0F : i%4==0 ? 2.0F : 1.5F) : 1.0F;
+      const auto h=ExtendedP3Mapper::encode_binary16(v);
+      std::array<std::uint16_t,4> pixel{0x3800,0x3000,0,0x3c00};
+      pixel[i%3]=h;
+      source.rgba_half.insert(source.rgba_half.end(),pixel.begin(),pixel.end());
+    }
+    const auto roi=FrameCropper::view(source);
+    const auto ownership=plan(source.size_px);
+    const auto result=gpu->render({&roi,&ownership});
+    HDRSHOT_CHECK(result && jpeg_output_kind(result.value())==JpegOutputKind::ultra_hdr);
+    HDRSHOT_CHECK(result.value().rgba_half==source.rgba_half);
+    const auto expected=screenshot_sdr_base(source.rgba_half);
+    const auto& actual=result.value().sdr_rgba8;
+    HDRSHOT_CHECK(actual.size()==pixels*4U && actual.size()==expected.size());
+    for (std::size_t i=0;i<actual.size();++i) {
+      if (i%4==3) HDRSHOT_CHECK(actual[i]==255);
+      else HDRSHOT_CHECK_NEAR(actual[i],expected[i],1);
+    }
+  }
 }
 CanonicalFrameView fp32_capture(float maximum) {
   CanonicalFrameView source{};
@@ -381,6 +416,7 @@ void capture_fp32_neighbors_and_hdr_near_white_preserved() {
     HDRSHOT_CHECK_NEAR(*rendered.value().source_visible_maximum_linear_component,maximum,0);
     const auto expected=source_requires_hdr(maximum,true)?JpegOutputKind::ultra_hdr:JpegOutputKind::display_p3_sdr;
     HDRSHOT_CHECK(jpeg_output_kind(rendered.value())==expected);
+    HDRSHOT_CHECK(rendered.value().sdr_rgba8.empty()==(expected==JpegOutputKind::display_p3_sdr));
     HDRSHOT_CHECK(rendered.value().rgba_half[4]==ExtendedP3Mapper::encode_binary16(1.001F));
     auto encoded=encoder.encode({&rendered.value(),UltraHdrJpegQuality::maximum});
     HDRSHOT_CHECK(encoded && encoded.value().kind==expected);
@@ -660,6 +696,7 @@ int main(int argc, char **argv) {
       {"UHDR AA coverage and nonfinite rejection",uhdr_aa_ownership_and_invalid_source},
       {"frozen SDR JPEG range and PNG consistency",frozen_sdr_jpeg_clamps_output_and_statistics},
       {"captured HDR JPEG threshold",captured_hdr_jpeg_threshold},
+      {"UHDR D3D base against portable tone map",uhdr_gpu_base_matches_portable_reference},
       {"capture SDR actual PNG JPEG clipping",capture_sdr_actual_files_clip_and_source_stays_immutable},
       {"capture FP32 neighbors and HDR near-white",capture_fp32_neighbors_and_hdr_near_white_preserved}});
 }

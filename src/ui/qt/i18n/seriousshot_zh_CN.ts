@@ -393,8 +393,8 @@
             <translation>JPEG 图片 (*.jpg)</translation>
         </message>
         <message id="readings.source_linear_name">
-            <source>Source Linear RGB / EDR · P3</source>
-            <translation>源线性 RGB / EDR · P3</translation>
+            <source>Linear P3 · EDR</source>
+            <translation>线性 P3 · EDR</translation>
         </message>
         <message id="readings.magnifier.p3_sdr">
             <source>Y′R′G′B′ / P3-sRGB (SDR)</source>
@@ -432,9 +432,17 @@
             <source>Linear YRGB / nit</source>
             <translation>线性 YRGB / nit</translation>
         </message>
+        <message id="readings.analyzer.linear">
+            <source>Linear</source>
+            <translation>线性</translation>
+        </message>
+        <message id="readings.analyzer.working">
+            <source>Working</source>
+            <translation>工作</translation>
+        </message>
         <message id="readings.analyzer.source_linear">
-            <source>Source Linear RGB / EDR · P3   %1</source>
-            <translation>源线性 RGB / EDR · P3   %1</translation>
+            <source>Linear P3 · EDR   %1</source>
+            <translation>线性 P3 · EDR   %1</translation>
         </message>
         <message id="readings.analyzer.working_rgb">
             <source>Working R′G′B′ · %1   %2</source>
@@ -605,10 +613,8 @@
             <translation>EV · 18%灰 = %1 nit　</translation>
         </message>
         <message id="analyzer.mask.mean">
-            <source>Mask mean · %1 px
-%2</source>
-            <translation>Mask 平均 · %1 px
-%2</translation>
+            <source>Mask mean · %1 px</source>
+            <translation>Mask 平均 · %1 px</translation>
         </message>
         <message id="analyzer.scope.reference_count">
             <source>Ref. Line · %1 · %2</source>

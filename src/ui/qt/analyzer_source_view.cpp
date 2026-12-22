@@ -14,6 +14,48 @@
 
 namespace hdrshot {
 namespace {
+// All geometry is in viewport DIPs. Clip the sample in source pixels before
+// projecting it, but never close a path along the edge of the viewport.
+struct PinMark {
+  QPainterPath path;
+  qreal stroke{};
+  QString text;
+  QRectF label;
+};
+
+PinMark pin_mark(const AnalyzerSourceView &view, const AnalyzerSourcePin &pin) {
+  PinMark mark;
+  QPointF label;
+  if (pin.sample_size == 1) {
+    const auto anchor = view.local_at({std::floor(pin.source.x()) + .5,
+                                       std::floor(pin.source.y()) + .5});
+    mark.stroke = 4;
+    auto &path = mark.path;
+    path.moveTo(anchor);
+    path.lineTo(anchor + QPointF(0, -7));
+    path.moveTo(anchor + QPointF(-6, -7));
+    path.lineTo(anchor + QPointF(6, -7));
+    path.lineTo(anchor + QPointF(3, -11));
+    path.lineTo(anchor + QPointF(3, -17));
+    path.lineTo(anchor + QPointF(5, -19));
+    path.lineTo(anchor + QPointF(-5, -19));
+    path.lineTo(anchor + QPointF(-3, -17));
+    path.lineTo(anchor + QPointF(-3, -11));
+    path.closeSubpath();
+    label = anchor + QPointF(9, -19);
+  } else {
+    const auto b = view.sample_bounds(pin.source, pin.sample_size);
+    const QRectF r(view.local_at(b.topLeft()), view.local_at(b.bottomRight()));
+    mark.stroke = 3;
+    mark.path.addRect(r);
+    label = r.topLeft() + QPointF(0, -18);
+  }
+  mark.text = "#" + QString::number(pin.id);
+  mark.label = QRectF(
+      label, QSizeF(view.fontMetrics().horizontalAdvance(mark.text) + 6, 17));
+  return mark;
+}
+
 class SourceOverlay final : public QWidget {
 public:
   std::function<void(QPainter &)> paint;
@@ -78,7 +120,12 @@ void AnalyzerSourceView::set_tools(bool picker, bool mask, bool ellipse) {
   picker_ = picker;
   mask_armed_ = mask && !picker;
   ellipse_ = ellipse;
-  setCursor(mask || picker ? Qt::CrossCursor : Qt::OpenHandCursor);
+  if (picker_)
+    update_cursor();
+  else {
+    hot_pin_ = 0;
+    setCursor(mask_armed_ ? Qt::CrossCursor : Qt::OpenHandCursor);
+  }
   invalidate_overlay();
 }
 void AnalyzerSourceView::set_sample_size(int size) {
@@ -98,6 +145,13 @@ void AnalyzerSourceView::set_pins(std::vector<AnalyzerSourcePin> pins) {
       }))
     return;
   pins_ = std::move(pins);
+  if (grabbed_pin_ && std::none_of(pins_.begin(), pins_.end(), [&](const auto &pin) {
+        return pin.id == grabbed_pin_->id;
+      })) {
+    grabbed_pin_.reset();
+    cancel_gesture();
+  }
+  update_cursor();
   invalidate_overlay();
 }
 void AnalyzerSourceView::set_transform(AnalyzerSourceTransform transform) {
@@ -156,6 +210,7 @@ void AnalyzerSourceView::zoom_at(QPointF local, double factor) {
   notify_view();
 }
 void AnalyzerSourceView::notify_view() {
+  update_cursor();
   update();
   invalidate_overlay();
   if (view_changed)
@@ -187,7 +242,7 @@ void AnalyzerSourceView::paintEvent(QPaintEvent *) {
     p.fillRect(rect(), Qt::transparent);
     return;
   }
-  p.fillRect(rect(), QColor("#171b21"));
+  p.fillRect(rect(), QColor("#1b1b1b"));
   if (!fixture_image_.isNull()) {
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     p.drawImage(image_rect(), fixture_image_);
@@ -211,7 +266,7 @@ void AnalyzerSourceView::draw_overlay(QPainter &p) {
     outside.setFillRule(Qt::OddEvenFill);
     if (!fixture_image_.isNull() && !report_mode_)
       p.fillPath(outside, QColor(0, 0, 0, 160));
-    p.setPen(QPen(QColor("#f4f8fc"), 1.3, Qt::DashLine));
+    p.setPen(QPen(QColor("#f7f7f7"), 1.3, Qt::DashLine));
     p.drawPath(shape);
   }
   if (picker_visible()) {
@@ -219,7 +274,7 @@ void AnalyzerSourceView::draw_overlay(QPainter &p) {
     QRectF r(local_at(b.topLeft()), local_at(b.bottomRight()));
     p.save();
     p.setClipRect(image_rect(), Qt::IntersectClip);
-    p.setPen(QPen(QColor("#17202a"), 3));
+    p.setPen(QPen(QColor("#1f1f1f"), 3));
     p.drawRect(r);
     p.setPen(QPen(QColor("#ffdb7b"), 1));
     p.drawRect(r);
@@ -228,46 +283,28 @@ void AnalyzerSourceView::draw_overlay(QPainter &p) {
     p.drawLine(center - QPointF(0, 7), center + QPointF(0, 7));
     p.restore();
   }
+  const auto draw_pin = [&](const AnalyzerSourcePin &pin, bool hot) {
+    const auto mark = pin_mark(*this, pin);
+    const QColor ink(hot ? "#d5d5d5" : "#f7f7f7");
+    p.setPen(QPen(QColor("#1f1f1f"), mark.stroke));
+    p.drawPath(mark.path);
+    p.setPen(QPen(ink, pin.sample_size == 1 ? 1.5 : 1.));
+    p.drawPath(mark.path);
+    p.fillRect(mark.label, hot ? QColor("#4b4b4b") : QColor(31, 31, 31, 230));
+    p.setPen(ink);
+    p.drawText(mark.label, Qt::AlignCenter, mark.text);
+  };
+  // Keep the grabbed mark visible even while crossing a coincident pin.
+  // Retained reports always use the original order and ink.
+  const AnalyzerSourcePin *hot = nullptr;
   for (const auto &pin : pins_) {
-    const QPointF anchor = local_at(QPointF(std::floor(pin.source.x()) + .5,
-                                            std::floor(pin.source.y()) + .5));
-    QPointF label;
-    if (pin.sample_size == 1) {
-      // The needle ends exactly at the source pixel centre. A cap/stem rather
-      // than a map-marker silhouette keeps it identifiable at any source zoom.
-      QPainterPath path;
-      path.moveTo(anchor);
-      path.lineTo(anchor + QPointF(0, -7));
-      path.moveTo(anchor + QPointF(-6, -7));
-      path.lineTo(anchor + QPointF(6, -7));
-      path.lineTo(anchor + QPointF(3, -11));
-      path.lineTo(anchor + QPointF(3, -17));
-      path.lineTo(anchor + QPointF(5, -19));
-      path.lineTo(anchor + QPointF(-5, -19));
-      path.lineTo(anchor + QPointF(-3, -17));
-      path.lineTo(anchor + QPointF(-3, -11));
-      path.closeSubpath();
-      p.setPen(QPen(QColor("#17202a"), 4));
-      p.drawPath(path);
-      p.setPen(QPen(QColor("#f4f8fc"), 1.5));
-      p.drawPath(path);
-      label = anchor + QPointF(9, -19);
-    } else {
-      const QRectF b = sample_bounds(pin.source, pin.sample_size);
-      const QRectF r(local_at(b.topLeft()), local_at(b.bottomRight()));
-      p.setPen(QPen(QColor("#17202a"), 3));
-      p.drawRect(r);
-      p.setPen(QPen(QColor("#f4f8fc"), 1));
-      p.drawRect(r);
-      label = r.topLeft() + QPointF(0, -18);
-    }
-    const QString text = "#" + QString::number(pin.id);
-    const QRectF label_rect(
-        label, QSizeF(p.fontMetrics().horizontalAdvance(text) + 6, 17));
-    p.fillRect(label_rect, QColor(23, 32, 42, 230));
-    p.setPen(QColor("#f4f8fc"));
-    p.drawText(label_rect, Qt::AlignCenter, text);
+    if (!report_mode_ && pin.id == hot_pin_)
+      hot = &pin;
+    else
+      draw_pin(pin, false);
   }
+  if (hot)
+    draw_pin(*hot, true);
 }
 QImage AnalyzerSourceView::retained_overlay(double pixel_ratio) {
   const bool previous = report_mode_;
@@ -312,15 +349,89 @@ void AnalyzerSourceView::invalidate_overlay() {
   if (overlay_changed)
     overlay_changed();
 }
+bool AnalyzerSourceView::in_viewport(QPointF local) const {
+  return local.x() >= 0 && local.x() < width() &&
+         local.y() >= 0 && local.y() < height();
+}
+std::optional<AnalyzerSourcePin> AnalyzerSourceView::hit_pin(QPointF local) const {
+  if (!picker_ || multi_gesture_ || !in_viewport(local))
+    return {};
+  const QRectF viewport(rect());
+  std::optional<AnalyzerSourcePin> hit;
+  constexpr double radius = 3.; // DIPs from the stroke centre at every zoom.
+  double nearest = radius;
+  for (const auto &pin : pins_) {
+    const auto mark = pin_mark(*this, pin);
+    if (mark.label.contains(local)) {
+      hit = pin;
+      nearest = -1.; // Labels beat every outline. Later labels still win.
+      continue;
+    }
+    const auto &path = mark.path;
+    if (nearest < 0 || !path.boundingRect()
+                            .adjusted(-radius, -radius, radius, radius)
+                            .contains(local))
+      continue;
+    if (pin.sample_size == 1) {
+      if (!viewport.contains(path.boundingRect())) {
+        QPainterPathStroker stroker;
+        stroker.setWidth(mark.stroke);
+        if (!stroker.createStroke(path).intersects(viewport))
+          continue;
+      }
+      if (path.contains(local)) {
+        hit = pin;
+        nearest = 0;
+        continue;
+      }
+    }
+    // Pin and box paths contain only line segments. Test each edge before
+    // adding the hit tolerance so invisible edges cannot steal clicks.
+    for (int i = 1; i < path.elementCount(); ++i) {
+      if (path.elementAt(i).isMoveTo())
+        continue;
+      const QPointF a = path.elementAt(i - 1), b = path.elementAt(i);
+      const auto half = mark.stroke * .5;
+      if (!QRectF(a, b).normalized().adjusted(-half, -half, half, half)
+               .intersects(viewport))
+        continue;
+      const auto v = b - a;
+      const auto t = std::clamp(QPointF::dotProduct(local - a, v) /
+                                    QPointF::dotProduct(v, v), 0., 1.);
+      const double distance = QLineF(local, a + v * t).length();
+      if (distance <= nearest) {
+        nearest = distance;
+        hit = pin;
+      }
+    }
+  }
+  return hit;
+}
+void AnalyzerSourceView::update_cursor() {
+  // Non-picker hosts own their cursors, including pin-window resize edges,
+  // closed-hand panning and passive thumbnail/preview surfaces.
+  if (!picker_)
+    return;
+  const auto pin = pressed_ ? grabbed_pin_
+                   : pointer_ ? hit_pin(*pointer_)
+                              : std::nullopt;
+  hot_pin_ = pin ? pin->id : 0;
+  const auto shape = hot_pin_ ? Qt::SizeAllCursor : Qt::CrossCursor;
+  if (cursor().shape() != shape)
+    setCursor(shape);
+}
 void AnalyzerSourceView::update_hover(QPointF local) {
+  pointer_ = in_viewport(local) ? std::optional<QPointF>(local) : std::nullopt;
+  update_cursor();
   const QPointF source = source_at(local);
-  hover_ = valid(source) ? std::optional<QPointF>(source) : std::nullopt;
+  hover_ = pointer_ && valid(source)
+               ? std::optional<QPointF>(source) : std::nullopt;
   if (hover_changed)
     hover_changed((pressed_ && mask_armed_) || multi_gesture_ ? std::nullopt
                                                               : hover_);
-  // Ordinary pointer hover changes readouts/scopes only. Do not regenerate and
-  // upload a viewport-sized marks image when there is no picker box to draw.
-  if (picker_)
+  // During a pin drag set_pins invalidates only when the pixel actually
+  // changes. Sub-pixel motion must not upload a second viewport-sized raster.
+  if (picker_ && !(grabbed_pin_ && moved_))
     invalidate_overlay();
 }
 void AnalyzerSourceView::mousePressEvent(QMouseEvent *e) {
@@ -335,14 +446,21 @@ void AnalyzerSourceView::mousePressEvent(QMouseEvent *e) {
   }
   if (multi_gesture_)
     finish_multi_gesture(e->position(), false);
+  if (pressed_)
+    cancel_gesture();
   pressed_ = true;
   moved_ = false;
   press_point_ = last_point_ = e->position();
   press_source_ = source_at(press_point_);
+  grabbed_pin_ = hit_pin(press_point_);
   old_mask_ = mask_;
   old_transform_ = transform_;
   setFocus();
+  grabbing_mouse_ = true;
   grabMouse();
+  grabbing_mouse_ = false;
+  if (!pressed_)
+    return;
   if (mask_armed_ && valid(source_at(e->position()))) {
     const auto source = bounded(source_at(e->position()));
     mask_ = AnalyzerSourceMask{QRectF(source, source), ellipse_};
@@ -366,7 +484,7 @@ void AnalyzerSourceView::mouseMoveEvent(QMouseEvent *e) {
   if (pressed_ && !e->buttons().testFlag(Qt::LeftButton))
     finish_gesture(last_point_, true);
   if (pressed_ && !multi_gesture_) {
-    moved_ = moved_ || QLineF(press_point_, e->position()).length() > 4;
+    update_drag(e->position());
     if (mask_armed_ && valid(press_source_) && mask_) {
       mask_->bounds = QRectF(bounded(press_source_),
                              bounded(source_at(e->position())))
@@ -386,24 +504,55 @@ void AnalyzerSourceView::mouseMoveEvent(QMouseEvent *e) {
   update_hover(e->position());
   e->accept();
 }
+void AnalyzerSourceView::update_drag(QPointF local) {
+  if (!moved_ && QLineF(press_point_, local).length() > 4) {
+    moved_ = true;
+    if (grabbed_pin_)
+      invalidate_overlay(); // Hide the hover box even at sub-pixel zoom deltas.
+  }
+  if (moved_ && grabbed_pin_)
+    move_pin(source_at(local) - press_source_);
+}
+void AnalyzerSourceView::move_pin(QPointF delta) {
+  const auto origin = grabbed_pin_->source;
+  const auto point = bounded({std::floor(origin.x()) + .5 + delta.x(),
+                              std::floor(origin.y()) + .5 + delta.y()});
+  const QPoint pixel(int(std::floor(point.x())), int(std::floor(point.y())));
+  // The callback synchronously replaces pins_. Do not carry a reference to
+  // its elements into the callback or send a duplicate update on release.
+  const auto id = grabbed_pin_->id;
+  const bool changed = std::any_of(pins_.begin(), pins_.end(), [&](const auto &pin) {
+    return pin.id == id && pin.source != pixel;
+  });
+  if (changed && pin_moved)
+    pin_moved(id, pixel);
+}
 void AnalyzerSourceView::finish_gesture(QPointF local, bool cancel) {
   if (!pressed_)
     return;
+  if (!cancel && picker_)
+    update_drag(local); // A compressed event stream may omit the final move.
   const bool pin = !cancel && !moved_ && picker_ && !multi_gesture_;
   if (cancel) {
     transform_ = old_transform_;
     mask_ = old_mask_;
+    if (grabbed_pin_ && moved_)
+      move_pin({});
   } else if (mask_armed_ && !moved_)
     mask_ = old_mask_;
+  grabbed_pin_.reset();
   pressed_ = false;
   releaseMouse();
-  if (mask_changed && (mask_armed_ || cancel))
+  if (mask_changed && mask_armed_)
     mask_changed(mask_);
-  if (pin && valid(source_at(local)) && pin_requested)
+  if (pin && in_viewport(local) && valid(source_at(local)) && pin_requested)
     pin_requested(bounded(source_at(local)), sample_size_);
   if (gesture_changed)
     gesture_changed(false);
-  update_hover(local);
+  // A real release supplies a fresh position. Cancellation only has the
+  // last mouse move, which may predate a Leave from the native child.
+  if (!cancel || pointer_)
+    update_hover(local);
   notify_view();
 }
 void AnalyzerSourceView::mouseReleaseEvent(QMouseEvent *e) {
@@ -424,6 +573,7 @@ void AnalyzerSourceView::begin_multi_gesture(QPointF local) {
   cancel_gesture();
   old_transform_ = transform_;
   multi_gesture_ = true;
+  update_cursor();
   touch_distance_ = 0.;
   last_point_ = local;
   hover_.reset();
@@ -443,17 +593,22 @@ void AnalyzerSourceView::finish_multi_gesture(QPointF local, bool cancel) {
   touch_distance_ = 0.;
   if (gesture_changed)
     gesture_changed(false);
-  update_hover(local);
+  if (!cancel || pointer_)
+    update_hover(local);
   notify_view();
 }
+void AnalyzerSourceView::clear_hover() {
+  pointer_.reset();
+  update_cursor();
+  hover_.reset();
+  if (hover_changed)
+    hover_changed({});
+  if (picker_)
+    invalidate_overlay();
+}
 void AnalyzerSourceView::leaveEvent(QEvent *) {
-  if (!pressed_) {
-    hover_.reset();
-    if (hover_changed)
-      hover_changed({});
-    if (picker_)
-      invalidate_overlay();
-  }
+  // Keep the grab and its preview until release or explicit cancellation.
+  clear_hover();
 }
 void AnalyzerSourceView::wheelEvent(QWheelEvent *e) {
   if (pressed_)
@@ -487,6 +642,15 @@ bool AnalyzerSourceView::eventFilter(QObject *object, QEvent *event) {
     // The surface fills rect(), so native-child local coordinates are exactly
     // the Source coordinates. Consume here to avoid duplicate parent bubbling.
     switch (event->type()) {
+    case QEvent::UngrabMouse:
+      // The child can relinquish its implicit press grab as this parent
+      // takes over. Only a genuine loss of the parent's grab cancels.
+      if (!grabbing_mouse_ && mouseGrabber() != this && pressed_)
+        cancel_gesture();
+      break;
+    case QEvent::WindowDeactivate:
+      cancel_gesture();
+      break;
     case QEvent::MouseButtonPress:
     case QEvent::MouseButtonRelease:
     case QEvent::MouseMove:
@@ -506,6 +670,11 @@ bool AnalyzerSourceView::eventFilter(QObject *object, QEvent *event) {
   return QWidget::eventFilter(object, event);
 }
 bool AnalyzerSourceView::event(QEvent *event) {
+  if (event->type() == QEvent::Hide) {
+    // Hiding a native child does not guarantee a preceding Leave.
+    clear_hover();
+    cancel_gesture();
+  }
   if (event->type() == QEvent::UngrabMouse && pressed_)
     cancel_gesture();
   if (event->type() == QEvent::NativeGesture) {

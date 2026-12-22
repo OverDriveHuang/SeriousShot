@@ -4,6 +4,7 @@
 #include "application/analysis_workflow.hpp"
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "platform/windows/windows_color.hpp"
+#include "platform/windows/windows_qt_ports.hpp"
 #include "platform/windows/windows_source_display_binding.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/analyzer_window.hpp"
@@ -160,11 +161,10 @@ void WindowsQtAnalyzerController::open(
       // Hand off first, so the capture overlays cannot remain above the new
       // analyzer. Its immutable ROI is already independently owned.
       completed(Result<bool, Error>::success(true));
-      if (runtime->widget) {
-        runtime->widget->show();
-        runtime->widget->raise();
-        runtime->widget->activateWindow();
-      }
+      // On hidden startup Qt may mark the first analyzer visible while
+      // Windows keeps its HWND hidden. Reconcile both states after hand-off.
+      if (runtime->widget)
+        WindowsQtWindowActivation{}.activate(*runtime->widget);
     });
   });
 }

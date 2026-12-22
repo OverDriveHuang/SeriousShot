@@ -1,6 +1,5 @@
 #include "domain/analysis/swatch_pairs.hpp"
 
-#include "domain/analysis/color_difference.hpp"
 #include "domain/analysis/math.hpp"
 
 #include <algorithm>
@@ -104,18 +103,19 @@ PairEvaluation SwatchPairModel::evaluate_pair(
     output.state = PairState::unavailable;
     return output;
   }
+  const auto &a = source->mean.perceptual;
+  const auto &b = target->mean.perceptual;
+  output.components = output.metric == PairMetric::itp
+                          ? color_difference_itp(a, b)
+                          : color_difference_2000(a, b);
+  if (!output.components) {
+    output.state = PairState::unavailable;
+    return output;
+  }
   output.source_color = source->mean.display_rgb;
   output.target_color = target->mean.display_rgb;
-  output.value = output.metric == PairMetric::itp
-                     ? delta_e_itp(source->mean.perceptual, target->mean.perceptual)
-                     : delta_e_2000(source->mean.perceptual, target->mean.perceptual);
-  if (!output.value) {
-    output.state = PairState::unavailable;
-    output.source_color.reset();
-    output.target_color.reset();
-  } else {
-    output.state = PairState::ready;
-  }
+  output.value = output.components->total;
+  output.state = PairState::ready;
   return output;
 }
 

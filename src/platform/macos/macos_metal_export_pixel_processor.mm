@@ -1,6 +1,7 @@
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
 
 #include "domain/color/extended_p3_mapper.hpp"
+#include "domain/output/screenshot_tone_map.hpp"
 #include "platform/macos/macos_shared_source_buffer.hpp"
 #include "platform/macos/macos_gpu_source.hpp"
 #include "platform/macos/macos_annotation_pack_checkpoint.hpp"
@@ -217,6 +218,8 @@ kernel void extended_p3_to_linear_rgba16f(
     device atomic_uint* counters [[buffer(3)]],
     constant Parameters& params [[buffer(4)]],
     device const float4* linear_source [[buffer(5)]],
+    constant uint& make_base [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
     uint gid [[thread_position_in_grid]]) {
   const uint pixel_count = params.width * params.height;
   if (gid >= pixel_count) return;
@@ -252,6 +255,89 @@ kernel void extended_p3_to_linear_rgba16f(
     atomic_fetch_max_explicit(&counters[2], as_type<uint>(maximum), memory_order_relaxed);
   }
   output_rgba[gid] = half4(half3(linear), half(1.0f));
+  if (make_base) {
+    // Bin the actual half samples passed to API-1. Merge uniform SIMD
+    // groups, including a possibly partial last group. Bin zero is unused.
+    const uint key = uint(as_type<ushort>(half(max(1.0f, maximum)))) - 0x3c00u;
+    const uint top = simd_max(key);
+    if (top != 0u) {
+      if (simd_min(key) == top) {
+        const uint n = simd_sum(1u);
+        if (lane == 0u) atomic_fetch_add_explicit(&counters[3u + top], n, memory_order_relaxed);
+      } else if (key != 0u) {
+        atomic_fetch_add_explicit(&counters[3u + key], 1u, memory_order_relaxed);
+      }
+    }
+  }
+}
+
+kernel void prepare_screenshot_curve(device const uint *stats [[buffer(0)]],
+                    device const float *table [[buffer(1)]],
+                    device float4 *params [[buffer(2)]],
+                    constant uint &K [[buffer(3)]],
+                    uint i [[thread_index_in_threadgroup]]) {
+    device const uint* bins = stats + 3;
+    const float maximum = max(1.f, as_type<float>(stats[1]));
+    const uint high = uint(as_type<ushort>(half(maximum))) - 0x3c00u;
+    const float H=float(as_type<half>(ushort(0x3c00u+high)));
+    const float cap=table[high];
+    if(high==0) {
+        if(i==0) params[0]=float4(H,cap,cap,cap);
+        return;
+    }
+    // One group, 256 consecutive blocks of 64 levels, starting at the brightest.
+    threadgroup uint prefix[256];
+    threadgroup float sums[256];
+    const int first=int(high)-int(i)*64,last=max(0,first-64);
+    uint n=0;
+    for(int j=first;j>last;--j) n+=bins[j];
+    prefix[i]=n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint step=1;step<256;step*=2) {
+        const uint add=i>=step?prefix[i-step]:0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix[i]+=add;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint used=prefix[i]-n,need=min(n,K-min(used,K));
+    float sum=0.f;
+    for(int j=first;j>last && need;--j) {
+        uint count=min(need,bins[j]);
+        sum+=float(count)*table[j];
+        need-=count;
+    }
+    sums[i]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint step=128;step>0;step/=2) {
+        if(i<step) sums[i]+=sums[i+step];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(i==0) {
+        float raw=min(cap,sums[0]/float(K)),t=saturate((raw-.01f)/.03f);
+        float c=min(cap,raw+.06f*t*t*(3.f-2.f*t));
+        params[0]=float4(H,c,raw,cap);
+    }
+}
+inline float screenshot_gain(float x, float peak, float c) {
+  const float w = 1.0f - c;
+  if (x <= 1.0f) return w + 0.6f * c * (1.0f - x) / (1.0f + 5.0f * x);
+  if (c <= 0.0f || x >= peak) return 1.0f / x;
+  // Invert the quadratic shoulder in z = 2 (sqrt(x) - 1).
+  const float u = 0.45f * c / (w - 0.1f * c);
+  const float v = 2.0f * (peak - 1.0f) / (sqrt(peak) + 1.0f) - 2.0f * u;
+  const float z = 2.0f * (x - 1.0f) / (sqrt(x) + 1.0f);
+  const float t = z / (u + sqrt(max(0.0f, u * u + v * z)));
+  return (w + c * t * (0.9f + 0.1f * t)) / x;
+}
+
+kernel void render_screenshot_base(device const half4 *src [[buffer(0)]],
+                      device const float4 *params [[buffer(1)]],
+                      device uchar4 *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    float3 rgb=float3(src[i].rgb);
+    float x=max(rgb.r,max(rgb.g,rgb.b));
+    float3 y=saturate(rgb*screenshot_gain(x,params[0].x,params[0].y));
+    float3 z=select(12.92f*y,1.055f*pow(y,float3(1.f/2.4f))-.055f,y>0.0031308f);
+    out[i]=uchar4(uchar3(saturate(z)*255.f+.5f),255);
 }
 
 // Packed source-visible spans: (absolute first pixel, length, packed start, 0).
@@ -413,6 +499,9 @@ struct MacMetalExportPixelProcessor::Impl {
   id<MTLCommandQueue> command_queue{nil};
   id<MTLComputePipelineState> pipeline{nil};
   id<MTLComputePipelineState> ultra_hdr_pipeline{nil};
+  id<MTLComputePipelineState> curve_pipeline{nil};
+  id<MTLComputePipelineState> base_pipeline{nil};
+  id<MTLBuffer> reserve_table{nil};
   id<MTLComputePipelineState> clean_pipeline{nil};
   id<MTLComputePipelineState> range_pipeline{nil};
   std::mutex mutex;
@@ -464,6 +553,18 @@ MacMetalExportPixelProcessor::create() {
             "pipeline_creation_failed",
             {{"nativeCode", std::to_string(pipeline_error.code)},
          {"nativeDescription", ns_string_to_utf8(pipeline_error.localizedDescription)}}));
+  }
+  impl->curve_pipeline = [impl->device newComputePipelineStateWithFunction:
+      [library newFunctionWithName:@"prepare_screenshot_curve"] error:&pipeline_error];
+  impl->base_pipeline = [impl->device newComputePipelineStateWithFunction:
+      [library newFunctionWithName:@"render_screenshot_base"] error:&pipeline_error];
+  const auto& weights = screenshot_weights();
+  impl->reserve_table = [impl->device newBufferWithBytes:weights.data()
+      length:weights.size() * sizeof(float) options:MTLResourceStorageModeShared];
+  if (!impl->curve_pipeline || !impl->base_pipeline || !impl->reserve_table ||
+      impl->curve_pipeline.maxTotalThreadsPerThreadgroup < 256) {
+    return Result<std::unique_ptr<MacMetalExportPixelProcessor>, Error>::failure(
+        processor_error(ErrorCode::presenter_failed, "screenshot_base_setup_failed"));
   }
   NSError* ultra_hdr_pipeline_error = nil;
   id<MTLFunction> ultra_hdr_function =
@@ -704,10 +805,16 @@ Result<LinearDisplayP3HalfImage, Error> MacMetalExportPixelProcessor::render(
   id<MTLBuffer> annotation_palette = annotation.value().samples;
   id<MTLBuffer> output = [impl_->device newBufferWithLength:pixel_count * 8U
                                                     options:MTLResourceStorageModeShared];
-  id<MTLBuffer> counters = [impl_->device newBufferWithLength:3U * sizeof(std::uint32_t)
+  const std::uint32_t make_base = source.display_dynamic_range != DisplayDynamicRange::sdr;
+  const auto counter_bytes = (3U + (make_base ? kScreenshotBins : 0U)) * sizeof(std::uint32_t);
+  id<MTLBuffer> curve = make_base ? [impl_->device newBufferWithLength:16
+      options:MTLResourceStorageModePrivate] : nil;
+  id<MTLBuffer> sdr = make_base ? [impl_->device newBufferWithLength:pixel_count * 4U
+      options:MTLResourceStorageModeShared] : nil;
+  id<MTLBuffer> counters = [impl_->device newBufferWithLength:counter_bytes
                                                       options:MTLResourceStorageModeShared];
   if (source_texture == nil || mask == nil || annotation_palette == nil ||
-      output == nil || counters == nil) {
+      output == nil || counters == nil || (make_base && (!curve || !sdr))) {
     return Result<LinearDisplayP3HalfImage, Error>::failure(
         processor_error(ErrorCode::presenter_failed, "resource_allocation_failed"));
   }
@@ -724,7 +831,7 @@ Result<LinearDisplayP3HalfImage, Error> MacMetalExportPixelProcessor::render(
         mipmapLevel:0
           withBytes:source.sample_data(source.first_sample_offset)
         bytesPerRow:source.row_stride_samples * source.sample_bytes()];
-  std::memset(counters.contents, 0, 3U * sizeof(std::uint32_t));
+  std::memset(counters.contents, 0, counter_bytes);
 
   id<MTLCommandBuffer> command_buffer = [impl_->command_queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
@@ -748,10 +855,27 @@ Result<LinearDisplayP3HalfImage, Error> MacMetalExportPixelProcessor::render(
   [encoder setBuffer:counters offset:0 atIndex:3];
   [encoder setBytes:&parameters length:sizeof(parameters) atIndex:4];
   [encoder setBuffer:linear_source offset:binding.offset atIndex:5];
+  [encoder setBytes:&make_base length:sizeof(make_base) atIndex:6];
   const auto thread_count = std::min<std::size_t>(
       256U, impl_->ultra_hdr_pipeline.maxTotalThreadsPerThreadgroup);
   [encoder dispatchThreads:MTLSizeMake(pixel_count, 1, 1)
        threadsPerThreadgroup:MTLSizeMake(thread_count, 1, 1)];
+  if (make_base) {
+    const auto count = static_cast<std::uint32_t>((pixel_count + 99U) / 100U);
+    [encoder setComputePipelineState:impl_->curve_pipeline];
+    [encoder setBuffer:counters offset:0 atIndex:0];
+    [encoder setBuffer:impl_->reserve_table offset:0 atIndex:1];
+    [encoder setBuffer:curve offset:0 atIndex:2];
+    [encoder setBytes:&count length:sizeof(count) atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder setComputePipelineState:impl_->base_pipeline];
+    [encoder setBuffer:output offset:0 atIndex:0];
+    [encoder setBuffer:curve offset:0 atIndex:1];
+    [encoder setBuffer:sdr offset:0 atIndex:2];
+    const auto group_size = std::min<std::size_t>(256, impl_->base_pipeline.maxTotalThreadsPerThreadgroup);
+    [encoder dispatchThreads:MTLSizeMake(pixel_count, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
+  }
   [encoder endEncoding];
   [command_buffer commit];
   [command_buffer waitUntilCompleted];
@@ -782,6 +906,10 @@ Result<LinearDisplayP3HalfImage, Error> MacMetalExportPixelProcessor::render(
       std::bit_cast<float>(counter_values[2]));
   result.maximum_linear_component = static_cast<double>(
       std::bit_cast<float>(counter_values[1]));
+  if (jpeg_output_kind(result) == JpegOutputKind::ultra_hdr) {
+    const auto* bytes = static_cast<const std::uint8_t*>(sdr.contents);
+    result.sdr_rgba8.assign(bytes, bytes + pixel_count * 4U);
+  }
   result.rgba_half.resize(pixel_count * 4U);
   std::memcpy(result.rgba_half.data(), output.contents,
               result.rgba_half.size() * sizeof(std::uint16_t));

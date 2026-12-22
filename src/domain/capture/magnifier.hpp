@@ -27,11 +27,32 @@ inline bool valid_magnifier_preview(const MagnifierPreview &m, PixelSize size) {
          (m.viewport.height / m.zoom) % 2 == 1 && m.center.x >= 0 &&
          m.center.y >= 0 && m.center.x < size.width && m.center.y < size.height;
 }
+struct MagnifierSourceHit {
+  PixelPoint point{}; // Clamped for callers that deliberately sample an edge.
+  bool inside{};
+};
+
+inline MagnifierSourceHit magnifier_source_hit(double x, double y, double scale,
+                                               PixelSize size) {
+  // A physical integer can return just below its boundary after division
+  // by DPR and addition/subtraction of the desktop origin. Only repair this
+  // numerical noise, in physical pixels. Real subpixel input still floors.
+  const auto index = [scale](double logical) {
+    const double px = logical * scale;
+    const double upper = std::ceil(px);
+    return px >= 0 && upper - px <= 1e-9 ? upper : std::floor(px);
+  };
+  const double column = index(x), row = index(y);
+  if (!(scale > 0) || !std::isfinite(column) || !std::isfinite(row) ||
+      size.width <= 0 || size.height <= 0)
+    return {};
+  return {{int(std::clamp(column, 0., double(size.width - 1))),
+           int(std::clamp(row, 0., double(size.height - 1)))},
+          column >= 0 && column < size.width && row >= 0 && row < size.height};
+}
 inline PixelPoint magnifier_source_point(double x, double y, double scale,
                                          PixelSize size) {
-  return {
-      std::clamp(int(std::floor(x * scale)), 0, std::max(0, size.width - 1)),
-      std::clamp(int(std::floor(y * scale)), 0, std::max(0, size.height - 1))};
+  return magnifier_source_hit(x, y, scale, size).point;
 }
 inline int magnifier_odd_pixels(int width, int zoom) {
   return std::max(1, ((width / zoom - 1) / 2) * 2 + 1);

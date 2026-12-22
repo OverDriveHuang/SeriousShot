@@ -1,3 +1,5 @@
+#include "analysis_picker_contract.hpp"
+#include "domain/analysis/math.hpp"
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "test_support.hpp"
@@ -216,6 +218,22 @@ void report_uses_hdr_source_and_fixed_overlay() {
     HDRSHOT_CHECK_NEAR(a.value()[i], b.value()[i], 2e-5);
   HDRSHOT_CHECK(a.value()[std::size_t(2 * 9 + 1) * 4 + 2] > 7.99f);
   HDRSHOT_CHECK(a.value()[mark + 2] > 3.9f);
+  // Leave the first column inside the viewport but outside the source.
+  // Compare the live presenter, report and CPU paths against the original
+  // surround's luminance, independent of the working space and image data.
+  report.source_view.offset_x = 1;
+  auto live = windows_analysis_render_offscreen(input, report.source_view);
+  auto gpu = native.value().port->compose_report(input, report);
+  auto reference = cpu->compose_report(input, report);
+  HDRSHOT_CHECK(live.has_value() && gpu.has_value() && reference.has_value());
+  const auto y = analysis_math::xyz_from_rgb(analysis_math::a3(.004f, .006f, .008f), 1u).y;
+  for (auto source_view : {live.value(), gpu.value(), reference.value()}) {
+    const auto margin = source_view == live.value() ? source_view->read_region({0, 0, 1, 1})
+                                                    : source_view->read_region({1, 2, 1, 1});
+    HDRSHOT_CHECK(margin.has_value());
+    for (std::size_t c = 0; c < 3; ++c)
+      HDRSHOT_CHECK_NEAR(margin.value()[c], y, 1e-6);
+  }
 }
 void clean_roi_bakes_annotation_once() {
   auto native = make_windows_analysis_backend();
@@ -320,6 +338,11 @@ void mixed_native_clean_analysis_uses_hand_oracle() {
 int main(int argc, char **argv) {
   try {
     native_reference_parity();
+    {
+      auto native = make_windows_analysis_backend();
+      HDRSHOT_CHECK(native.has_value());
+      hdrshot::test::check_moving_picker(*native.value().port);
+    }
     mask_and_work_cache();
     detail_projection_is_lazy_and_reused();
     report_uses_hdr_source_and_fixed_overlay();

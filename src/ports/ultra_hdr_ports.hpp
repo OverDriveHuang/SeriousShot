@@ -37,6 +37,9 @@ struct LinearDisplayP3HalfImage {
   bool capture_sdr_tolerance{};
   // A confirmed SDR capture selects ordinary JPEG even if a source channel slightly exceeds 1.
   bool frozen_display_is_sdr{};
+  // Optional paired SDR intent, tightly packed P3/sRGB RGBA8. Empty for
+  // ordinary JPEG and for standalone callers using the CPU reference mapper.
+  std::vector<std::uint8_t> sdr_rgba8{};
 };
 
 class UltraHdrInputRendererPort {
@@ -80,8 +83,8 @@ class UltraHdrEncoderPort {
   // HDR alternate: explicit P3/PQ ICC; raw input remains linear P3.
   // Both profiles are shared across platforms. No BT.2020 intermediate.
   // HDR uses ISO 21496-1 + XMP, RGB gain with a common content-adaptive
-  // two-pass range. Tone-map/gain strategy belongs behind this port; future HDR+SDR
-  // encoding must not introduce platform branches in the shared workflow.
+  // two-pass range. Both intents are supplied to the codec. The shared
+  // workflow does not select platform-specific tone mapping.
   // SDR-range input instead produces an ordinary JPEG with only P3/sRGB ICC.
   [[nodiscard]] virtual Result<EncodedUltraHdrJpeg, Error> encode(
       const UltraHdrEncodeRequest& request) = 0;

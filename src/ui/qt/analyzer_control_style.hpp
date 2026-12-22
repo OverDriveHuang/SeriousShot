@@ -24,10 +24,10 @@ inline constexpr int border_width = 1;
 // ExtendedP3Mapper::annotation_linear_display_p3 and then the sRGB OETF.
 // The converted red is the semantic foreground; backgrounds match ordinary
 // analyzer controls across all danger actions.
-inline constexpr auto danger_normal = "#30343b";
-inline constexpr auto danger_hover = "#424750";
-inline constexpr auto danger_pressed = "#262a30";
-inline constexpr auto danger_border = "#4b515c";
+inline constexpr auto danger_normal = "#343434";
+inline constexpr auto danger_hover = "#474747";
+inline constexpr auto danger_pressed = "#2a2a2a";
+inline constexpr auto danger_border = "#515151";
 inline constexpr auto danger_foreground = "#F35146";
 
 inline QString danger_qss() {
@@ -133,7 +133,7 @@ protected:
       painter.setClipRect(arrow);
       press_transform(painter, arrow, menu_down);
       painter.setRenderHint(QPainter::Antialiasing);
-      painter.setPen(QPen(isEnabled() ? QColor("#d6dbe3") : QColor("#747982"),
+      painter.setPen(QPen(isEnabled() ? QColor("#dbdbdb") : QColor("#797979"),
                           1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
       const QPointF c = QRectF(arrow).center();
       painter.drawPolyline(QPolygonF{c + QPointF(-3, -1), c + QPointF(0, 2), c + QPointF(3, -1)});

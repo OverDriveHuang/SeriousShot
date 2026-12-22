@@ -1,11 +1,14 @@
 #include "ui/qt/ui_language_runtime.hpp"
+#include "analyzer_native_drag.hpp"
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "platform/macos/macos_analysis_backend.hpp"
 #include "test_support.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/analyzer_window.hpp"
+#include "ui/qt/analyzer_reading_grid.hpp"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QDateTime>
 #include <QDir>
 #include <QImage>
@@ -175,7 +178,7 @@ void production_window_overlay_pixels() {
                     Qt::NoButton, Qt::NoButton, Qt::NoModifier);
   QApplication::sendEvent(surface, &moved);
   QApplication::processEvents();
-  auto *readout = window.findChild<QLabel *>("analyzerHoverReadout");
+  auto *readout = dynamic_cast<AnalyzerReadingGrid *>(window.findChild<QWidget *>("analyzerHoverReadout"));
   HDRSHOT_CHECK(readout && readout->text().contains("Y · nit"));
   // The visible-window check captures ONLY this synthetic test window. No
   // desktop/other-app capture, permission prompt or settings mutation.
@@ -206,6 +209,50 @@ void production_window_overlay_pixels() {
     std::cout << "[SCREENSHOT] " << path.toStdString() << '\n';
   } else
     std::cout << "[NOT VERIFIED] Final WindowServer capture requires an unlocked desktop, permission and HDRSHOT_ANALYZER_WINDOWSERVER_CAPTURE=1; no prompt issued\n";
+  // Exercise the real Metal result path after observing the unmodified
+  // synthetic surface. Half the mask is red, half green.
+  auto *edr = window.findChild<QCheckBox *>("analyzerReading0");
+  auto *mean = dynamic_cast<AnalyzerReadingGrid *>(window.findChild<QWidget *>("analyzerMaskReadout"));
+  auto *title = window.findChild<QLabel *>("analyzerMaskTitle");
+  HDRSHOT_CHECK(edr && mean && title);
+  edr->setChecked(true);
+  source->mask_changed(AnalyzerSourceMask{QRectF(56, 20, 16, 10), false});
+  source->hover_changed(QPointF(58, 24));
+  QApplication::processEvents();
+  HDRSHOT_CHECK(mean->isVisible() && title->text() == "Mask 平均 · 160 px");
+  HDRSHOT_CHECK(mean->groups().at(0).channels.at(0).value == "0.2550");
+  HDRSHOT_CHECK(mean->groups().at(0).channels.at(1).value == "0.2600");
+  HDRSHOT_CHECK(readout->groups().at(0).channels.at(0).value == "0.5000");
+  source->hover_changed(QPointF(67, 24));
+  QApplication::processEvents();
+  HDRSHOT_CHECK(readout->groups().at(0).channels.at(0).value == "0.0100");
+  HDRSHOT_CHECK(mean->groups().at(0).channels.at(0).value == "0.2550");
+  source->hover_changed({});
+  QApplication::processEvents();
+  HDRSHOT_CHECK(readout->text().isEmpty() && title->text().endsWith("160 px"));
+  test::check_native_picker_drag(window, [&](test::DragStep step, QPointF pos) {
+    NSView *native = native_surface;
+    const auto type = step == test::DragStep::press ? NSEventTypeLeftMouseDown
+                    : step == test::DragStep::move  ? NSEventTypeLeftMouseDragged
+                                                     : NSEventTypeLeftMouseUp;
+    const NSPoint local = NSMakePoint(pos.x(), native.flipped ? pos.y()
+                                                              : native.bounds.size.height - pos.y());
+    NSEvent *event = [NSEvent mouseEventWithType:type location:[native convertPoint:local toView:nil]
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:native.window.windowNumber
+        context:nil eventNumber:0 clickCount:1 pressure:step == test::DragStep::release ? 0 : 1];
+    HDRSHOT_CHECK(event);
+    if (step == test::DragStep::press) {
+      NSView *root = native.window.contentView;
+      NSView *hit = [root hitTest:[native convertPoint:local toView:root.superview]];
+      HDRSHOT_CHECK(hit == native || [hit isDescendantOf:native]);
+      [hit mouseDown:event];
+    } else if (step == test::DragStep::move) {
+      [native mouseDragged:event];
+    } else {
+      [native mouseUp:event];
+    }
+  });
+  HDRSHOT_CHECK(mean->groups().at(0).channels.at(0).value == "0.2550");
   window.set_present_handler({});
   window.set_request_handler({});
   window.hide();

@@ -181,7 +181,8 @@ public:
                      float(view.scale),
                 py = (float(local_y) + .5f - float(view.offset_y)) /
                      float(view.scale);
-          color = a3(.004f, .006f, .008f);
+          // Neutral surround at the same linear P3 Y as (.004, .006, .008).
+          color = a3(.005700625f, .005700625f, .005700625f);
           if (px >= 0 && py >= 0 && px < float(source_size.width) &&
               py < float(source_size.height)) {
             if (view.false_color) {

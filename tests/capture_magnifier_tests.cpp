@@ -115,7 +115,7 @@ void gamut_readouts_preserve_luminance_negative_values_and_transfer_boundaries()
 }
 void physical_pixel_boundaries() {
   // Display-local coordinates after the existing desktop-origin transform.
-  for (double dpr : {1., 1.25, 1.5, 2.}) {
+  for (double dpr : {1., 1.25, 1.5, 1.75, 2., 2.5, 3.}) {
     const double desktop_left = -1536., desktop_top = -720.;
     const auto p = magnifier_source_point((-1536.+19.75)-desktop_left,
         (-720.+7.25)-desktop_top, dpr, {320,200});
@@ -125,6 +125,19 @@ void physical_pixel_boundaries() {
     const auto after = magnifier_source_point(32./dpr, 0, dpr, {320,200});
     HDRSHOT_CHECK(before.x == 31);
     HDRSHOT_CHECK(after.x == 32);
+    for (double origin : {0., -1920., 1920., 1919., -98304., 98304.}) {
+      const auto local = [=](double px) { return (origin + px / dpr) - origin; };
+      for (int i = 0; i < 1000; ++i) {
+        const auto hit = magnifier_source_hit(local(i),local(i),dpr,{1000,1000});
+        HDRSHOT_CHECK(hit.inside && hit.point == (PixelPoint{i,i}));
+        const auto below = magnifier_source_hit(local(i-.001),local(i-.000001),dpr,{1000,1000});
+        HDRSHOT_CHECK(below.inside == (i > 0));
+        if (i > 0) HDRSHOT_CHECK(below.point == (PixelPoint{i-1,i-1}));
+      }
+      const auto edge = magnifier_source_hit(local(1000),local(600),dpr,{1000,600});
+      HDRSHOT_CHECK(!edge.inside && edge.point == (PixelPoint{999,599}));
+      HDRSHOT_CHECK(!magnifier_source_hit(local(-.25),local(1),dpr,{1000,600}).inside);
+    }
   }
   HDRSHOT_CHECK((magnifier_source_point(-.1,-4,2,{320,200}) == PixelPoint{0,0}));
   HDRSHOT_CHECK((magnifier_source_point(999,999,2,{320,200}) == PixelPoint{319,199}));

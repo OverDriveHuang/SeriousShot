@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/analysis/color_difference.hpp"
 #include "domain/analysis/types.hpp"
 
 #include <array>
@@ -26,6 +27,7 @@ struct PairEvaluation {
   std::optional<double> value;
   std::optional<std::array<float, 3>> source_color;
   std::optional<std::array<float, 3>> target_color;
+  std::optional<ColorDifference> components; // ready only, total equals *value
 };
 
 class SwatchPairModel final {

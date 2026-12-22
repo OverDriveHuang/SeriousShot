@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/analysis/defaults.hpp"
 #include "domain/analysis/swatch_pairs.hpp"
 
 #include <QString>
@@ -24,12 +25,12 @@ public:
   explicit AnalyzerSwatchPanel(QWidget *parent = nullptr);
 
   void set_samples_and_result(const analysis::Request &request,
-                              analysis::ResultRef result);
+                              analysis::ResultRef result,
+                              AnalyzerReadings fields = {});
   void remove_swatch(std::uint64_t id);
   void set_transient_hidden(bool hidden);
   bool cancel_pair_gesture();
-  void set_reading_formatter(
-      std::function<QString(const analysis::Readout &, bool)> formatter);
+  void sync_pair_rows();
   void set_copy_icon(QIcon icon) { copy_icon_ = std::move(icon); }
 
   [[nodiscard]] const analysis::SwatchPairModel &pair_model() const noexcept {
@@ -46,12 +47,13 @@ protected:
 
 private:
   void rebuild();
-  void update_existing();
+  bool update_existing();
+  void sync_content_size();
   QWidget *card_at(const QPoint &global) const;
   QWidget *handle_for(std::uint64_t id) const;
   void try_pair(std::uint64_t source, std::uint64_t target);
   void set_transient_target(QWidget *target);
-  void update_pair_row_directions();
+  void update_headers();
   void update_transient_overlay();
   void draw_transient(QPainter &painter) const;
   void update_pair_success();
@@ -72,7 +74,9 @@ private:
   bool transient_cursor_valid_{};
   std::vector<analysis::SampleRequest> rendered_fixed_;
   std::vector<analysis::SwatchPair> rendered_pairs_;
-  std::function<QString(const analysis::Readout &, bool)> reading_formatter_;
+  struct Card;
+  std::vector<Card *> cards_;
+  AnalyzerReadings fields_;
   QIcon copy_icon_;
   QPointer<QWidget> transient_target_;
   QPointer<QWidget> drag_handle_;

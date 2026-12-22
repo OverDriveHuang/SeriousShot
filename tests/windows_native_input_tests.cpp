@@ -11,6 +11,11 @@ namespace {
 struct Receiver : QWidget {
   using QWidget::QWidget;
   int presses{}, releases{};
+  QPointF move_local, move_window;
+  void mouseMoveEvent(QMouseEvent *e) override {
+    move_local = e->position();
+    move_window = e->scenePosition();
+  }
   void mousePressEvent(QMouseEvent *) override { ++presses; }
   void mouseReleaseEvent(QMouseEvent *) override { ++releases; }
 };
@@ -35,8 +40,15 @@ void hidden_native_surface_input_and_cursor() {
   const auto point =
       MAKELPARAM(static_cast<int>(40 * scale), static_cast<int>(30 * scale));
   SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point);
+  // A grabbed move outside the underlay stays relative to the same child.
+  // Send only to this HWND and finish the gesture before any assertions.
+  SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(-1, 1));
   SendMessageW(hwnd, WM_LBUTTONUP, 0, point);
   HDRSHOT_CHECK(child.presses == 1 && child.releases == 1 && interrupted == 0);
+  HDRSHOT_CHECK_NEAR(child.move_window.x(), -1. / scale, 1e-9);
+  HDRSHOT_CHECK_NEAR(child.move_window.y(), 1. / scale, 1e-9);
+  HDRSHOT_CHECK_NEAR(child.move_local.x(), -1. / scale - child.x(), 1e-9);
+  HDRSHOT_CHECK_NEAR(child.move_local.y(), 1. / scale - child.y(), 1e-9);
   SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point);
   SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
   HDRSHOT_CHECK(child.presses == 2 && child.releases == 1 && interrupted == 1);

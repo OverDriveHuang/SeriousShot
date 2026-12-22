@@ -7,6 +7,7 @@
 #include "ui/qt/analyzer_scope_plot.hpp"
 #include "ui/qt/analyzer_swatch_panel.hpp"
 #include "ui/qt/analyzer_window.hpp"
+#include "ui/qt/analyzer_reading_grid.hpp"
 
 #include <QApplication>
 #ifdef __APPLE__
@@ -53,6 +54,7 @@
 #include <cmath>
 #include <exception>
 #include <iostream>
+#include <limits>
 
 namespace {
 using namespace hdrshot;
@@ -248,7 +250,7 @@ void new_inputs_and_preferences() {
       malformed.window.current_request().settings.reference_white_nits == 203);
 }
 
-void global_defaults_enter_real_windows_without_local_writeback() {
+void global_defaults_enter_real_windows_without_local_writeback(bool english) {
   AnalysisDefaults d;
   d.hdr_space=analysis::WorkingSpace::bt2020_pq; d.sdr_space=analysis::WorkingSpace::srgb_sdr;
   d.reference_white_nits=100; d.blur_sigma_px=2; d.sample_side=101;
@@ -259,13 +261,17 @@ void global_defaults_enter_real_windows_without_local_writeback() {
   HDRSHOT_CHECK(sdr.window.current_request().settings==analysis_settings(d,false));
   HDRSHOT_CHECK(child<QComboBox>(hdr.window,"analyzerSampleSize")->currentText().contains("101"));
   hdr.window.source_widget()->hover_changed(QPointF(48,38)); events();
-  auto* readout=child<QLabel>(hdr.window,"analyzerHoverReadout");
+  auto* readout=child<AnalyzerReadingGrid>(hdr.window,"analyzerHoverReadout");
   HDRSHOT_CHECK(readout->text().contains("Y · nit") && readout->text().contains("ICtCp I / Ct / Cp"));
-  HDRSHOT_CHECK(!readout->text().contains("线性 · nit · R") && !readout->text().contains("ITP T"));
-  // Selecting an unrelated field must not expand existing Y-only or CtCp-only choices.
+  HDRSHOT_CHECK(readout->text().contains("R / G / B · nit") &&
+                !readout->text().contains("ITP I / T / P") &&
+                !readout->text().contains("Y′"));
+  // Linear YRGB includes all four channels. Adding P3 must not enable ITP or Y′.
   child<QCheckBox>(hdr.window,"analyzerReading0")->click(); events();
-  HDRSHOT_CHECK(readout->text().contains("源线性 RGB / EDR · P3"));
-  HDRSHOT_CHECK(!readout->text().contains("线性 · nit · R") && !readout->text().contains("ITP T"));
+  HDRSHOT_CHECK(readout->text().startsWith(english ? "Linear P3 · EDR   " : "线性 P3 · EDR   "));
+  HDRSHOT_CHECK(readout->text().contains("R / G / B · nit") &&
+                !readout->text().contains("ITP I / T / P") &&
+                !readout->text().contains("Y′"));
   child<QComboBox>(hdr.window,"analyzerReferenceWhite")->setCurrentIndex(0);
   child<QComboBox>(hdr.window,"analyzerBlur")->setCurrentIndex(0); events();
   const auto prefs=hdr.window.preferences_json();
@@ -275,6 +281,523 @@ void global_defaults_enter_real_windows_without_local_writeback() {
   HDRSHOT_CHECK(next.window.current_request().settings==analysis_settings(d,true));
   HDRSHOT_CHECK(sdr.window.current_request().settings==analysis_settings(d,false));
   HDRSHOT_CHECK(d.reference_white_nits==100 && d.blur_sigma_px==2);
+}
+
+void localized_source_footer_and_hover_copy(bool english) {
+  Fixture f;
+  const QString name = english ? "Linear P3 · EDR" : "线性 P3 · EDR";
+  auto *source = f.window.source_widget();
+  auto *coord = child<QLabel>(f.window, "analyzerReadingCoordinates");
+  const auto initial = source->geometry();
+  HDRSHOT_CHECK(coord->text() == name + "　 180 × 112");
+  const int height = coord->height();
+  source->hover_changed(QPointF(42, 35));
+  events();
+  HDRSHOT_CHECK(coord->text() == name + "　 42, 35 · 1×1 / 1 px");
+  HDRSHOT_CHECK(coord->height() == height && source->geometry() == initial);
+  const auto tooltip = child<QWidget>(f.window, "analyzerHoverReadout")->toolTip();
+  HDRSHOT_CHECK(tooltip.contains("Y · nit"));
+  auto *grid = child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout");
+  grid->setFocus(Qt::TabFocusReason);
+  key(grid, Qt::Key_A, Qt::ControlModifier);
+  HDRSHOT_CHECK(grid->selected_text() == tooltip);
+  const auto selected = grid->grab().toImage();
+  const auto title = grid->cell_geometry(0, 0).bounds.topLeft() + QPoint(2, 1);
+  HDRSHOT_CHECK(selected.pixelColor(title * selected.devicePixelRatio()) == QColor("#6b6b6b"));
+  key(grid, Qt::Key_C, Qt::ControlModifier);
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() == tooltip);
+  source->hover_changed({});
+  events();
+  HDRSHOT_CHECK(coord->text() == name + "　 180 × 112");
+  HDRSHOT_CHECK(coord->height() == height && source->geometry() == initial);
+}
+
+void comparison_grid_columns_and_report(bool english) {
+  using Kind = AnalyzerReadingKind;
+  const auto name = english ? QString("Linear P3 · EDR") : QString("线性 P3 · EDR");
+  const auto title = english ? QString("Mask mean · 100 px") : QString("Mask 平均 · 100 px");
+  for (bool hdr : {false, true}) {
+    Fixture f(hdr);
+    auto *panel = child<QWidget>(f.window, "analyzerSourcePanel");
+    auto *source = f.window.source_widget();
+    auto *split = child<AnalyzerSplitPane>(f.window, "analyzerTopSplit");
+    auto *hover = child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout");
+    auto *mask = child<AnalyzerReadingGrid>(f.window, "analyzerMaskReadout");
+    auto *heading = child<QLabel>(f.window, "analyzerMaskTitle");
+    auto *coord = child<QLabel>(f.window, "analyzerReadingCoordinates");
+    const auto toggle = [&](int i, bool on) {
+      auto *box = child<QCheckBox>(f.window, qPrintable(QString("analyzerReading%1").arg(i)));
+      box->setChecked(on);
+    };
+    source->mask_changed(AnalyzerSourceMask{QRectF(40, 38, 10, 10), false});
+    source->hover_changed(QPointF(45, 42));
+    events();
+    HDRSHOT_CHECK(heading->isVisible() && heading->text() == title);
+    for (bool all : {false, true}) {
+      if (all)
+        for (int i = 0; i < 7; ++i)
+          toggle(i, true);
+      events();
+      for (int width : {535, 355}) {
+        split->set_ratio(double(width) / (split->width() - 12));
+        events();
+        HDRSHOT_CHECK(panel->width() == width);
+        HDRSHOT_CHECK(hover->width() == mask->width());
+        HDRSHOT_CHECK(hover->height() == mask->height());
+        HDRSHOT_CHECK(hover->y() >= source->geometry().bottom() + 1);
+        HDRSHOT_CHECK(hover->geometry().bottom() < coord->y());
+        HDRSHOT_CHECK(coord->geometry().bottom() < heading->y());
+        HDRSHOT_CHECK(heading->geometry().bottom() < mask->y());
+        HDRSHOT_CHECK(panel->rect().contains(mask->geometry()));
+        HDRSHOT_CHECK(coord->text().startsWith(name));
+        HDRSHOT_CHECK(coord->fontMetrics().horizontalAdvance(coord->text()) <=
+                      coord->contentsRect().width());
+        auto measured = std::make_shared<analysis::ResultData>(*f.last_result);
+        auto &local = measured->samples.at(0).mean;
+        local.source_rgb_edr = {.35, -.00001, .9};
+        local.work_rgb_nits = {10000., -1234.56, .125};
+        local.signal_rgb = {.5, -.0321, .8123};
+        local.y_nits = 40.64836;
+        local.hue_degrees = 116.34356;
+        local.chroma = .1;
+        local.perceptual = {51.86415, -.0422, .0852};
+        measured->mask_mean = local;
+        measured->mask_mean.valid_count = 100;
+        measured->mask_mean.hue_degrees.reset();
+        measured->mask_mean.chroma = 0.;
+        f.window.accept_result(measured);
+        const int rows = all ? (hdr ? 6 : 5) : 1;
+        HDRSHOT_CHECK(hover->height() == rows * hover->row_height() + 4);
+        for (auto *grid : {hover, mask}) {
+          const auto &groups = grid->groups();
+          HDRSHOT_CHECK(int(groups.size()) == rows);
+          HDRSHOT_CHECK(grid->toolTip() == grid->text() && grid->accessibleName() == grid->text());
+          const int nit = all ? 2 : 0;
+          const auto &n = groups[std::size_t(nit)];
+          HDRSHOT_CHECK(n.kind == Kind::linear_nits && n.channels.size() == 4);
+          HDRSHOT_CHECK(n.channels[0].value == "40.6484" && n.channels[1].value == "10000.0000");
+          HDRSHOT_CHECK(n.channels[2].value == "-1234.5600" && n.channels[3].value == "0.1250");
+          if (!all)
+            continue;
+          HDRSHOT_CHECK(groups[0].heading() == name && groups[0].channels[1].value == "0.0000");
+          HDRSHOT_CHECK(groups[1].unit == (hdr ? "PQ" : "sRGB") && groups[1].channels[0].name == "Y′");
+          HDRSHOT_CHECK(groups[3].kind == (hdr ? Kind::itp : Kind::lab));
+          HDRSHOT_CHECK(groups[3].channels[1].value == "-0.0422");
+          if (hdr)
+            HDRSHOT_CHECK(groups[4].kind == Kind::ictcp && groups[4].channels[1].value == "-0.0844");
+          HDRSHOT_CHECK(groups.back().kind == Kind::hue_chroma);
+          HDRSHOT_CHECK(groups.back().channels[0].value == (grid == hover ? "116.3436°" : "—"));
+          HDRSHOT_CHECK(groups.back().channels[1].value == (grid == hover ? "0.1000" : "0.0000"));
+          const int line = grid->cell_geometry(1, 1).bounds.left();
+          const auto merged = grid->cell_geometry(0, 0).bounds;
+          HDRSHOT_CHECK(merged.right() == grid->cell_geometry(1, 1).bounds.right());
+          const QImage image = grid->grab().toImage();
+          const auto at = [&](int row) {
+            return image.pixelColor(qRound(line * image.devicePixelRatio()),
+                qRound((grid->cell_geometry(row, 0).bounds.top() + 1) * image.devicePixelRatio()));
+          };
+          HDRSHOT_CHECK(at(0) == analyzer_grid_style::base && at(1) == analyzer_grid_style::rule);
+          for (int col = 1; col <= 4; ++col) {
+            const auto reference = hover->cell_geometry(2, col);
+            for (int row = col == 1 ? 1 : 0; row < 3; ++row) {
+              const auto cell = grid->cell_geometry(row, col - int(!row));
+              HDRSHOT_CHECK(cell.bounds.x() == reference.bounds.x());
+              HDRSHOT_CHECK(cell.number.right() == reference.number.right());
+              HDRSHOT_CHECK(cell.decimal_x == reference.decimal_x);
+              HDRSHOT_CHECK(cell.label.right() < cell.number.left() &&
+                            cell.number.left() < cell.decimal_x);
+            }
+          }
+        }
+        const auto dir = qEnvironmentVariable("HDRSHOT_ANALYZER_SCREENSHOT_DIR");
+        if (!dir.isEmpty()) {
+          QDir().mkpath(dir);
+          const auto suffix = QString("_grid_%1_%2_%3.png").arg(hdr ? "hdr" : "sdr").arg(width).arg(rows);
+          HDRSHOT_CHECK(panel->grab().save(dir + "/" +
+              QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz") + suffix));
+        }
+        const auto before = source->geometry();
+        const auto live = hover->text();
+        const auto report = f.window.report_plan();
+        HDRSHOT_CHECK(source->geometry() == before && hover->text() == live);
+        HDRSHOT_CHECK(report.source_rect.height == qRound(before.height() * f.window.devicePixelRatioF()));
+        const QImage page(report.underlay.rgba.data(), report.underlay.size.width,
+                          report.underlay.size.height, QImage::Format_RGBA8888);
+        const auto dpr = f.window.devicePixelRatioF();
+        const auto crop = [&](QWidget *widget, const QImage &image) {
+          const QPointF origin = QPointF(widget->mapTo(&f.window, QPoint())) * dpr;
+          return image.copy(QRect(origin.toPoint(), (QSizeF(widget->size()) * dpr).toSize()));
+        };
+        const auto render = [&] {
+          QImage screen(page.size(), QImage::Format_RGBA8888);
+          screen.setDevicePixelRatio(dpr);
+          screen.fill(Qt::transparent);
+          QPainter painter(&screen);
+          f.window.render(&painter);
+          painter.end();
+          return screen;
+        };
+        const auto screen = render();
+        HDRSHOT_CHECK(crop(mask, page) == crop(mask, screen));
+        HDRSHOT_CHECK(crop(heading, page) == crop(heading, screen));
+        HDRSHOT_CHECK(crop(hover, page) != crop(hover, screen));
+        source->hover_changed({});
+        const auto idle = render();
+        HDRSHOT_CHECK(crop(hover, page) == crop(hover, idle));
+        HDRSHOT_CHECK(crop(coord, page) == crop(coord, idle));
+        source->hover_changed(QPointF(45, 42));
+        events();
+        HDRSHOT_CHECK(source->geometry() == before);
+      }
+    }
+    toggle(3, false);
+    for (auto *grid : {hover, mask}) {
+      HDRSHOT_CHECK(grid->groups().at(1).channels.size() == 3);
+      HDRSHOT_CHECK(grid->cell_geometry(1, 1).bounds.x() == grid->cell_geometry(2, 2).bounds.x());
+      HDRSHOT_CHECK(!grid->text().contains("Y′"));
+    }
+    toggle(3, true);
+    toggle(1, false);
+    for (auto *grid : {hover, mask}) {
+      HDRSHOT_CHECK(grid->groups().at(1).kind == Kind::linear_nits);
+      HDRSHOT_CHECK(grid->groups().at(2).kind == Kind::luma && grid->text().count("Y′") == 1);
+    }
+    toggle(0, false);
+    HDRSHOT_CHECK(hover->groups().front().kind == Kind::linear_nits &&
+                  mask->groups().front().kind == Kind::linear_nits && coord->text().startsWith(name));
+    for (int i = 0; i < 7; ++i)
+      toggle(i, false);
+    events();
+    HDRSHOT_CHECK(hover->isHidden() && mask->isHidden() && hover->text().isEmpty() &&
+                  mask->text().isEmpty() && hover->height() == 0 && mask->height() == 0);
+    HDRSHOT_CHECK(heading->isVisible() && heading->text() == title &&
+                  coord->isVisible() && coord->text().startsWith(name));
+  }
+}
+
+void mask_and_hover_use_independent_linear_means(bool english) {
+  AnalysisDefaults d;
+  d.analyzer.selected.fill(true);
+  Fixture f(false, {}, &d);
+  auto *source = f.window.source_widget();
+  auto *hover = child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout");
+  auto *mask = child<AnalyzerReadingGrid>(f.window, "analyzerMaskReadout");
+  auto *heading = child<QLabel>(f.window, "analyzerMaskTitle");
+  auto *coord = child<QLabel>(f.window, "analyzerReadingCoordinates");
+  const auto invalid = english ? "No valid samples" : "无有效样本";
+  // Two black and two white pixels. The nonlinear mean must come from
+  // encoding 0.5, rather than averaging the two endpoint codes.
+  f.pixels[0] = f.pixels[180] = {0, 0, 0, 1};
+  f.pixels[1] = f.pixels[181] = {1, 1, 1, 1};
+  f.work.clear();
+  source->mask_changed(AnalyzerSourceMask{QRectF(0, 0, 2, 2), false});
+  source->hover_changed(QPointF(0, 0));
+  events();
+  const auto mean = mask->text();
+  HDRSHOT_CHECK(heading->text().endsWith(" · 4 px"));
+  HDRSHOT_CHECK(mask->groups().at(0).channels.at(0).value == "0.5000");
+  HDRSHOT_CHECK(mask->groups().at(1).channels.at(1).value == "0.7354");
+  HDRSHOT_CHECK(hover->groups().at(1).channels.at(1).value == "0.0000");
+  source->hover_changed(QPointF(1, 0));
+  events();
+  HDRSHOT_CHECK(hover->groups().at(1).channels.at(1).value == "1.0000" && mask->text() == mean);
+  child<QComboBox>(f.window, "analyzerSampleSize")->setCurrentIndex(1);
+  source->hover_changed(QPointF(2, 0));
+  events();
+  HDRSHOT_CHECK(coord->text().endsWith("2, 0 · 3×3 / 2 px") && mask->text() == mean);
+  HDRSHOT_CHECK(hover->groups().at(0).channels.at(0).value == "1.0000");
+  source->hover_changed(QPointF(8, 8));
+  events();
+  HDRSHOT_CHECK(hover->text() == invalid && coord->text().endsWith("/ 0 px") && mask->text() == mean);
+  source->hover_changed({});
+  events();
+  HDRSHOT_CHECK(hover->text().isEmpty() && coord->text().endsWith("180 × 112") && mask->text() == mean);
+  drag(mask, mask->cell_geometry(0, 1).bounds.center(), mask->cell_geometry(0, 2).bounds.center());
+  HDRSHOT_CHECK(mask->selected_text() == "0.5000\t0.5000");
+  const auto selected = mask->grab().toImage();
+  const auto cell_fill = [&](int row, int col) {
+    const auto point = mask->cell_geometry(row, col).bounds.topLeft() + QPoint(3, 1);
+    return selected.pixelColor(point * selected.devicePixelRatio());
+  };
+  HDRSHOT_CHECK(cell_fill(0, 0) == QColor("#252525"));
+  HDRSHOT_CHECK(cell_fill(0, 1) == QColor("#6b6b6b"));
+  HDRSHOT_CHECK(cell_fill(0, 2) == QColor("#6b6b6b"));
+  HDRSHOT_CHECK(cell_fill(0, 3) == QColor("#252525"));
+  HDRSHOT_CHECK(cell_fill(1, 0) == QColor("#343434"));
+  key(mask, Qt::Key_C, Qt::ControlModifier);
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() == mask->selected_text());
+  source->mask_changed(AnalyzerSourceMask{QRectF(1, 0, 1, 2), false});
+  HDRSHOT_CHECK(mask->text() == "—" && !heading->text().contains("4 px"));
+  HDRSHOT_CHECK(mask->selected_text().isEmpty());
+  events();
+  HDRSHOT_CHECK(heading->text().endsWith(" · 2 px") && mask->groups().at(0).channels.at(0).value == "1.0000");
+  source->mask_changed(AnalyzerSourceMask{QRectF(.1, .1, .1, .1), false});
+  events();
+  HDRSHOT_CHECK(mask->text() == invalid && heading->text().endsWith(" · 0 px"));
+  child<QToolButton>(f.window, "analyzerTool3")->click();
+  events();
+  HDRSHOT_CHECK(mask->isHidden() && heading->isHidden() && mask->text().isEmpty());
+}
+
+void comparison_readouts_follow_one_completion() {
+  AnalysisDefaults d;
+  d.analyzer.selected.fill(true);
+  Fixture f(true, {}, &d);
+  auto *source = f.window.source_widget();
+  auto *hover = child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout");
+  auto *mask = child<AnalyzerReadingGrid>(f.window, "analyzerMaskReadout");
+  auto *title = child<QLabel>(f.window, "analyzerMaskTitle");
+  auto *coord = child<QLabel>(f.window, "analyzerReadingCoordinates");
+  source->mask_changed(AnalyzerSourceMask{QRectF(20, 20, 80, 40), false});
+  source->hover_changed(QPointF(45, 42));
+  events();
+  const auto initial = f.last_result;
+  const auto input = hover->groups().at(0).channels[0].value;
+  const auto original_mask = mask->text();
+  const auto original_hover = hover->text();
+  HDRSHOT_CHECK(title->text().endsWith("3200 px"));
+  analysis::Request pending;
+  f.window.set_request_handler([&](auto request) { pending = request; });
+  const auto completed = [&](const analysis::Request &request) {
+    auto work = analysis::prepare_work({180, 112}, f.pixels, request.settings);
+    HDRSHOT_CHECK(work.has_value());
+    auto result = analysis::analyze_cpu({180, 112}, f.pixels, work.value(), request);
+    HDRSHOT_CHECK(result.has_value());
+    return std::make_shared<analysis::ResultData>(std::move(result.value()));
+  };
+  source->hover_changed(QPointF(83, 42));
+  events();
+  const auto earlier = completed(pending);
+  source->hover_changed(QPointF(45, 42));
+  events();
+  const auto latest = completed(pending);
+  HDRSHOT_CHECK(coord->text().contains("45, 42") && hover->text() == original_hover);
+  f.window.accept_result(earlier);
+  HDRSHOT_CHECK(coord->text().contains("83, 42") && hover->text() != original_hover);
+  f.window.accept_result(latest);
+  f.window.accept_result(earlier);
+  HDRSHOT_CHECK(coord->text().contains("45, 42") && hover->text() == original_hover);
+  auto *sample = child<QComboBox>(f.window, "analyzerSampleSize");
+  sample->setCurrentIndex(1);
+  events();
+  const auto three = completed(pending);
+  sample->setCurrentIndex(0);
+  events();
+  f.window.accept_result(three);
+  HDRSHOT_CHECK(hover->text() == "—" && coord->text().endsWith("180 × 112"));
+  HDRSHOT_CHECK(mask->text() == original_mask);
+  auto wrong = completed(pending);
+  wrong->samples.front().request.respect_mask = false;
+  f.window.accept_result(wrong);
+  HDRSHOT_CHECK(hover->text() == "—" && mask->text() == original_mask);
+  f.window.accept_result(completed(pending));
+  HDRSHOT_CHECK(hover->text() == original_hover);
+  source->hover_changed({});
+  source->hover_changed(QPointF(45, 42));
+  HDRSHOT_CHECK(coord->text().endsWith("180 × 112") && hover->text() == "—");
+  events();
+  f.window.accept_result(completed(pending));
+  HDRSHOT_CHECK(hover->text() == original_hover);
+
+  auto *space = child<QComboBox>(f.window, "analyzerWorkingSpace");
+  space->setCurrentIndex(3);
+  events();
+  const auto wide = completed(pending);
+  space->setCurrentIndex(1);
+  child<QComboBox>(f.window, "analyzerReferenceWhite")->setCurrentIndex(1);
+  events();
+  const auto sdr = completed(pending);
+  f.window.accept_result(wide);
+  f.window.accept_result(initial);
+  HDRSHOT_CHECK(mask->text() == "—" && hover->text() == "—");
+  HDRSHOT_CHECK(mask->height() == hover->height() && hover->height() == 5 * hover->row_height() + 4);
+  HDRSHOT_CHECK(!title->text().contains("3200") && coord->text().endsWith("180 × 112"));
+  f.window.accept_result(sdr);
+  HDRSHOT_CHECK(hover->groups().at(0).channels[0].value == input);
+  HDRSHOT_CHECK(mask->groups().at(3).kind == AnalyzerReadingKind::lab);
+  HDRSHOT_CHECK(title->text().endsWith("3200 px") && coord->text().contains("45, 42"));
+  child<QComboBox>(f.window, "analyzerBlur")->setCurrentIndex(1);
+  HDRSHOT_CHECK(mask->text() == "—" && hover->text() == "—");
+  events();
+  f.window.accept_result(completed(pending));
+  HDRSHOT_CHECK(hover->text() != "—" && mask->text() != "—");
+  const auto canvas = source->geometry();
+  source->gesture_changed(true);
+  source->mask_changed(AnalyzerSourceMask{QRectF(10, 12, 10, 20), false});
+  HDRSHOT_CHECK(mask->text() == "—" && !title->text().contains("3200"));
+  HDRSHOT_CHECK(hover->text().isEmpty() && source->geometry() == canvas);
+  events();
+  const auto stale_mask = completed(pending);
+  source->mask_changed(AnalyzerSourceMask{QRectF(12, 14, 10, 10), false});
+  events();
+  f.window.accept_result(stale_mask);
+  HDRSHOT_CHECK(mask->text() == "—" && !title->text().contains("200"));
+  f.window.accept_result(completed(pending));
+  HDRSHOT_CHECK(title->text().endsWith("100 px") && mask->text() != "—");
+  source->gesture_changed(false);
+  events();
+  f.window.accept_result(completed(pending));
+  HDRSHOT_CHECK(coord->text().endsWith("45, 42 · 1×1 / 0 px"));
+  HDRSHOT_CHECK(title->text().endsWith("100 px") && source->geometry() == canvas);
+  // Export immediately, before the queued layout pass from a menu toggle.
+  child<QCheckBox>(f.window, "analyzerReading6")->setChecked(false);
+  const auto plan = f.window.report_plan();
+  events();
+  HDRSHOT_CHECK(plan.source_rect.height == qRound(source->height() * f.window.devicePixelRatioF()));
+}
+
+void comparison_tables_fit_small_screen_with_false_color() {
+  auto *screen = QGuiApplication::screens().at(1);
+  AnalysisDefaults d;
+  d.analyzer.selected.fill(true);
+  AnalyzerWindow window({std::make_shared<FixtureSource>(), 1, true}, {}, nullptr, &d);
+  window.move(screen->availableGeometry().topLeft());
+  (void)window.winId();
+  window.windowHandle()->setScreen(screen);
+  window.show();
+  events();
+  window.resize(920, 640);
+  child<QComboBox>(window, "analyzerSourceMode")->setCurrentIndex(1);
+  window.source_widget()->mask_changed(AnalyzerSourceMask{QRectF(0, 0, 100, 50), false});
+  auto *split = child<AnalyzerSplitPane>(window, "analyzerTopSplit");
+  split->set_ratio(.01);
+  events();
+  auto *panel = child<QWidget>(window, "analyzerSourcePanel");
+  auto *grid = child<AnalyzerReadingGrid>(window, "analyzerMaskReadout");
+  std::cout << "READING_LAYOUT window=" << window.width() << 'x' << window.height()
+            << " panel=" << panel->width() << 'x' << panel->height()
+            << " canvas=" << window.source_widget()->height() << " mean_end="
+            << grid->geometry().bottom() << " row=" << grid->row_height() << std::endl;
+  const auto dir = qEnvironmentVariable("HDRSHOT_ANALYZER_SCREENSHOT_DIR");
+  if (!dir.isEmpty()) {
+    QDir().mkpath(dir);
+    HDRSHOT_CHECK(panel->grab().save(dir + "/" +
+        QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz") + "_small_screen.png"));
+  }
+  HDRSHOT_CHECK(window.height() <= screen->availableGeometry().height() - 32);
+  HDRSHOT_CHECK(panel->rect().contains(grid->geometry()));
+  HDRSHOT_CHECK(window.source_widget()->height() >= 50);
+  HDRSHOT_CHECK(grid->row_height() >= grid->fontMetrics().height());
+  window.hide();
+}
+
+void comparison_tables_fit_constrained_source() {
+  AnalysisDefaults d;
+  d.analyzer.selected.fill(true);
+  d.sample_side = 101;
+  Fixture f(true, {}, &d);
+  auto &window = f.window;
+  auto *panel = child<QWidget>(window, "analyzerSourcePanel");
+  auto *source = window.source_widget();
+  auto *hover = child<AnalyzerReadingGrid>(window, "analyzerHoverReadout");
+  auto *mean = child<AnalyzerReadingGrid>(window, "analyzerMaskReadout");
+  auto *coordinate = child<QLabel>(window, "analyzerReadingCoordinates");
+  auto *title = child<QLabel>(window, "analyzerMaskTitle");
+  auto *status = child<QLabel>(window, "analyzerStatus");
+  window.add_swatch({44, 40}, 101);
+  window.add_swatch({68, 43}, 11);
+  child<QComboBox>(window, "analyzerSourceMode")->setCurrentIndex(1);
+  source->mask_changed(AnalyzerSourceMask{QRectF(0, 0, 180, 112), false});
+  source->hover_changed(QPointF(76, 52));
+  for (const auto *name : {"analyzerTopSplit", "analyzerBottomSplit", "analyzerMainSplit"})
+    child<AnalyzerSplitPane>(window, name)->set_ratio(.01);
+  events();
+  // Exercise the actual client sizes after the screen cap, independently of
+  // the offscreen plugin's desktop size and the test's scale factor.
+  window.setMinimumHeight(640);
+  for (bool invalid : {false, true}) {
+    if (invalid) {
+      f.pixels.front()[0] = std::numeric_limits<float>::quiet_NaN();
+      f.work.clear();
+      source->hover_changed(QPointF(77, 52));
+    }
+    for (int height : {656, 688, 826}) {
+      window.resize(920, height);
+      events();
+      HDRSHOT_CHECK(window.size() == QSize(920, height));
+      HDRSHOT_CHECK(status->isVisible() == invalid);
+      HDRSHOT_CHECK(hover->groups().size() == 6 && mean->groups().size() == 6);
+      HDRSHOT_CHECK(panel->width() == 350);
+      std::cout << "READING_CONSTRAINED height=" << height << " invalid=" << invalid
+                << " panel=" << panel->height() << " canvas=" << source->height()
+                << " mean_end=" << mean->geometry().bottom() << std::endl;
+      HDRSHOT_CHECK(source->height() >= 15);
+      HDRSHOT_CHECK(hover->geometry().bottom() < coordinate->y());
+      HDRSHOT_CHECK(coordinate->geometry().bottom() < title->y());
+      HDRSHOT_CHECK(title->geometry().bottom() < mean->y());
+      HDRSHOT_CHECK(panel->contentsRect().contains(mean->geometry()));
+      HDRSHOT_CHECK(hover->row_height() >= hover->fontMetrics().height());
+      HDRSHOT_CHECK(mean->row_height() >= mean->fontMetrics().height());
+      int bottom = -1;
+      for (int i = 0; i < panel->layout()->count(); ++i) {
+        auto *widget = panel->layout()->itemAt(i)->widget();
+        HDRSHOT_CHECK(widget->isVisible() && widget->y() > bottom);
+        bottom = widget->geometry().bottom();
+      }
+    }
+  }
+}
+
+void fixed_grid_uses_actual_channel_counts() {
+  AnalyzerReadings fields;
+  fields.selected.fill(true);
+  analysis::Readout sample;
+  sample.valid_count = 1;
+  sample.y_nits = 40.64836;
+  sample.work_rgb_nits = {10000., -1234.56, .125};
+  sample.hue_degrees = 190.; // Exercise digits in the Hue row, not the undefined-hue dash.
+  const auto groups = analyzer_reading_groups(sample, fields,
+      analysis::WorkingSpace::display_p3_pq, AnalyzerReadingMode::fixed);
+  AnalyzerReadingGrid primary(AnalyzerReadingGrid::Layout::primary);
+  AnalyzerReadingGrid fixed(AnalyzerReadingGrid::Layout::fixed);
+  for (int w : {215, 272, 292, 503}) {
+    primary.resize(w, 36);
+    for (const auto &group : groups) {
+      primary.set_groups({group});
+      const auto first_cell = primary.cell_geometry(0, 1);
+      HDRSHOT_CHECK(first_cell.label.bottom() <= first_cell.number.top());
+      HDRSHOT_CHECK(first_cell.number.left() < first_cell.decimal_x && first_cell.decimal_x < first_cell.number.right());
+      HDRSHOT_CHECK(primary.cell_geometry(0, int(group.channels.size())).bounds.right() == w - 1);
+      HDRSHOT_CHECK(!primary.grab().isNull());
+      // Render the stacked text without the parent's background. Skip the
+      // vertical rule at the start of each channel.
+      for (const auto scale : {1.25, 1.75, 2.}) {
+        QImage ink(qRound(w * scale), qRound(primary.height() * scale), QImage::Format_ARGB32_Premultiplied);
+        ink.setDevicePixelRatio(scale);
+        ink.fill(Qt::transparent);
+        primary.render(&ink, {}, {}, QWidget::DrawChildren);
+        for (int col = 1; col <= int(group.channels.size()); ++col) {
+          const auto bounds = primary.cell_geometry(0, col).bounds;
+          int first = ink.height(), last = -1;
+          for (int y = 0; y < ink.height(); ++y)
+            for (int x = qRound((bounds.left() + 2) * scale); x < qRound(bounds.right() * scale); ++x) {
+              if (qAlpha(ink.pixel(x, y)) < 64) continue;
+              first = std::min(first, y);
+              last = std::max(last, y);
+            }
+          HDRSHOT_CHECK(first > 0 && first < ink.height() / 2 && last > ink.height() / 2 && last < ink.height() - 1);
+          if (std::abs(first - (ink.height() - 1 - last)) > qCeil(2 * scale))
+            std::cerr << "primary " << group.channels[std::size_t(col - 1)].name.toStdString()
+                      << ' ' << group.channels[std::size_t(col - 1)].value.toStdString() << " w=" << w
+                      << " scale=" << scale << " margins=" << first << '/' << ink.height() - 1 - last << '\n';
+          HDRSHOT_CHECK(std::abs(first - (ink.height() - 1 - last)) <= qCeil(2 * scale));
+        }
+      }
+    }
+    fixed.resize(w, 144);
+    fixed.set_groups({groups.begin() + 1, groups.end()});
+    HDRSHOT_CHECK(fixed.groups().at(1).channels.at(0).value == "40.65");
+    for (int col = 1; col <= 4; ++col) {
+      const auto a = fixed.cell_geometry(0, col);
+      const auto b = fixed.cell_geometry(1, col);
+      HDRSHOT_CHECK(a.decimal_x == b.decimal_x && a.number.left() < a.decimal_x);
+    }
+    HDRSHOT_CHECK(fixed.cell_geometry(0, 1).bounds.width() < fixed.cell_geometry(2, 1).bounds.width());
+    HDRSHOT_CHECK(fixed.cell_geometry(2, 1).bounds.width() < fixed.cell_geometry(4, 1).bounds.width());
+    HDRSHOT_CHECK(!fixed.grab().isNull());
+  }
+  fixed.set_groups({});
+  HDRSHOT_CHECK(fixed.height() == 0 && fixed.text().isEmpty());
 }
 
 void bounded_layout_and_visibility() {
@@ -411,6 +934,403 @@ void sample_sizes_and_fixed_mask_independence() {
   HDRSHOT_CHECK(bounds == QRectF(0, 0, 51, 51));
 }
 
+std::vector<analysis::SampleRequest> fixed_samples(const AnalyzerWindow &window) {
+  auto samples = window.current_request().samples;
+  std::erase_if(samples, [](const auto &s) { return s.id == 0; });
+  return samples;
+}
+
+void picker_hits_visible_marks_only() {
+  AnalyzerSourceView source;
+  source.resize(320, 240);
+  source.set_source_size({201, 201});
+  source.set_transform({false, 1., {}});
+  source.set_tools(true, false, false);
+  source.show();
+  auto *surface = source.presentation_surface();
+  events();
+  const QPointF center(160, 120);
+  const auto check = [&](QPointF point, Qt::CursorShape expected) {
+    mouse(surface, QEvent::MouseMove, point, Qt::NoButton, Qt::NoButton);
+    HDRSHOT_CHECK(source.cursor().shape() == expected);
+    HDRSHOT_CHECK(surface->cursor().shape() == expected);
+  };
+  source.set_pins({{42, {100, 100}, 1}});
+  const auto retained = source.retained_overlay(2.);
+  check(center + QPointF(0, -13), Qt::SizeAllCursor); // hollow cap
+  check(center + QPointF(0, 3), Qt::SizeAllCursor);
+  check(center + QPointF(0, 3.01), Qt::CrossCursor);
+  const double label_right = 9 + source.fontMetrics().horizontalAdvance("#42") + 6;
+  check(center + QPointF(label_right + .1, -11), Qt::CrossCursor);
+  check(center + QPointF(label_right - .1, -11), Qt::SizeAllCursor);
+  // Compare the cap, far from the ordinary picker cross at the label.
+  const QRect cap(310, 201, 20, 20);
+  HDRSHOT_CHECK(source.presentation_overlay(2.).copy(cap) != retained.copy(cap));
+  HDRSHOT_CHECK(source.retained_overlay(2.) == retained);
+  QEvent leave(QEvent::Leave);
+  QApplication::sendEvent(surface, &leave);
+  HDRSHOT_CHECK(source.cursor().shape() == Qt::CrossCursor);
+  HDRSHOT_CHECK(source.presentation_overlay(2.) == retained);
+
+  // The ordinary yellow box remains through exactly four DIPs. A true
+  // drag only previews the original pin, even when over another pin.
+  source.set_sample_size(31);
+  source.set_pins({{42, {100, 100}, 1}, {43, {110, 100}, 1}});
+  int moves = 0;
+  source.pin_moved = [&](std::uint64_t id, QPoint pixel) {
+    HDRSHOT_CHECK(id == 42);
+    ++moves;
+    source.set_pins({{id, pixel, 1}, {43, {110, 100}, 1}});
+  };
+  mouse(surface, QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+  HDRSHOT_CHECK(QWidget::mouseGrabber() == &source);
+  QEvent child_ungrab(QEvent::UngrabMouse);
+  QApplication::sendEvent(surface, &child_ungrab);
+  HDRSHOT_CHECK(source.dragging());
+  mouse(&source, QEvent::MouseMove, center + QPointF(4, 0), Qt::NoButton, Qt::LeftButton);
+  HDRSHOT_CHECK(moves == 0 && source.presentation_overlay(1.).pixelColor(164, 135).alpha());
+  const auto end = center + QPointF(10, 0);
+  mouse(&source, QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+  HDRSHOT_CHECK(!source.presentation_overlay(1.).pixelColor(170, 135).alpha());
+  const QRect crossing(165, 101, 10, 10);
+  HDRSHOT_CHECK(source.presentation_overlay(1.).copy(crossing) !=
+                source.retained_overlay(1.).copy(crossing));
+  const auto cached = source.presentation_overlay(1.).cacheKey();
+  mouse(&source, QEvent::MouseMove, end + QPointF(.1, 0), Qt::NoButton, Qt::LeftButton);
+  HDRSHOT_CHECK(source.presentation_overlay(1.).cacheKey() == cached);
+  mouse(&source, QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+  HDRSHOT_CHECK(moves == 1 && source.presentation_overlay(1.).pixelColor(170, 135).alpha());
+  source.pin_moved = {};
+  source.set_pins({{42, {100, 100}, 1}});
+  mouse(surface, QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+  HDRSHOT_CHECK(source.dragging() && source.cursor().shape() == Qt::SizeAllCursor);
+  source.hide(); // No intervening Leave or release.
+  HDRSHOT_CHECK(!source.dragging() && !source.transient_visible());
+  source.show();
+  HDRSHOT_CHECK(!source.transient_visible() && source.cursor().shape() == Qt::CrossCursor);
+  check(center, Qt::SizeAllCursor);
+  source.set_transform({false, 1., {0, -122.5}});
+  check({160, 0}, Qt::CrossCursor); // needle including its dark stroke is offscreen
+  source.set_pins({{1, {100, 100}, 31}});
+  source.set_transform({false, 1., {0, -107}});
+  check({160, 0}, Qt::CrossCursor); // cropped top is not a new edge
+  check({175.5, 0}, Qt::SizeAllCursor);
+  source.set_pins({{1, {100, 100}, 101}});
+  source.set_transform({false, 4., {}});
+  check(center, Qt::CrossCursor); // all four edges outside
+  source.set_transform({false, 1., {}});
+  check(center + QPointF(53.5, 0), Qt::SizeAllCursor);
+  check(center + QPointF(53.51, 0), Qt::CrossCursor);
+
+  // At 2x the source extends past every viewport edge. Points on the right
+  // and bottom boundaries are outside even when a pin is within reach.
+  source.set_transform({false, 2., {}});
+  source.set_pins({{1, {179, 100}, 1}, {2, {100, 159}, 1}});
+  int added = 0;
+  source.pin_requested = [&](QPointF, int) { ++added; };
+  for (auto edge : {QPointF(320, 120), QPointF(160, 240)}) {
+    const auto inside = edge - QPointF(.25, .25);
+    check(inside, Qt::SizeAllCursor);
+    HDRSHOT_CHECK(source.transient_visible());
+    check(edge, Qt::CrossCursor);
+    HDRSHOT_CHECK(!source.transient_visible());
+    mouse(surface, QEvent::MouseButtonPress, inside, Qt::LeftButton, Qt::LeftButton);
+    mouse(&source, QEvent::MouseButtonRelease, edge, Qt::LeftButton, Qt::NoButton);
+    HDRSHOT_CHECK(!source.transient_visible() && added == 0);
+  }
+  click(surface, {0, 0});
+  HDRSHOT_CHECK(added == 1);
+  source.pin_requested = {};
+}
+
+void picker_drag_sizes_threshold_and_overlap() {
+  Fixture f;
+  f.window.set_request_handler({});
+  auto *source = f.window.source_widget();
+  auto *surface = source->presentation_surface();
+  child<QToolButton>(f.window, "analyzerTool1")->click();
+  source->set_transform({false, 1.25, {.25, -.125}});
+  const auto center = source->local_at({90.5, 55.5});
+  std::uint64_t id = 0;
+  for (const int side : {1, 3, 5, 11, 31, 101}) {
+    f.window.clear_swatches();
+    f.window.add_swatch({90, 55}, side);
+    ++id;
+    const auto from = side == 1 ? center + QPointF(15, -10)
+                                : center + QPointF(1, 1) * (.625 * side);
+    const auto to = from + QPointF(11., -8.);
+    mouse(surface, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+    mouse(source, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+    const auto preview = fixed_samples(f.window);
+    HDRSHOT_CHECK(preview.size() == 1 && preview[0].id == id);
+    HDRSHOT_CHECK(preview[0].x == 99 && preview[0].y == 49);
+    HDRSHOT_CHECK(preview[0].side == std::uint32_t(side) && !preview[0].respect_mask);
+    // The final position may only arrive with the button release.
+    mouse(source, QEvent::MouseButtonRelease, from + QPointF(17., 9.),
+          Qt::LeftButton, Qt::NoButton);
+    const auto saved = fixed_samples(f.window);
+    HDRSHOT_CHECK(saved.size() == 1 && saved[0].x == 104 && saved[0].y == 62);
+  }
+  drag(surface, source->local_at({155, 62.5}), {-1000, -1000});
+  auto fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 1 && fixed[0].x == 0 && fixed[0].y == 0);
+  HDRSHOT_CHECK(fixed[0].side == 101 && source->sample_bounds({0, 0}, 101) == QRectF(0, 0, 51, 51));
+  // Grab the visible number above the image. The original centre stays at
+  // the clipped corner, independent of the visible 51x51 rectangle's centre.
+  const auto label = source->local_at({0, 0}) + QPointF(5, -10);
+  drag(surface, label, label + QPointF(25, 5));
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed[0].x == 20 && fixed[0].y == 4);
+  drag(surface, source->local_at({71, 55}), {3000, 3000});
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed[0].x == 179 && fixed[0].y == 111);
+
+  f.window.clear_swatches();
+  source->set_transform({false, 64., {.125, -.25}});
+  const auto high = source->local_at({90.5, 55.5});
+  f.window.add_swatch({90, 55}, 1);
+  drag(surface, high, high + QPointF(5, 0)); // latched, still inside original pixel
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 1 && fixed[0].x == 90);
+  drag(surface, high, high + QPointF(32., -32.));
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 1 && fixed[0].x == 91 && fixed[0].y == 55);
+
+  f.window.clear_swatches();
+  source->set_transform({false, 1., {}});
+  const auto p = source->local_at({90.5, 55.5});
+  f.window.add_swatch({90, 55}, 1);
+  child<QComboBox>(f.window, "analyzerSampleSize")->setCurrentIndex(3);
+  const auto release_only = [&](QPointF from, double dx) {
+    mouse(surface, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+    mouse(source, QEvent::MouseButtonRelease, from + QPointF(dx, 0),
+          Qt::LeftButton, Qt::NoButton);
+  };
+  release_only(p, 4.01);
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 1 && fixed[0].x == 94);
+  release_only(p + QPointF(4, 0), 4.);
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 2 && fixed[1].x == 98 && fixed[1].side == 11);
+  release_only(p - QPointF(40, 0), 10.); // no hit at press
+  HDRSHOT_CHECK(fixed_samples(f.window).size() == 2);
+
+  f.window.clear_swatches();
+  f.window.add_swatch({90, 55}, 31);
+  f.window.add_swatch({92, 55}, 31);
+  drag(surface, p + QPointF(15.5, 0), p + QPointF(25.5, 0)); // nearest, not last
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed[0].x == 100 && fixed[1].x == 92);
+  f.window.add_swatch({100, 55}, 31);
+  drag(surface, p + QPointF(25.5, 0), p + QPointF(15.5, 0));
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 3 && fixed[0].x == 100 && fixed[2].x == 90);
+  // The third label covers the last box's left side, and takes priority.
+  f.window.add_swatch({90, 31}, 31);
+  drag(surface, p + QPointF(-15.5, -24), p + QPointF(-15.5, -14));
+  fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed[2].y == 65 && fixed[3].y == 31);
+}
+
+void picker_drag_recovers_after_interruption() {
+  Fixture f;
+  f.window.set_request_handler({});
+  auto *source = f.window.source_widget();
+  auto *surface = source->presentation_surface();
+  auto *picker = child<QToolButton>(f.window, "analyzerTool1");
+  picker->click();
+  f.window.add_swatch({90, 55}, 1);
+  source->set_transform({false, 2., {}});
+  const auto p = source->local_at({90.5, 55.5});
+  const auto q = p + QPointF(40, 20);
+  int confirmations = 0;
+  f.window.set_close_confirmation([&] { ++confirmations; return false; });
+  const auto preview = [&] {
+    mouse(surface, QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton);
+    mouse(source, QEvent::MouseMove, q, Qt::NoButton, Qt::LeftButton);
+    const auto moved = fixed_samples(f.window);
+    HDRSHOT_CHECK(moved.size() == 1 && moved[0].x == 110 && moved[0].y == 65);
+    HDRSHOT_CHECK(source->cursor().shape() == Qt::SizeAllCursor);
+  };
+  const auto rolled_back = [&] {
+    HDRSHOT_CHECK(!source->dragging());
+    mouse(surface, QEvent::MouseButtonRelease, q, Qt::LeftButton, Qt::NoButton);
+    const auto fixed = fixed_samples(f.window);
+    HDRSHOT_CHECK(fixed.size() == 1 && fixed[0].x == 90 && fixed[0].y == 55);
+    HDRSHOT_CHECK(source->cursor().shape() != Qt::SizeAllCursor);
+  };
+  preview();
+  key(surface, Qt::Key_Escape);
+  rolled_back();
+  HDRSHOT_CHECK(confirmations == 0);
+  for (auto type : {QEvent::UngrabMouse, QEvent::WindowDeactivate}) {
+    preview();
+    QEvent interrupted(type);
+    QApplication::sendEvent(source, &interrupted);
+    rolled_back();
+
+    // The last reported position falls on the original cap after rollback,
+    // but Leave makes that position stale before the interruption arrives.
+    mouse(surface, QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton);
+    mouse(source, QEvent::MouseMove, p - QPointF(0, 8), Qt::NoButton, Qt::LeftButton);
+    HDRSHOT_CHECK(fixed_samples(f.window).at(0).y == 51);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(surface, &leave);
+    HDRSHOT_CHECK(source->dragging());
+    QApplication::sendEvent(source, &interrupted);
+    events();
+    rolled_back();
+    HDRSHOT_CHECK(!source->transient_visible());
+    const auto request = f.window.current_request();
+    HDRSHOT_CHECK(std::none_of(request.samples.begin(), request.samples.end(),
+                               [](const auto &s) { return s.id == 0; }));
+    mouse(surface, QEvent::MouseMove, p, Qt::NoButton, Qt::NoButton);
+    HDRSHOT_CHECK(source->transient_visible() && source->cursor().shape() == Qt::SizeAllCursor);
+  }
+  mouse(surface, QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton);
+  mouse(source, QEvent::MouseMove, p - QPointF(0, 8), Qt::NoButton, Qt::LeftButton);
+  key(surface, Qt::Key_Escape);
+  HDRSHOT_CHECK(fixed_samples(f.window).at(0).y == 55 && confirmations == 0);
+  HDRSHOT_CHECK(source->transient_visible() && source->cursor().shape() == Qt::SizeAllCursor);
+  child<QToolButton>(f.window, "analyzerTool2")->click();
+  HDRSHOT_CHECK(source->cursor().shape() == Qt::CrossCursor);
+  picker->click();
+  HDRSHOT_CHECK(source->cursor().shape() == Qt::SizeAllCursor);
+  preview();
+  child<QToolButton>(f.window, "analyzerTool0")->click();
+  rolled_back();
+  HDRSHOT_CHECK(source->cursor().shape() == Qt::OpenHandCursor);
+  picker->click();
+  preview();
+  QNativeGestureEvent begin(Qt::BeginNativeGesture, QPointingDevice::primaryPointingDevice(),
+                            2, q, q, source->mapToGlobal(q.toPoint()), 0, {});
+  QApplication::sendEvent(surface, &begin);
+  rolled_back();
+  HDRSHOT_CHECK(!source->transient_visible());
+  mouse(surface, QEvent::MouseMove, p, Qt::NoButton, Qt::NoButton);
+  preview();
+  mouse(source, QEvent::MouseMove, p, Qt::NoButton, Qt::LeftButton);
+  mouse(source, QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton);
+  HDRSHOT_CHECK(fixed_samples(f.window).size() == 1);
+  preview();
+  f.window.clear_swatches();
+  HDRSHOT_CHECK(!source->dragging());
+  mouse(source, QEvent::MouseButtonRelease, q, Qt::LeftButton, Qt::NoButton);
+  HDRSHOT_CHECK(fixed_samples(f.window).empty());
+
+  f.window.add_swatch({90, 55}, 1);
+  drag(surface, p, q);
+  key(surface, Qt::Key_Escape);
+  HDRSHOT_CHECK(confirmations == 1 && fixed_samples(f.window).at(0).x == 110);
+
+  // A close request cancels a live gesture before any confirmation.
+  mouse(surface, QEvent::MouseButtonPress, q, Qt::LeftButton, Qt::LeftButton);
+  mouse(source, QEvent::MouseMove, p, Qt::NoButton, Qt::LeftButton);
+  HDRSHOT_CHECK(!f.window.close());
+  HDRSHOT_CHECK(!source->dragging() && confirmations == 1 &&
+                fixed_samples(f.window).at(0).x == 110);
+
+  // Destroy a native-child owner with a preview and grab still outstanding.
+  auto closing = std::make_unique<AnalyzerWindow>(
+      analysis::Input{std::make_shared<FixtureSource>(), 1, true});
+  closing->show();
+  child<QToolButton>(*closing, "analyzerTool1")->click();
+  closing->add_swatch({90, 55}, 1);
+  QPointer<AnalyzerSourceView> active = closing->source_widget();
+  auto *native = active->presentation_surface();
+  events();
+  const auto start = active->local_at({90.5, 55.5});
+  mouse(native, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+  mouse(active, QEvent::MouseMove, start + QPointF(30, 0), Qt::NoButton, Qt::LeftButton);
+  HDRSHOT_CHECK(active->dragging() && fixed_samples(*closing).at(0).x > 90);
+  closing.reset();
+  events();
+  HDRSHOT_CHECK(!active && !QWidget::mouseGrabber());
+}
+
+void picker_drag_preserves_pairs_and_restores_stationary_hover() {
+  Fixture f;
+  f.window.resize(1280, 1000);
+  f.add_samples();
+  auto *panel = child<AnalyzerSwatchPanel>(f.window, "analyzerSwatchPanel");
+  for (auto id : {"analyzerSwatchPairHandle1", "analyzerSwatchPairHandle3"}) {
+    auto *handle = child<QToolButton>(f.window, id);
+    click(handle, handle->rect().center());
+    auto *card = child<QWidget>(f.window, "analyzerSwatch2");
+    click(card, card->rect().center());
+  }
+  const auto pairs = panel->pair_model().pairs();
+  HDRSHOT_CHECK(pairs.size() == 2);
+  child<QToolButton>(f.window, "analyzerTool1")->click();
+  auto *source = f.window.source_widget();
+  auto *surface = source->presentation_surface();
+  source->set_transform({false, 2., {}});
+  wait_events(250);
+  auto *bar = child<QScrollArea>(f.window, "analyzerSwatchScroll")->verticalScrollBar();
+  bar->setValue(bar->maximum() / 2);
+  const int scroll_offset = bar->value();
+  QPointer<QWidget> original_card = child<QWidget>(f.window, "analyzerSwatch2");
+  QPointer<QWidget> original_pair = child<QWidget>(f.window, "analyzerSwatchPairRow1_2");
+  QPointer<QToolButton> original_copy = child<QToolButton>(f.window, "analyzerCopySwatch2");
+  const auto before = f.last_result;
+  const auto from = source->local_at({101, 42.5}); // right edge of #2
+  const auto to = from + QPointF(60, 18);
+  mouse(surface, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+  mouse(source, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+  const auto preview = f.last_result;
+  HDRSHOT_CHECK(original_card && original_pair && original_copy);
+  HDRSHOT_CHECK(bar->value() == scroll_offset);
+  original_copy->click();
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text().startsWith("#2 · 115, 51 · 31×31\nY · nit"));
+  HDRSHOT_CHECK(!QGuiApplication::clipboard()->text().contains("Δ"));
+  HDRSHOT_CHECK(preview->samples.size() == 3 && preview->revision > before->revision);
+  const auto pending = panel->pair_model().evaluate(f.window.current_request(), before);
+  HDRSHOT_CHECK(pending.size() == 2 && pending[0].state == analysis::PairState::pending &&
+                pending[1].state == analysis::PairState::pending);
+  const auto ready = panel->pair_model().evaluate(f.window.current_request(), preview);
+  HDRSHOT_CHECK(ready[0].value && ready[1].value);
+  HDRSHOT_CHECK(!pending[0].value && !pending[1].value);
+  mouse(surface, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+  HDRSHOT_CHECK(panel->pair_model().pairs() == pairs);
+  const auto fixed = fixed_samples(f.window);
+  HDRSHOT_CHECK(fixed.size() == 3 && fixed[1].id == 2 && fixed[1].side == 31 &&
+                fixed[1].x == 115 && fixed[1].y == 51 && !fixed[1].respect_mask);
+  HDRSHOT_CHECK(f.last_result->revision > preview->revision);
+  HDRSHOT_CHECK(std::any_of(f.last_result->samples.begin(), f.last_result->samples.end(),
+      [](const auto &s) { return !s.request.id && s.request.x == 131 &&
+                                 s.request.y == 51 && s.request.respect_mask; }));
+  HDRSHOT_CHECK(source->cursor().shape() == Qt::SizeAllCursor);
+  const auto held = source->retained_overlay(1.);
+  HDRSHOT_CHECK(held != source->presentation_overlay(1.));
+  const auto report = f.window.report_plan();
+  const QImage overlay(report.overlay.rgba.data(), report.overlay.size.width,
+                       report.overlay.size.height, QImage::Format_RGBA8888);
+  const auto area = report.source_rect;
+  HDRSHOT_CHECK(overlay.copy(area.x, area.y, area.width, area.height) ==
+                source->retained_overlay(source->devicePixelRatioF()));
+
+  // Same statistics and coordinates but a different mask policy cannot export.
+  int exported = 0;
+  f.window.set_export_handler([&](auto, auto) { ++exported; });
+  auto wrong = std::make_shared<analysis::ResultData>(*f.last_result);
+  for (auto &s : wrong->samples)
+    if (s.request.id == 2)
+      s.request.respect_mask = true;
+  f.window.accept_result(wrong);
+  HDRSHOT_CHECK(original_card && original_pair && original_copy);
+  original_copy->click();
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() == "#2 · 115, 51 · 31×31\n—");
+  HDRSHOT_CHECK(child<QLabel>(f.window, "analyzerSwatchPairValue1_2")->text() == "—");
+  HDRSHOT_CHECK(child<QWidget>(f.window, "analyzerSwatchPairComponents2_3")
+                    ->accessibleName().count("—") == 4);
+  auto *save = child<QToolButton>(f.window, "analyzerSave");
+  save->click();
+  HDRSHOT_CHECK(exported == 0);
+  f.window.accept_result(f.last_result);
+  save->click();
+  HDRSHOT_CHECK(exported == 1);
+}
+
 void all_modes_and_colorize() {
   Fixture f;
   auto *kind = child<QComboBox>(f.window, "analyzerWaveKind");
@@ -519,6 +1439,168 @@ void report_keeps_visible_geometry_and_source_hole() {
   HDRSHOT_CHECK(plan.overlay.rgba.size() == plan.underlay.rgba.size());
   HDRSHOT_CHECK(std::any_of(plan.overlay.rgba.begin(), plan.overlay.rgba.end(),
                             [](std::uint8_t c) { return c != 0; }));
+}
+
+void invalid_warning_keeps_export_viewports() {
+  AnalysisDefaults d;
+  d.analyzer.selected.fill(true);
+  Fixture f(true, {}, &d);
+  auto &window = f.window;
+  window.resize(1280, 1050);
+  auto *source = window.source_widget();
+  auto *status = child<QLabel>(window, "analyzerStatus");
+  auto *scroll = child<QScrollArea>(window, "analyzerSwatchScroll");
+  auto *bar = scroll->verticalScrollBar();
+  f.pixels.front()[0] = std::numeric_limits<float>::quiet_NaN();
+  f.work.clear();
+  for (int i = 1; i <= 8; ++i)
+    window.add_swatch({double(i * 10), 35}, 11);
+  source->mask_changed(AnalyzerSourceMask{QRectF(0, 0, 137, 70), false});
+  source->hover_changed(QPointF(103, 23));
+  events();
+  source->set_transform({false, 2., QPointF(-110., -22.)});
+  wait_events(300);
+  HDRSHOT_CHECK(f.last_result->invalid_count == 1 && status->isVisible());
+  const auto warning = status->text();
+  HDRSHOT_CHECK(!warning.isEmpty() && bar->maximum() > 0);
+  for (bool copy : {false, true}) {
+    bar->setValue(copy ? bar->maximum() : bar->maximum() / 2);
+    events();
+    const auto rect = source->geometry();
+    const auto view = window.source_view();
+    const auto viewport = scroll->viewport()->geometry();
+    const int offset = bar->value(), limit = bar->maximum();
+    const auto unchanged = [&] {
+      return status->isVisible() && status->text() == warning &&
+             source->geometry() == rect && scroll->viewport()->geometry() == viewport &&
+             bar->value() == offset && bar->maximum() == limit;
+    };
+    int exports = 0;
+    bool matches = false;
+    window.set_export_handler([&](analysis::ExportAction action, analysis::ReportPlan plan) {
+      ++exports;
+      window.set_export_busy(true);
+      matches = action == (copy ? analysis::ExportAction::copy_analysis
+                                : analysis::ExportAction::save_analysis) &&
+                plan.source_rect.height == view.target_size.height &&
+                plan.source_rect.width == view.target_size.width &&
+                plan.source_view.offset_x == view.offset_x &&
+                plan.source_view.offset_y == view.offset_y &&
+                plan.source_view.scale == view.scale && unchanged();
+    });
+    child<QToolButton>(window, copy ? "analyzerCopy" : "analyzerSave")->click();
+    HDRSHOT_CHECK(exports == 1 && matches);
+    window.set_export_busy(false);
+    HDRSHOT_CHECK(unchanged());
+    wait_events(220);
+    HDRSHOT_CHECK(unchanged());
+    window.set_export_handler({});
+  }
+}
+
+void transient_status_stays_out_of_reports() {
+  Fixture f;
+  auto &window = f.window;
+  window.resize(1280, 1050);
+  auto *source = window.source_widget();
+  auto *status = child<QLabel>(window, "analyzerStatus");
+  auto *copy = child<QToolButton>(window, "analyzerCopy");
+  wait_events(300);
+  HDRSHOT_CHECK(status->isHidden());
+  analysis::Request held;
+  window.set_request_handler([&](auto request) { held = std::move(request); });
+  std::optional<analysis::ReportPlan> report;
+  window.set_export_handler([&](auto, auto plan) {
+    window.set_export_busy(true);
+    report = std::move(plan);
+  });
+  // Read the actual rendered row. A successful delivery must not imprint
+  // transient text even if that text is still needed in the live window.
+  const auto export_row = [&] {
+    const auto rect = status->geometry();
+    const auto canvas = source->geometry();
+    const auto view = window.source_view();
+    const qreal scale = window.devicePixelRatioF();
+    report.reset();
+    copy->click();
+    HDRSHOT_CHECK(report.has_value());
+    HDRSHOT_CHECK(source->geometry() == canvas && status->geometry() == rect);
+    HDRSHOT_CHECK(report->source_rect.height == view.target_size.height);
+    HDRSHOT_CHECK(report->source_view.scale == view.scale &&
+                  report->source_view.offset_y == view.offset_y);
+    const auto &page = report->underlay;
+    QImage image(page.rgba.data(), page.size.width, page.size.height, QImage::Format_RGBA8888);
+    auto row = image.copy(qRound(rect.x() * scale), qRound(rect.y() * scale),
+                          qRound(rect.width() * scale), qRound(rect.height() * scale));
+    HDRSHOT_CHECK(!row.isNull());
+    return row;
+  };
+  const auto check_row = [](const QImage &row, bool warning) {
+    int ink = 0;
+    for (int y = 0; y < row.height(); ++y)
+      for (int x = 0; x < row.width(); ++x) {
+        const auto pixel = row.pixelColor(x, y);
+        HDRSHOT_CHECK(pixel.red() <= pixel.green() + 10);
+        ink += pixel.green() > 100;
+      }
+    HDRSHOT_CHECK(warning ? ink > 20 : ink == 0);
+  };
+  window.add_swatch({10, 10}, 11);
+  wait_events(220);
+  copy->click();
+  wait_events(220);
+  HDRSHOT_CHECK(!report && status->isVisible() &&
+                status->text() == qtTrId("analyzer.updating"));
+  child<QToolButton>(window, "analyzerClearSwatches")->click();
+  wait_events(220);
+  check_row(export_row(), false);
+  window.set_export_busy(false);
+
+  const auto complete = [&] {
+    auto work = analysis::prepare_work({180, 112}, f.pixels, held.settings);
+    HDRSHOT_CHECK(work.has_value());
+    auto result = analysis::analyze_cpu({180, 112}, f.pixels, work.value(), held);
+    HDRSHOT_CHECK(result.has_value());
+    window.accept_result(std::make_shared<analysis::ResultData>(std::move(result.value())));
+    events();
+  };
+  complete();
+  HDRSHOT_CHECK(status->isHidden());
+  // A hover-only failure leaves the earlier, compatible statistics usable.
+  source->hover_changed(QPointF(72, 40));
+  events();
+  window.accept_error(held.revision, "Hover failed");
+  events();
+  check_row(export_row(), false);
+  window.set_export_busy(false);
+  HDRSHOT_CHECK(status->isVisible() && status->text() == "Hover failed");
+  complete();
+  HDRSHOT_CHECK(status->isHidden());
+  window.show_error("Copy failed");
+  events();
+  check_row(export_row(), false);
+  HDRSHOT_CHECK(status->isVisible() && status->text() == "Copy failed");
+  window.set_export_busy(false);
+  HDRSHOT_CHECK(status->isHidden());
+
+  // Retry after the host reports a delivery failure. The existing sample
+  // warning belongs in the report, while the previous error does not.
+  f.pixels.front()[0] = std::numeric_limits<float>::quiet_NaN();
+  source->hover_changed(QPointF(78, 40));
+  events();
+  complete();
+  HDRSHOT_CHECK(status->isVisible() && !status->property("error").toBool());
+  const auto warning = status->text();
+  check_row(export_row(), true);
+  window.set_export_busy(false);
+  window.show_error("Copy failed");
+  events();
+  check_row(export_row(), true);
+  HDRSHOT_CHECK(status->isVisible() && status->text() == "Copy failed");
+  window.set_export_busy(false);
+  HDRSHOT_CHECK(status->isVisible() && status->text() == warning);
+  window.set_export_handler({});
+  window.set_request_handler({});
 }
 
 void display_errors_stay_on_screen_without_changing_reports() {
@@ -1017,6 +2099,8 @@ void close_dialog_stays_dark_with_light_and_dark_application_palettes() {
     palette.setColor(QPalette::WindowText, dark ? Qt::white : Qt::black);
     palette.setColor(QPalette::Button, dark ? QColor("#303030") : QColor("#eeeeee"));
     palette.setColor(QPalette::ButtonText, dark ? Qt::white : Qt::black);
+    palette.setColor(QPalette::Highlight, QColor("#0066ff"));
+    palette.setColor(QPalette::Accent, QColor("#0066ff"));
     QApplication::setPalette(palette);
     // Escape/Continue retain analysis; Enter and explicit End close it.
     for (int action = 0; action < 4; ++action) {
@@ -1034,16 +2118,23 @@ void close_dialog_stays_dark_with_light_and_dark_application_palettes() {
           HDRSHOT_CHECK(box->escapeButton()->text() == QStringLiteral("继续分析 · Esc"));
           HDRSHOT_CHECK(box->escapeButton() != box->defaultButton());
           auto check_dark = [&] {
+            auto *gain = child<QLineEdit>(f.window, "analyzerVectorGain");
+            auto *check = child<QCheckBox>(f.window, "analyzerVisible0");
+            for (auto group : {QPalette::Active, QPalette::Inactive}) {
+              HDRSHOT_CHECK(gain->palette().color(group, QPalette::Highlight) == QColor("#6b6b6b"));
+              HDRSHOT_CHECK(gain->palette().color(group, QPalette::HighlightedText) == Qt::white);
+              HDRSHOT_CHECK(check->palette().color(group, QPalette::Accent) == QColor("#6b6b6b"));
+            }
             const auto image = box->grab().toImage();
-            HDRSHOT_CHECK(image.pixelColor(2, 2) == QColor("#202124"));
+            HDRSHOT_CHECK(image.pixelColor(2, 2) == QColor("#212121"));
             auto *label = box->findChild<QLabel *>("qt_msgbox_label");
             HDRSHOT_CHECK(label);
-            HDRSHOT_CHECK(label->palette().color(QPalette::WindowText) == QColor("#e9ebef"));
+            HDRSHOT_CHECK(label->palette().color(QPalette::WindowText) == QColor("#ebebeb"));
             QPushButton *end = nullptr;
             for (auto *button : box->buttons()) {
               const bool destructive = box->buttonRole(button) == QMessageBox::DestructiveRole;
-              HDRSHOT_CHECK(button->palette().color(QPalette::ButtonText) == QColor(destructive ? analyzer_control_style::danger_foreground : "#e9ebef"));
-              HDRSHOT_CHECK(button->palette().color(QPalette::Button) == QColor(destructive ? analyzer_control_style::danger_normal : "#30343b"));
+              HDRSHOT_CHECK(button->palette().color(QPalette::ButtonText) == QColor(destructive ? analyzer_control_style::danger_foreground : "#ebebeb"));
+              HDRSHOT_CHECK(button->palette().color(QPalette::Button) == QColor(destructive ? analyzer_control_style::danger_normal : "#343434"));
               if (destructive) end = qobject_cast<QPushButton *>(button);
             }
             HDRSHOT_CHECK(end && end == box->defaultButton());
@@ -1074,6 +2165,8 @@ void close_dialog_stays_dark_with_light_and_dark_application_palettes() {
             check_dark();
             QWidget ordinary_window;
             HDRSHOT_CHECK(ordinary_window.palette().color(QPalette::Window) == changed.color(QPalette::Window));
+            HDRSHOT_CHECK(ordinary_window.palette().color(QPalette::Highlight) == changed.color(QPalette::Highlight));
+            HDRSHOT_CHECK(ordinary_window.palette().color(QPalette::Accent) == changed.color(QPalette::Accent));
             key(box, Qt::Key_Escape);
           } else if (action == 1) {
             box->escapeButton()->click();
@@ -1208,15 +2301,16 @@ void pending_settings_do_not_relabel_old_results() {
   child<QComboBox>(f.window, "analyzerWorkingSpace")->setCurrentIndex(1);
   HDRSHOT_CHECK(f.window.vectorscope_plot()->is_pending());
   HDRSHOT_CHECK(f.window.waveform_plot()->is_pending());
-  auto *swatch = child<QWidget>(f.window, "analyzerSwatch1");
-  bool placeholder = false;
-  for (auto *label : swatch->findChildren<QLabel *>()) {
-    placeholder = placeholder || label->text().contains("—");
-    HDRSHOT_CHECK(!label->text().contains("Y · nit"));
-  }
-  HDRSHOT_CHECK(placeholder);
+  auto *primary = child<AnalyzerReadingGrid>(f.window, "analyzerSwatchPrimary1");
+  HDRSHOT_CHECK(primary->isVisible() && primary->groups().size() == 1);
+  HDRSHOT_CHECK(primary->groups()[0].kind == AnalyzerReadingKind::linear_nits);
+  for (const auto &channel : primary->groups()[0].channels)
+    HDRSHOT_CHECK(channel.value == "—");
+  child<QToolButton>(f.window, "analyzerCopySwatch1")->click();
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() == "#1 · 20, 20 · 1×1\n—");
   events();
   f.window.accept_result(f.last_result);
+  HDRSHOT_CHECK(primary->groups()[0].channels[0].value == "—");
   HDRSHOT_CHECK(f.window.vectorscope_plot()->is_pending());
   auto work = analysis::prepare_work({180, 112}, f.pixels, pending.settings);
   HDRSHOT_CHECK(work.has_value());
@@ -1227,7 +2321,9 @@ void pending_settings_do_not_relabel_old_results() {
       std::make_shared<analysis::ResultData>(std::move(next.value())));
   events();
   HDRSHOT_CHECK(!f.window.vectorscope_plot()->is_pending());
+  HDRSHOT_CHECK(primary->groups()[0].channels[0].value != "—");
   child<QComboBox>(f.window, "analyzerBlur")->setCurrentIndex(1);
+  HDRSHOT_CHECK(primary->groups()[0].channels[0].value == "—");
   HDRSHOT_CHECK(f.window.vectorscope_plot()->is_pending());
 }
 
@@ -1275,7 +2371,7 @@ void lagged_hover_keeps_completed_markers_until_replaced() {
   analysis::Request pending;
   f.window.set_request_handler([&](auto r) { pending = r; });
   auto *source = f.window.source_widget();
-  auto *readout = child<QLabel>(f.window, "analyzerHoverReadout");
+  auto *readout = child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout");
   const auto complete = [&](const analysis::Request &r) {
     auto next = analysis::analyze_cpu({180, 112}, f.pixels, f.work, r);
     HDRSHOT_CHECK(next.has_value());
@@ -1371,7 +2467,7 @@ void native_surface_hover_and_interrupted_gesture_recover() {
   HDRSHOT_CHECK(source->transform().pan == QPointF(0, 10));
   source->fit();
   mouse(surface, QEvent::MouseMove, p, Qt::NoButton, Qt::NoButton);
-  HDRSHOT_CHECK(child<QLabel>(f.window, "analyzerHoverReadout")->text().contains("Y · nit"));
+  HDRSHOT_CHECK(child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout")->text().contains("Y · nit"));
   child<QToolButton>(f.window, "analyzerTool1")->click();
   QNativeGestureEvent begin(Qt::BeginNativeGesture, QPointingDevice::primaryPointingDevice(), 2,
                             p, p, source->mapToGlobal(p.toPoint()), 0, {});
@@ -1406,7 +2502,7 @@ void native_surface_hover_and_interrupted_gesture_recover() {
                                      sample.x == int(std::floor(recovered_source.x())) &&
                                      sample.y == int(std::floor(recovered_source.y()));
                             }));
-  HDRSHOT_CHECK(child<QLabel>(f.window, "analyzerHoverReadout")->text().contains("Y · nit"));
+  HDRSHOT_CHECK(child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout")->text().contains("Y · nit"));
   // Wheel streams can lose ScrollEnd by the same route.
   phased_wheel(Qt::ScrollBegin);
   HDRSHOT_CHECK(!source->transient_visible());
@@ -1915,6 +3011,7 @@ void popup_hover_is_visible_for_all_combos() {
     std::cout << "HOVER " << c->objectName().toStdString() << ' ' << before.name().toStdString() << " -> " << after.name().toStdString() << '\n';
     HDRSHOT_CHECK(after != before);
     HDRSHOT_CHECK(after.blue() > before.blue() + 25);
+    HDRSHOT_CHECK(before == QColor("#343434") && after == QColor("#6b6b6b"));
     const auto directory = qEnvironmentVariable("HDRSHOT_ANALYZER_SCREENSHOT_DIR");
     if (!directory.isEmpty() && c->objectName() == "analyzerWorkingSpace") {
       QDir().mkpath(directory);
@@ -1938,7 +3035,9 @@ void popup_hover_is_visible_for_all_combos() {
     const auto sample = [&] { const auto image = menu->grab().toImage(); return image.pixelColor(int(at.x()*image.devicePixelRatio()),int(at.y()*image.devicePixelRatio())); };
     const auto before = sample();
     mouse(menu,QEvent::MouseMove,at,Qt::NoButton,Qt::NoButton);
-    HDRSHOT_CHECK(sample().blue() > before.blue()+25);
+    const auto after = sample();
+    HDRSHOT_CHECK(after.blue() > before.blue()+25);
+    HDRSHOT_CHECK(before == QColor("#343434") && after == QColor("#6b6b6b"));
     menu->hide();
   }
 }
@@ -2175,12 +3274,12 @@ void swatch_pairs_use_real_clicks_and_local_updates() {
   HDRSHOT_CHECK(child<QWidget>(f.window, "analyzerSwatchPairRow1_3"));
   HDRSHOT_CHECK(f.requests == requests_before);
 
-  auto *primary = child<QLabel>(f.window, "analyzerSwatchReadout1");
+  auto *primary = child<AnalyzerReadingGrid>(f.window, "analyzerSwatchPrimary1");
   HDRSHOT_CHECK(primary->text().contains("Y · nit"));
   HDRSHOT_CHECK(primary->text().contains("R / G / B · nit"));
   for(const auto* name : {"analyzerReading4","analyzerReading5","analyzerReading6"}) child<QCheckBox>(f.window,name)->setChecked(true);
-  primary = child<QLabel>(f.window, "analyzerSwatchReadout1");
-  HDRSHOT_CHECK(primary->text().contains("Hue / Chroma · TP"));
+  auto *rest = child<AnalyzerReadingGrid>(f.window, "analyzerSwatchReadout1");
+  HDRSHOT_CHECK(rest->text().contains("Hue / Chroma · TP"));
   QPointer<QWidget> stable_handle =
       child<QToolButton>(f.window, "analyzerSwatchPairHandle1");
   const auto value_before =
@@ -2336,8 +3435,10 @@ void swatch_handles_click_drag_and_curve() {
     for (int x = int(std::lround((source_port.x() + 5) * curve.devicePixelRatio()));
          x < curve.width(); ++x) {
       const auto color = curve.pixelColor(x, y);
-      if (color.alpha() > 100 && color.blue() > 150 &&
-          color.green() > 130 && color.red() < 190)
+      // The translucent overlay is premultiplied. Allow rounding when
+      // recovering the neutral #bfbfbf stroke from partially covered pixels.
+      if (color.alpha() > 100 && std::abs(color.red() - 191) <= 2 &&
+          color.red() == color.green() && color.green() == color.blue())
         bends_into_gutter = true;
     }
   HDRSHOT_CHECK(bends_into_gutter);
@@ -2501,8 +3602,10 @@ void swatch_rebuild_preserves_scroll_after_layout() {
   QObject::disconnect(direct_connection);
   HDRSHOT_CHECK(direct_scrolled);
   HDRSHOT_CHECK(bar->value() == 37);
-  request.samples.front().side = 5;
-  result->samples.front().request.side = 5;
+  // Change the range deliberately: side changes alone now reuse the card.
+  request.samples.push_back({19, 8, 5, 5, false});
+  result->samples.push_back(result->samples.front());
+  result->samples.back().request = request.samples.back();
   int user_position = -1;
   const auto wheel_connection = QObject::connect(
       bar, &QScrollBar::rangeChanged, &panel, [&](int, int maximum) {
@@ -2564,7 +3667,7 @@ void swatch_pair_success_feedback_lifecycle() {
                       report.underlay.size.height, QImage::Format_RGBA8888);
   const int dpr = int(std::lround(f.window.devicePixelRatioF()));
   HDRSHOT_CHECK(report_image.pixelColor(row_point.x() * dpr, row_point.y() * dpr) ==
-                QColor("#202328"));
+                QColor("#232323"));
   wait_events(260);
   HDRSHOT_CHECK_NEAR(opacity("1_2"), 1.0, .001);
   capture("click_final");
@@ -2605,6 +3708,335 @@ void swatch_pair_success_feedback_lifecycle() {
   HDRSHOT_CHECK(f.requests == requests_after_deletion);
 }
 
+void inspect_fixed_card_widths(Fixture &f, bool english) {
+  auto request = f.window.current_request();
+  auto samples = std::make_shared<analysis::ResultData>(*f.last_result);
+  auto &a = samples->samples.at(0).mean;
+  auto &b = samples->samples.at(1).mean;
+  const auto one = a.source_rgb_edr, two = b.source_rgb_edr;
+  AnalyzerReadings fields;
+  fields.selected.fill(true);
+  AnalyzerSwatchPanel panel(&f.window);
+  panel.set_copy_icon(child<QToolButton>(f.window, "analyzerCopySwatch1")->icon());
+  panel.set_samples_and_result(request, samples, fields);
+  panel.resize(535, 540);
+  panel.show();
+  panel.raise();
+  for (const auto *name : {"analyzerSwatchPairHandle1", "analyzerSwatchPairHandle2"})
+    panel.findChild<QToolButton *>(name)->click();
+  wait_events(510);
+  auto *value = panel.findChild<QLabel *>("analyzerSwatchPairValue1_2");
+  auto *components = panel.findChild<QWidget *>("analyzerSwatchPairComponents1_2");
+  auto *unlink = panel.findChild<QToolButton *>("analyzerUnlinkSwatchPair1_2");
+  auto *scroll = panel.findChild<QScrollArea *>("analyzerSwatchScroll");
+  auto grid = [&](const char *name) {
+    auto *g = dynamic_cast<AnalyzerReadingGrid *>(panel.findChild<QWidget *>(name));
+    HDRSHOT_CHECK(g);
+    return g;
+  };
+  auto *p = grid("analyzerSwatchPrimary1"), *q = grid("analyzerSwatchPrimary2");
+  auto *table = grid("analyzerSwatchReadout2");
+  const auto capture = [&](QString state, int width) {
+    panel.resize(width, 540);
+    events();
+    HDRSHOT_CHECK(scroll->horizontalScrollBar()->maximum() == 0);
+    HDRSHOT_CHECK(scroll->verticalScrollBar()->maximum() == 0);
+    const auto local_rect = [&](QWidget *widget) {
+      return QRect(widget->mapTo(&panel, QPoint()), widget->size());
+    };
+    const auto title = local_rect(panel.findChild<QWidget *>("analyzerSwatchLabel2"));
+    const auto copy = local_rect(panel.findChild<QToolButton *>("analyzerCopySwatch2"));
+    const auto main = local_rect(q);
+    HDRSHOT_CHECK(main.left() == local_rect(p).left() && main.width() == p->width());
+    if (width == 535) {
+      HDRSHOT_CHECK(title.right() < main.left() && main.right() < copy.left());
+    } else {
+      HDRSHOT_CHECK(title.bottom() < main.top() && title.left() == main.left());
+    }
+    HDRSHOT_CHECK(local_rect(value).right() < local_rect(unlink).left());
+    HDRSHOT_CHECK(local_rect(value).bottom() < local_rect(components).top());
+    HDRSHOT_CHECK(panel.rect().contains(local_rect(unlink)) && panel.rect().contains(local_rect(components)));
+    for (int i = 1; i <= int(p->groups().front().channels.size()); ++i)
+      HDRSHOT_CHECK(p->cell_geometry(0, i).decimal_x == q->cell_geometry(0, i).decimal_x);
+    if (table->isVisible()) {
+      auto image = table->grab().toImage();
+      const auto at = [&](int x, int y) {
+        return image.pixelColor(qRound(x * image.devicePixelRatio()), qRound(y * image.devicePixelRatio()));
+      };
+      for (int j = 0; j < int(table->groups().size()); ++j) {
+        const int y = table->cell_geometry(j, 0).bounds.top() + 1;
+        HDRSHOT_CHECK(at(1, y) == (j % 2 ? analyzer_grid_style::alternate : analyzer_grid_style::base));
+        for (int i = 1; i <= int(table->groups()[std::size_t(j)].channels.size()); ++i) {
+          const auto cell = table->cell_geometry(j, i);
+          HDRSHOT_CHECK(at(cell.bounds.left(), y) == analyzer_grid_style::rule);
+          HDRSHOT_CHECK(cell.label.right() < cell.number.left() && cell.number.left() < cell.decimal_x);
+        }
+      }
+    }
+    const auto dir = qEnvironmentVariable("HDRSHOT_SWATCH_PAIR_SCREENSHOT_DIR");
+    if (!dir.isEmpty()) {
+      QDir().mkpath(dir);
+      const auto stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz");
+      HDRSHOT_CHECK(panel.grab().save(dir + "/" + stamp + (english ? "_en_" : "_zh_") +
+                                      state + "_" + QString::number(width) + ".png"));
+    }
+  };
+  for (bool hdr : {false, true}) {
+    samples->settings.working_space = request.settings.working_space = hdr
+        ? analysis::WorkingSpace::display_p3_pq : analysis::WorkingSpace::display_p3_sdr;
+    a = analysis::make_readout(one, one, 1, 0, samples->settings);
+    b = analysis::make_readout(two, two, 1, 0, samples->settings);
+    panel.set_samples_and_result(request, samples, fields);
+    for (int width : {320, 355, 535})
+      capture(hdr ? "hdr" : "sdr", width);
+  }
+  const analysis::Rgb cyan{.05, .9, 1.1}, pink{10000. / 203., .1, 1.};
+  a = analysis::make_readout(cyan, cyan, 1, 0, samples->settings);
+  b = analysis::make_readout(pink, pink, 1, 0, samples->settings);
+  panel.set_samples_and_result(request, samples, fields);
+  HDRSHOT_CHECK(value->text() == "406.33");
+  HDRSHOT_CHECK(components->accessibleName().simplified() == "ΔI +215.73 ΔH -283.90 (-173.6°) ΔC +194.85");
+  capture("long_all", 320);
+  panel.resize(320, 270);
+  events();
+  HDRSHOT_CHECK(scroll->verticalScrollBar()->maximum() > 0);
+  HDRSHOT_CHECK(scroll->horizontalScrollBar()->maximum() == 0);
+  scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+  HDRSHOT_CHECK(unlink->mapTo(scroll->viewport(), unlink->rect().bottomRight()).x() <
+                scroll->viewport()->width());
+  HDRSHOT_CHECK(table->cell_geometry(0, 2).decimal_x == table->cell_geometry(1, 2).decimal_x);
+  HDRSHOT_CHECK(table->cell_geometry(1, 2).decimal_x ==
+                grid("analyzerSwatchReadout1")->cell_geometry(1, 2).decimal_x);
+  fields.selected[0] = false;
+  panel.set_samples_and_result(request, samples, fields);
+  capture("encoded", 535);
+  panel.set_samples_and_result(request, samples);
+  HDRSHOT_CHECK(q->groups().front().channels[1].value == "10000.00");
+  for (int width : {320, 355, 535})
+    capture("long", width);
+
+  a.perceptual = {.35, .0984807753, -.0173648178};
+  b.perceptual = {.349999, .0984807753, .0173648178};
+  panel.set_samples_and_result(request, samples);
+  HDRSHOT_CHECK(components->accessibleName().simplified() == "ΔI 0.00 ΔH +25.01 (+20.0°) ΔC 0.00");
+  a.perceptual = {.35, .0001, 0};
+  panel.set_samples_and_result(request, samples);
+  HDRSHOT_CHECK(components->accessibleName().contains("(—)") && value->text() != "—");
+  a.valid_count = 0;
+  panel.set_samples_and_result(request, samples);
+  HDRSHOT_CHECK(value->text() == "—" && value->toolTip() ==
+                (english ? "No valid paired samples" : "配对样本无有效值"));
+  HDRSHOT_CHECK(components->accessibleName().count("—") == 4);
+  const auto fixed = request.samples;
+  for (int key = 0; key < 4; ++key) {
+    request.samples = fixed;
+    auto &sample = request.samples[1];
+    if (key == 0) ++sample.x;
+    if (key == 1) ++sample.y;
+    if (key == 2) sample.side = 5;
+    if (key == 3) sample.respect_mask = true;
+    panel.set_samples_and_result(request, samples);
+    HDRSHOT_CHECK(value->toolTip() == (english ? "Waiting for current samples" : "配对结果等待当前采样完成"));
+    HDRSHOT_CHECK(q->groups().front().channels[0].value == "—");
+    HDRSHOT_CHECK(q == grid("analyzerSwatchPrimary2"));
+  }
+}
+
+void fixed_card_report_after_scrollbar_change() {
+  AnalysisDefaults settings;
+  settings.analyzer.selected.fill(true);
+  Fixture f(true, {}, &settings);
+  auto &win = f.window;
+  win.add_swatch({42, 35}, 11);
+  win.add_swatch({116, 26}, 5);
+  events();
+  child<QToolButton>(win, "analyzerSwatchPairHandle1")->click();
+  child<QToolButton>(win, "analyzerSwatchPairHandle2")->click();
+  win.resize(1280, 1150);
+  child<AnalyzerSplitPane>(win, "analyzerMainSplit")->set_ratio(.58);
+  auto *bottom = child<AnalyzerSplitPane>(win, "analyzerBottomSplit");
+  bottom->set_ratio(500. / (bottom->width() - 12));
+  events();
+  auto *scroll = child<QScrollArea>(win, "analyzerSwatchScroll");
+  auto *bar = scroll->verticalScrollBar();
+  auto *viewport = scroll->viewport();
+  const auto fragment = [&] {
+    const auto plan = win.report_plan();
+    const QImage page(plan.underlay.rgba.data(), plan.underlay.size.width,
+                      plan.underlay.size.height, QImage::Format_RGBA8888);
+    const auto scale = win.devicePixelRatioF();
+    return page.copy(QRect((QPointF(viewport->mapTo(&win, QPoint())) * scale).toPoint(),
+                           (QSizeF(viewport->size()) * scale).toSize()));
+  };
+  // Removing the first group frees enough space to drop the scrollbar.
+  // When the viewport crosses 495 DIP, each header loses its second line.
+  child<QCheckBox>(win, "analyzerReading6")->setChecked(false);
+  child<QCheckBox>(win, "analyzerReading5")->setChecked(false);
+  events();
+  bar->setValue(bar->maximum());
+  child<QCheckBox>(win, "analyzerReading0")->setChecked(false);
+  const auto immediate = fragment();
+  const auto position = bar->value();
+  const auto range = bar->maximum();
+  events();
+  HDRSHOT_CHECK(immediate == fragment());
+  HDRSHOT_CHECK(position == bar->value() && range == bar->maximum());
+}
+
+void fixed_cards_and_pairs(bool english) {
+  fixed_card_report_after_scrollbar_change();
+  using Kind = AnalyzerReadingKind;
+  AnalysisDefaults settings;
+  settings.analyzer.selected.fill(true);
+  Fixture f(true, {}, &settings);
+  auto &win = f.window;
+  // Two pixels from the approved comparison, converted from linear sRGB to P3.
+  const auto put_pixel = [&](int x, int y, double r, double g, double b) {
+    using namespace analysis_math_double;
+    auto rgb = rgb_from_xyz(xyz_from_rgb(a3(r, g, b), 0), 1);
+    f.pixels[std::size_t(y * 180 + x)] = {float(rgb.x), float(rgb.y), float(rgb.z), 1};
+  };
+  put_pixel(20, 20, .50, .08, .025);
+  put_pixel(45, 42, .40, .155, .06);
+  f.work.clear();
+  win.add_swatch({20, 20}, 1);
+  win.add_swatch({45, 42}, 1);
+  events();
+  inspect_fixed_card_widths(f, english);
+  const auto pair = [&](bool reverse) {
+    child<QToolButton>(win, reverse ? "analyzerSwatchPairHandle2" : "analyzerSwatchPairHandle1")->click();
+    child<QToolButton>(win, reverse ? "analyzerSwatchPairHandle1" : "analyzerSwatchPairHandle2")->click();
+  };
+  pair(false);
+  // Do not dispatch the deferred pair rebuild before requesting the report.
+  const auto immediate = win.report_plan();
+  auto *row = child<QFrame>(win, "analyzerSwatchPairRow1_2");
+  HDRSHOT_CHECK(row->parentWidget() == child<QWidget>(win, "analyzerSwatch2"));
+  auto *total = child<QLabel>(win, "analyzerSwatchPairValue1_2");
+  auto *terms = child<QWidget>(win, "analyzerSwatchPairComponents1_2");
+  HDRSHOT_CHECK(total->text() == "52.63" && total->font().bold());
+  HDRSHOT_CHECK(terms->accessibleName().simplified() == "ΔI +12.05 ΔH +15.03 (+9.6°) ΔC -48.98");
+  auto *primary = child<AnalyzerReadingGrid>(win, "analyzerSwatchPrimary2");
+  auto *rest = child<AnalyzerReadingGrid>(win, "analyzerSwatchReadout2");
+  auto *copy = child<QToolButton>(win, "analyzerCopySwatch2");
+  auto *bar = child<QScrollArea>(win, "analyzerSwatchScroll")->verticalScrollBar();
+  const auto check_primary = [&](Kind kind, std::size_t cells) {
+    for (auto *grid : {primary, child<AnalyzerReadingGrid>(win, "analyzerSwatchPrimary1")}) {
+      HDRSHOT_CHECK(grid->isVisible() && grid->groups().size() == 1);
+      HDRSHOT_CHECK(grid->groups().front().kind == kind);
+      HDRSHOT_CHECK(grid->groups().front().channels.size() == cells);
+    }
+  };
+  const auto toggle = [&](int i, bool on) {
+    child<QCheckBox>(win, QString("analyzerReading%1").arg(i).toUtf8().constData())->setChecked(on);
+  };
+  events();
+  check_primary(Kind::source_linear, 3);
+  HDRSHOT_CHECK(primary->groups().front().heading() == (english ? "Linear P3 · EDR" : "线性 P3 · EDR"));
+  HDRSHOT_CHECK(rest->groups().size() == 5 && rest->groups().at(1).channels[0].value == "40.65");
+  copy->click();
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() ==
+                "#2 · 45, 42 · 1×1\n" + primary->text() + "\n" + rest->text());
+  HDRSHOT_CHECK(!QGuiApplication::clipboard()->text().contains("Δ"));
+
+  // Compare the scrolled card fragment including the full pair during the
+  // success fade with a stable report of the same unmodified result.
+  bar->setValue(bar->maximum() - 3);
+  const int offset = bar->value();
+  const auto fragment = [&](const QImage &page) {
+    auto *viewport = child<QScrollArea>(win, "analyzerSwatchScroll")->viewport();
+    auto scale = win.devicePixelRatioF();
+    return page.copy(QRect((QPointF(viewport->mapTo(&win, QPoint())) * scale).toPoint(),
+                          (QSizeF(viewport->size()) * scale).toSize()));
+  };
+  const auto crop = [&](const analysis::ReportPlan &plan) {
+    return fragment(QImage(plan.underlay.rgba.data(), plan.underlay.size.width,
+                           plan.underlay.size.height, QImage::Format_RGBA8888));
+  };
+  HDRSHOT_CHECK(immediate.source_rect.width > 0 && offset > 0);
+  const auto during = crop(win.report_plan());
+  wait_events(510);
+  HDRSHOT_CHECK(bar->value() == offset && during == crop(win.report_plan()));
+  QImage live(immediate.underlay.size.width, immediate.underlay.size.height, QImage::Format_RGBA8888);
+  live.setDevicePixelRatio(win.devicePixelRatioF());
+  live.fill(Qt::transparent);
+  QPainter painter(&live);
+  win.render(&painter);
+  painter.end();
+  HDRSHOT_CHECK(fragment(live) == during);
+  child<QToolButton>(win, "analyzerSwatchPairHandle2")->click();
+  HDRSHOT_CHECK(crop(win.report_plan()) == during);
+  HDRSHOT_CHECK(child<AnalyzerSwatchPanel>(win, "analyzerSwatchPanel")->cancel_pair_gesture());
+
+  toggle(0, false);
+  const auto changed = crop(win.report_plan());
+  events();
+  HDRSHOT_CHECK(changed == crop(win.report_plan()));
+  check_primary(Kind::working_rgb, 4);
+  HDRSHOT_CHECK(primary->groups().front().channels.front().name == "Y′");
+  toggle(1, false);
+  check_primary(Kind::linear_nits, 4);
+  toggle(1, true);
+  check_primary(Kind::working_rgb, 4);
+  toggle(0, true);
+  check_primary(Kind::source_linear, 3);
+  win.resize(1280, 1080);
+  events();
+  for (int i = 0; i < 7; ++i)
+    toggle(i, false);
+  const auto fallback = crop(win.report_plan());
+  events();
+  HDRSHOT_CHECK(fallback == crop(win.report_plan()));
+  check_primary(Kind::linear_nits, 4);
+  HDRSHOT_CHECK(rest->isHidden() && rest->height() == 0 && rest->text().isEmpty());
+  HDRSHOT_CHECK(!child<QCheckBox>(win, "analyzerReading2")->isChecked());
+  copy->click();
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() ==
+                "#2 · 45, 42 · 1×1\nY · nit   40.65\nR / G / B · nit   72.37 / 33.12 / 14.76");
+  toggle(3, true);
+  check_primary(Kind::luma, 1);
+  toggle(1, true);
+  check_primary(Kind::working_rgb, 4);
+  toggle(3, false);
+  check_primary(Kind::working_rgb, 3);
+  for (int i = 6; i >= 0; --i)
+    toggle(i, true);
+  events();
+
+  const auto old = f.last_result;
+  analysis::Request pending;
+  win.set_request_handler([&](analysis::Request request) { pending = request; });
+  auto *space = child<QComboBox>(win, "analyzerWorkingSpace");
+  space->setCurrentIndex(3);
+  events();
+  HDRSHOT_CHECK(total->text() == "—" && terms->accessibleName().startsWith("ΔI —"));
+  space->setCurrentIndex(1);
+  events();
+  win.accept_result(old);
+  HDRSHOT_CHECK(rest->groups().size() == 4 && rest->groups().at(2).kind == Kind::lab);
+  HDRSHOT_CHECK(rest->groups()[0].unit == "sRGB" && primary->groups()[0].channels[0].value == "—");
+  HDRSHOT_CHECK(total->text() == "—" && terms->accessibleName().simplified() == "ΔL — ΔH — (—) ΔC —");
+  copy->click();
+  HDRSHOT_CHECK(QGuiApplication::clipboard()->text() == "#2 · 45, 42 · 1×1\n—");
+  auto work = analysis::prepare_work({180, 112}, f.pixels, pending.settings);
+  auto result = analysis::analyze_cpu({180, 112}, f.pixels, work.value(), pending);
+  win.accept_result(std::make_shared<analysis::ResultData>(std::move(result.value())));
+  HDRSHOT_CHECK(total->text() == "10.84");
+  HDRSHOT_CHECK(terms->accessibleName().simplified() == "ΔL +4.20 ΔH +7.46 (+13.3°) ΔC -6.65");
+  child<QToolButton>(win, "analyzerUnlinkSwatchPair1_2")->click();
+  const auto unlinked = crop(win.report_plan());
+  HDRSHOT_CHECK(!win.findChild<QWidget *>("analyzerSwatchPairRow1_2"));
+  events();
+  HDRSHOT_CHECK(unlinked == crop(win.report_plan()));
+  pair(true);
+  events();
+  row = child<QFrame>(win, "analyzerSwatchPairRow1_2");
+  HDRSHOT_CHECK(row->parentWidget() == child<QWidget>(win, "analyzerSwatch1"));
+  HDRSHOT_CHECK(child<QLabel>(win, "analyzerSwatchPairValue1_2")->text() == "10.84");
+  HDRSHOT_CHECK(child<QWidget>(win, "analyzerSwatchPairComponents1_2")->accessibleName().simplified() ==
+                "ΔL -4.20 ΔH -7.46 (-13.3°) ΔC +6.65");
+}
+
 void swatch_pair_rows_fit_narrow_viewports() {
   const QString dir = qEnvironmentVariable("HDRSHOT_SWATCH_PAIR_SCREENSHOT_DIR");
   Fixture themed_window;
@@ -2632,12 +4064,11 @@ void swatch_pair_rows_fit_narrow_viewports() {
   panel.set_copy_icon(child<QToolButton>(themed_window.window,
                                         "analyzerCopySwatch1")->icon());
   panel.raise();
-  panel.set_reading_formatter([](const analysis::Readout &readout, bool) {
-    return QString("Y · nit   %1\nITP T / P   0.1234 / 0.5678  |  ICtCp I / Ct / Cp / Cp   0.2468 / 0.5678")
-        .arg(readout.y_nits, 0, 'f', 2);
-  });
-  panel.set_samples_and_result(request, result);
-  for (const auto size : {QSize(320, 820), QSize(480, 820), QSize(640, 820)}) {
+  AnalyzerReadings fields;
+  fields.selected[4] = fields.selected[5] = true;
+  panel.set_samples_and_result(request, result, fields);
+  for (const auto size : {QSize(320, 820), QSize(355, 820), QSize(480, 820),
+                          QSize(535, 820), QSize(640, 820)}) {
     panel.resize(size);
     panel.show();
     events();
@@ -2669,14 +4100,18 @@ void swatch_pair_rows_fit_narrow_viewports() {
     HDRSHOT_CHECK(scroll->horizontalScrollBar()->maximum() == 0);
     for (const std::uint64_t id : {1ULL, 2ULL, 3ULL}) {
       auto *card = panel.findChild<QFrame *>("analyzerSwatch" + QString::number(id));
-      auto *readout = panel.findChild<QLabel *>("analyzerSwatchReadout" + QString::number(id));
+      auto *readout = dynamic_cast<AnalyzerReadingGrid *>(
+          panel.findChild<QWidget *>("analyzerSwatchReadout" + QString::number(id)));
       auto *copy = panel.findChild<QToolButton *>("analyzerCopySwatch" + QString::number(id));
       auto *handle = panel.findChild<QToolButton *>("analyzerSwatchPairHandle" + QString::number(id));
       auto *remove = panel.findChild<QToolButton *>("analyzerRemoveSwatch" + QString::number(id));
       HDRSHOT_CHECK(card && readout && copy && handle && remove);
       HDRSHOT_CHECK(card->width() <= scroll->viewport()->width());
-      HDRSHOT_CHECK(readout->height() <= readout->fontMetrics().lineSpacing() * 2 + 3);
-      HDRSHOT_CHECK(readout->toolTip() == readout->text());
+      HDRSHOT_CHECK(readout->isVisible() && readout->height() == readout->row_height() * 2);
+      HDRSHOT_CHECK(readout->text().contains("ITP I / T / P") &&
+                    readout->text().contains("ICtCp I / Ct / Cp"));
+      HDRSHOT_CHECK(readout->toolTip().startsWith("Y · nit") &&
+                    readout->toolTip().endsWith(readout->text()));
       HDRSHOT_CHECK(copy->geometry().right() < handle->geometry().left());
       const QSize button_size(analyzer_control_style::icon_button_side,
                               analyzer_control_style::icon_button_side);
@@ -2697,7 +4132,7 @@ void swatch_pair_rows_fit_narrow_viewports() {
       auto *line = panel.findChild<QWidget *>("analyzerSwatchPairResultLine" + QString(name));
       auto *endpoints = panel.findChild<QWidget *>("analyzerSwatchPairEndpoints" + QString(name));
       auto *metric = panel.findChild<QLabel *>("analyzerSwatchPairMetric" + QString(name));
-      auto *separator = panel.findChild<QLabel *>("analyzerSwatchPairSeparator" + QString(name));
+      auto *separator = panel.findChild<QWidget *>("analyzerSwatchPairSeparator" + QString(name));
       auto *unlink = panel.findChild<QToolButton *>("analyzerUnlinkSwatchPair" + QString(name));
       const auto top = unlink->mapTo(line, QPoint());
       HDRSHOT_CHECK(unlink->height() == analyzer_control_style::icon_button_side);
@@ -2718,32 +4153,27 @@ void swatch_pair_rows_fit_narrow_viewports() {
       const int right_space = unlink_image.width() - content_right - 1;
       HDRSHOT_CHECK(std::abs(left_space - right_space) <=
                     qRound(3 * unlink->devicePixelRatioF()));
-      HDRSHOT_CHECK(separator && separator->text() == QStringLiteral("│"));
+      HDRSHOT_CHECK(separator && separator->width() == 1 && separator->height() == 16);
       HDRSHOT_CHECK(top.y() >= 0 && top.y() + unlink->height() <= line->height());
       HDRSHOT_CHECK(std::abs(top.y() * 2 + unlink->height() - line->height()) <= 2);
       HDRSHOT_CHECK(unlink->mapTo(pair_row, QPoint()).x() + unlink->width() <= pair_row->width());
-      if (size.width() >= 480) {
-        const int gap = separator->mapTo(pair_row, QPoint()).x() -
-                        (endpoints->geometry().right() + 1);
-        HDRSHOT_CHECK(gap >= 0 && gap <= 32);
-        HDRSHOT_CHECK(metric->mapTo(pair_row, QPoint()).x() <=
-                      separator->mapTo(pair_row, QPoint()).x() + separator->width() + 8);
-        HDRSHOT_CHECK(metric->mapTo(pair_row, QPoint()).y() <
-                      endpoints->geometry().bottom());
-      } else {
-        HDRSHOT_CHECK(metric->mapTo(pair_row, QPoint()).x() <= 32);
-        HDRSHOT_CHECK(separator->mapTo(pair_row, QPoint()).y() ==
-                      metric->mapTo(pair_row, QPoint()).y());
-        HDRSHOT_CHECK(metric->mapTo(pair_row, QPoint()).y() >=
-                      endpoints->geometry().bottom());
-      }
+      const int gap = separator->mapTo(pair_row, QPoint()).x() -
+                      (endpoints->mapTo(pair_row, QPoint()).x() + endpoints->width());
+      HDRSHOT_CHECK(gap >= 0 && gap <= 32);
+      HDRSHOT_CHECK(metric->mapTo(pair_row, QPoint()).x() <=
+                    separator->mapTo(pair_row, QPoint()).x() + separator->width() + 8);
+      HDRSHOT_CHECK(metric->mapTo(line, QPoint()).y() < endpoints->geometry().bottom());
+      auto *components = panel.findChild<QWidget *>("analyzerSwatchPairComponents" + QString(name));
+      HDRSHOT_CHECK(components && components->isVisible() &&
+                    components->geometry().top() > line->geometry().bottom());
+      HDRSHOT_CHECK(components->accessibleName().contains("ΔH"));
       const QImage screenshot = panel.grab().toImage();
       const auto pixel_at = [&](const QPoint &point) {
         return screenshot.pixelColor(qRound(point.x() * panel.devicePixelRatioF()),
                                      qRound(point.y() * panel.devicePixelRatioF()));
       };
       const QColor row_background = pixel_at(pair_row->mapTo(&panel, QPoint(2, 2)));
-      HDRSHOT_CHECK(row_background == QColor("#202328"));
+      HDRSHOT_CHECK(row_background == QColor("#232323"));
       for (auto *label : pair_row->findChildren<QLabel *>()) {
         if (label->objectName().startsWith("analyzerPairColor"))
           continue;
@@ -2778,21 +4208,23 @@ void swatch_itp_copy_and_danger_buttons() {
   f.add_samples();
   for(const auto* name : {"analyzerReading4","analyzerReading5","analyzerReading6"}) child<QCheckBox>(f.window,name)->setChecked(true);
   events();
-  auto *readout = child<QLabel>(f.window, "analyzerSwatchReadout1");
-  const auto &sample = f.last_result->samples.front().mean;
+  auto *readout = child<AnalyzerReadingGrid>(f.window, "analyzerSwatchReadout1");
   HDRSHOT_CHECK(readout->text().contains("ITP I / T / P"));
   HDRSHOT_CHECK(readout->text().contains("ICtCp I / Ct / Cp"));
-  HDRSHOT_CHECK(readout->toolTip() == readout->text());
+  HDRSHOT_CHECK(readout->toolTip() ==
+                child<AnalyzerReadingGrid>(f.window, "analyzerSwatchPrimary1")->text() +
+                "\n" + readout->text());
   f.window.source_widget()->hover_changed(QPointF(20, 20));
   events();
-  auto *hover = child<QLabel>(f.window, "analyzerHoverReadout");
+  auto *hover = child<AnalyzerReadingGrid>(f.window, "analyzerHoverReadout");
   HDRSHOT_CHECK(hover->text().contains("ITP I / T / P"));
   HDRSHOT_CHECK(hover->text().contains("ICtCp I / Ct / Cp"));
   HDRSHOT_CHECK(hover->toolTip() == hover->text());
   auto *copy = child<QToolButton>(f.window, "analyzerCopySwatch1");
   copy->click();
   const QString copied = QGuiApplication::clipboard()->text();
-  HDRSHOT_CHECK(copied == child<QLabel>(f.window, "analyzerSwatchLabel1")->text() +
+  HDRSHOT_CHECK(copied == child<QWidget>(f.window, "analyzerSwatchLabel1")->accessibleName() +
+                              "\n" + child<AnalyzerReadingGrid>(f.window, "analyzerSwatchPrimary1")->text() +
                               "\n" + readout->text());
   HDRSHOT_CHECK(copied.contains("#1 · 20, 20 · 1×1"));
   HDRSHOT_CHECK(copied.contains("ICtCp I / Ct / Cp"));
@@ -2836,7 +4268,7 @@ void swatch_itp_copy_and_danger_buttons() {
   child<QComboBox>(f.window, "analyzerWorkingSpace")->setCurrentIndex(0);
   child<QCheckBox>(f.window,"analyzerReading5")->setChecked(true);
   events();
-  readout = child<QLabel>(f.window, "analyzerSwatchReadout1");
+  readout = child<AnalyzerReadingGrid>(f.window, "analyzerSwatchReadout1");
   HDRSHOT_CHECK(readout->text().contains("L*a*b* · D65"));
   HDRSHOT_CHECK(!readout->text().contains("ICtCp I / Ct / Cp"));
   child<QToolButton>(f.window, "analyzerCopySwatch1")->click();
@@ -2852,9 +4284,10 @@ void danger_palette_matches_linear_display_p3_reference() {
     HDRSHOT_CHECK_NEAR(linear_p3[std::size_t(i)],
                        reference_p3[std::size_t(i)],
                        0.003F);
-  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_normal) == QColor("#30343b"));
-  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_hover) == QColor("#424750"));
-  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_border) == QColor("#4b515c"));
+  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_normal) == QColor("#343434"));
+  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_hover) == QColor("#474747"));
+  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_border) == QColor("#515151"));
+  HDRSHOT_CHECK(QColor(analyzer_control_style::danger_pressed) == QColor("#2a2a2a"));
   HDRSHOT_CHECK(QColor(analyzer_control_style::danger_pressed).lightness() <
                 QColor(analyzer_control_style::danger_normal).lightness());
 }
@@ -3002,7 +4435,19 @@ int main(int argc, char **argv) {
     HDRSHOT_CHECK(status->isHidden());
   };
   if (english)
-    return hdrshot::test::run({{"English analyzer title and wide sample counts", localized_counts}});
+    return hdrshot::test::run({{"English analyzer title and wide sample counts", localized_counts},
+        {"English fixed cards and pairs", [] { fixed_cards_and_pairs(true); }},
+        {"English fixed grid primary and channel counts", fixed_grid_uses_actual_channel_counts},
+       {"English delayed comparison readouts", comparison_readouts_follow_one_completion},
+       {"English small screen mask and false color", comparison_tables_fit_small_screen_with_false_color},
+       {"English constrained source with cards and warning", comparison_tables_fit_constrained_source},
+       {"English invalid warning keeps both report viewports", invalid_warning_keeps_export_viewports},
+       {"English transient errors stay out of reports", transient_status_stays_out_of_reports},
+       {"English comparison columns and report", [] { comparison_grid_columns_and_report(true); }},
+       {"English independent mask and hover linear means", [] { mask_and_hover_use_independent_linear_means(true); }},
+       {"English coordinate name and live copy", [] { localized_source_footer_and_hover_copy(true); }},
+        {"English picker name in selected readings", [] { global_defaults_enter_real_windows_without_local_writeback(true); }},
+        {"English picker pairs and stationary release", picker_drag_preserves_pairs_and_restores_stationary_hover}});
 
   app.setFont(QFont("Arial", 10));
 #ifdef __APPLE__
@@ -3030,7 +4475,8 @@ int main(int argc, char **argv) {
     return hdrshot::test::run({{"analyzer press shrinks content and restores", analyzer_press_feedback_contract}});
   if (qEnvironmentVariableIsSet("HDRSHOT_SWATCH_PAIR_ONLY"))
     return hdrshot::test::run(
-        {{"swatch pairing uses real click events and local updates",
+        {{"Chinese fixed cards and pairs", [] { fixed_cards_and_pairs(false); }},
+         {"swatch pairing uses real click events and local updates",
           swatch_pairs_use_real_clicks_and_local_updates},
          {"swatch handles click, drag and curved links",
           swatch_handles_click_drag_and_curve},
@@ -3040,7 +4486,7 @@ int main(int argc, char **argv) {
           swatch_rebuild_preserves_scroll_after_layout},
          {"swatch pair success feedback click drag report and deletion",
           swatch_pair_success_feedback_lifecycle},
-         {"swatch pair rows fit 320/480/640 logical-pixel panels",
+         {"swatch pair rows fit 320/355/480/535/640 logical-pixel panels",
           swatch_pair_rows_fit_narrow_viewports},
          {"swatch HDR ITP copy and danger actions",
           swatch_itp_copy_and_danger_buttons},
@@ -3048,7 +4494,17 @@ int main(int argc, char **argv) {
           danger_palette_matches_linear_display_p3_reference}});
   return hdrshot::test::run(
       {{"Chinese analyzer title and wide sample counts", localized_counts},
-       {"global defaults initialize real windows and local toggles stay independent", global_defaults_enter_real_windows_without_local_writeback},
+       {"Chinese fixed cards and pairs", [] { fixed_cards_and_pairs(false); }},
+       {"Chinese fixed grid primary and channel counts", fixed_grid_uses_actual_channel_counts},
+       {"Chinese delayed comparison readouts", comparison_readouts_follow_one_completion},
+       {"Chinese small screen mask and false color", comparison_tables_fit_small_screen_with_false_color},
+       {"Chinese constrained source with cards and warning", comparison_tables_fit_constrained_source},
+       {"Chinese invalid warning keeps both report viewports", invalid_warning_keeps_export_viewports},
+       {"Chinese transient errors stay out of reports", transient_status_stays_out_of_reports},
+       {"Chinese comparison columns and report", [] { comparison_grid_columns_and_report(false); }},
+       {"Chinese independent mask and hover linear means", [] { mask_and_hover_use_independent_linear_means(false); }},
+       {"Chinese coordinate name and live copy", [] { localized_source_footer_and_hover_copy(false); }},
+       {"global defaults initialize real windows and local toggles stay independent", [] { global_defaults_enter_real_windows_without_local_writeback(false); }},
        {"new source defaults and safe preference restore",
         new_inputs_and_preferences},
        {"bounded three-size eight-visibility layout",
@@ -3059,6 +4515,10 @@ int main(int argc, char **argv) {
         source_gestures_and_tool_composition},
        {"six source sample sizes and fixed independence",
         sample_sizes_and_fixed_mask_independence},
+       {"picker visible marks, cursor and retained geometry", picker_hits_visible_marks_only},
+       {"picker threshold, offset, clipped bounds and stacked pins", picker_drag_sizes_threshold_and_overlap},
+       {"picker interruption, cancellation and Esc after commit", picker_drag_recovers_after_interruption},
+       {"picker pairs, preview, stationary release and report", picker_drag_preserves_pairs_and_restores_stationary_hover},
        {"all scope modes and local controls", all_modes_and_colorize},
        {"reference input validation and persistent editor",
         references_validate_enter_and_stay_open},
@@ -3120,7 +4580,7 @@ int main(int argc, char **argv) {
         swatch_rebuild_preserves_scroll_after_layout},
        {"swatch pair success feedback click drag report and deletion",
         swatch_pair_success_feedback_lifecycle},
-       {"swatch pair rows fit 320/480/640 logical-pixel panels",
+       {"swatch pair rows fit 320/355/480/535/640 logical-pixel panels",
         swatch_pair_rows_fit_narrow_viewports},
        {"swatch HDR ITP copy and danger actions",
          swatch_itp_copy_and_danger_buttons},

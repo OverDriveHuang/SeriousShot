@@ -1,39 +1,74 @@
 #include "domain/analysis/color_difference.hpp"
+#include "domain/analysis/math.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace hdrshot::analysis {
 namespace {
-constexpr double pi = 3.141592653589793238462643383279502884;
-constexpr double rad = pi / 180.0;
-constexpr double deg = 180.0 / pi;
+constexpr double rad = std::numbers::pi / 180.0;
 
 bool finite3(const std::array<double, 3> &v) {
   return std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); });
 }
-double hue_angle(double b, double a) {
-  double h = std::atan2(b, a) * deg;
-  if (h < 0)
-    h += 360.0;
-  return h;
+
+double hue_angle(double x, double y) {
+  return x == 0.0 && y == 0.0 ? 0.0 : analysis_math_double::hue_degrees(x, y);
+}
+
+struct HueArc {
+  double degrees;
+  bool wrapped;
+};
+
+HueArc short_arc(double delta, const std::array<double, 3> &a,
+                 const std::array<double, 3> &b) {
+  // Opposite vectors can yield 180 + one ulp after atan2 and subtraction.
+  // The common a* correction preserves collinearity, so test the inputs
+  // directly. The CIEDE2000 mean angle needs the same branch as Δh′.
+  if (a[1] * b[2] == a[2] * b[1] && a[1] * b[1] + a[2] * b[2] < 0.0)
+    return {std::copysign(180.0, delta), false};
+  if (std::abs(delta) > 180.0)
+    return {delta - std::copysign(360.0, delta), true};
+  return {delta, false};
+}
+
+std::optional<ColorDifference> checked_difference(
+    double total, double lightness_or_intensity, double hue, double chroma,
+    double angle, double min_radius, WorkingSpace space) {
+  if (!std::isfinite(total) || !std::isfinite(lightness_or_intensity) ||
+      !std::isfinite(hue) || !std::isfinite(chroma) || !std::isfinite(angle))
+    return std::nullopt;
+  // As for individual samples, the threshold depends only on SDR vs HDR.
+  const bool angle_defined = analysis_math_double::hue_defined(
+      min_radius, static_cast<unsigned>(space));
+  return ColorDifference{total, lightness_or_intensity, hue, chroma,
+                         angle_defined ? std::optional{angle} : std::nullopt};
 }
 } // namespace
 
-std::optional<double> delta_e_itp(const std::array<double, 3> &a,
-                                  const std::array<double, 3> &b) {
+std::optional<ColorDifference> color_difference_itp(
+    const std::array<double, 3> &a, const std::array<double, 3> &b) {
   if (!finite3(a) || !finite3(b))
     return std::nullopt;
-  const double di = a[0] - b[0];
-  const double dt = a[1] - b[1];
-  const double dp = a[2] - b[2];
-  const double value = 720.0 * std::sqrt(di * di + dt * dt + dp * dp);
-  return std::isfinite(value) && value >= 0.0 ? std::optional<double>(value)
-                                               : std::nullopt;
+  constexpr double scale = 720.0;
+  const double di = b[0] - a[0];
+  const double dt = b[1] - a[1];
+  const double dp = b[2] - a[2];
+  const double total = scale * std::sqrt(di * di + dt * dt + dp * dp);
+  const double r1 = std::hypot(a[1], a[2]);
+  const double r2 = std::hypot(b[1], b[2]);
+  const auto arc = short_arc(hue_angle(b[1], b[2]) - hue_angle(a[1], a[2]), a, b);
+  const double hue = 2.0 * scale * std::sqrt(r1 * r2) *
+                     std::sin(arc.degrees * rad * .5);
+  return checked_difference(total, scale * di, hue, scale * (r2 - r1),
+                            arc.degrees, std::min(r1, r2),
+                            WorkingSpace::display_p3_pq);
 }
 
-std::optional<double> delta_e_2000(const std::array<double, 3> &a,
-                                   const std::array<double, 3> &b) {
+std::optional<ColorDifference> color_difference_2000(
+    const std::array<double, 3> &a, const std::array<double, 3> &b) {
   if (!finite3(a) || !finite3(b))
     return std::nullopt;
   // Sharma, Wu and Dalal, "The CIEDE2000 Color-Difference Formula:
@@ -52,24 +87,19 @@ std::optional<double> delta_e_2000(const std::array<double, 3> &a,
   const double ap2 = (1.0 + g) * aa2;
   const double cp1 = std::hypot(ap1, bb1);
   const double cp2 = std::hypot(ap2, bb2);
-  const double hp1 = (cp1 == 0.0 && bb1 == 0.0) ? 0.0 : hue_angle(bb1, ap1);
-  const double hp2 = (cp2 == 0.0 && bb2 == 0.0) ? 0.0 : hue_angle(bb2, ap2);
+  const double hp1 = hue_angle(ap1, bb1);
+  const double hp2 = hue_angle(ap2, bb2);
   const double d_l = l2 - l1;
   const double d_c = cp2 - cp1;
-  double d_h = hp2 - hp1;
-  if (cp1 * cp2 == 0.0)
-    d_h = 0.0;
-  else if (d_h > 180.0)
-    d_h -= 360.0;
-  else if (d_h < -180.0)
-    d_h += 360.0;
-  const double d_hp = 2.0 * std::sqrt(cp1 * cp2) * std::sin(d_h * rad * .5);
+  const bool neutral = cp1 == 0.0 || cp2 == 0.0;
+  const auto arc = neutral ? HueArc{0.0, false} : short_arc(hp2 - hp1, a, b);
+  const double d_hp = 2.0 * std::sqrt(cp1 * cp2) * std::sin(arc.degrees * rad * .5);
   const double lbar = (l1 + l2) * .5;
   const double cbarp = (cp1 + cp2) * .5;
-  double hbarp = hp1 + hp2;
-  if (cp1 * cp2 == 0.0)
+  double hbarp;
+  if (neutral)
     hbarp = hp1 + hp2;
-  else if (std::abs(hp1 - hp2) <= 180.0)
+  else if (!arc.wrapped)
     hbarp = (hp1 + hp2) * .5;
   else if (hp1 + hp2 < 360.0)
     hbarp = (hp1 + hp2 + 360.0) * .5;
@@ -87,11 +117,25 @@ std::optional<double> delta_e_2000(const std::array<double, 3> &a,
   const double sc = 1.0 + .045 * cbarp;
   const double sh = 1.0 + .015 * cbarp * t;
   const double rt = -std::sin(2.0 * dtheta * rad) * rc;
-  const double x = d_l / sl;
-  const double y = d_c / sc;
-  const double z = d_hp / sh;
-  const double value = std::sqrt(x * x + y * y + z * z + rt * y * z);
-  return std::isfinite(value) && value >= 0.0 ? std::optional<double>(value)
-                                               : std::nullopt;
+  const double lightness = d_l / sl;
+  const double chroma = d_c / sc;
+  const double hue = d_hp / sh;
+  const double total = std::sqrt(lightness * lightness + chroma * chroma +
+                                 hue * hue + rt * chroma * hue);
+  // Angle visibility follows the single-swatch threshold on uncorrected C*ab.
+  return checked_difference(total, lightness, hue, chroma, arc.degrees,
+                            std::min(c1, c2), WorkingSpace::display_p3_sdr);
+}
+
+std::optional<double> delta_e_itp(const std::array<double, 3> &a,
+                                  const std::array<double, 3> &b) {
+  const auto diff = color_difference_itp(a, b);
+  return diff ? std::optional{diff->total} : std::nullopt;
+}
+
+std::optional<double> delta_e_2000(const std::array<double, 3> &a,
+                                   const std::array<double, 3> &b) {
+  const auto diff = color_difference_2000(a, b);
+  return diff ? std::optional{diff->total} : std::nullopt;
 }
 } // namespace hdrshot::analysis

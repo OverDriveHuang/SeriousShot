@@ -141,45 +141,259 @@ void sampler_frozen_sdr_provenance_reaches_scalar_rows() {
       if (!row.heading) HDRSHOT_CHECK((row.value != "--") == (test.valid && test.sdr));
   }
 }
-void magnifier_all_groups_keep_complete_headings_and_scalar_lines() {
-  for (bool all : {false, true}) for (int width : {200, 208, 216}) {
+// Compare the actual label with an unclipped reference on a larger canvas.
+// A prefix, minus, dash or trailing zero that overhangs the cell must fail.
+void check_label_ink(QLabel *label, double dpr, int pad, const QString &expected) {
+  QImage actual(qRound((label->width()+16)*dpr), qRound((label->height()+16)*dpr),
+                QImage::Format_ARGB32_Premultiplied);
+  actual.setDevicePixelRatio(dpr);
+  actual.fill(Qt::transparent);
+  QImage reference = actual.copy();
+  label->render(&actual, {8,8}, {}, QWidget::DrawChildren);
+  QPainter p(&reference);
+  p.setFont(label->font());
+  p.setPen(label->palette().color(QPalette::WindowText));
+  p.drawText(QRectF(8 + pad, 8, label->width() - 2*pad, label->height()),
+             int(label->alignment()) | Qt::TextDontClip, expected);
+  p.end();
+  if (actual != reference)
+    std::cerr << "glyph mismatch dpr=" << dpr << " width=" << label->width()
+              << " value=" << label->text().toStdString() << " pad=" << pad << '\n';
+  HDRSHOT_CHECK(actual == reference);
+}
+
+QStringList expected_magnifier_titles() {
+  const bool en = qApp->arguments().contains("--english-language-regression");
+  return {en ? "Linear P3 · EDR" : "线性 P3 · EDR",
+          en ? "Y′R′G′B′ / P3-sRGB (SDR)" : "Y′R′G′B′ / P3-sRGB（SDR）",
+          en ? "Y′R′G′B′ / sRGB-sRGB (SDR)" : "Y′R′G′B′ / sRGB-sRGB（SDR）",
+          "Y′R′G′B′ / P3-PQ", "Y′R′G′B′ / BT.2020-PQ",
+          en ? "Linear YRGB / nit · P3" : "线性 YRGB / nit · P3",
+          en ? "Linear YRGB / nit · sRGB" : "线性 YRGB / nit · sRGB",
+          en ? "Linear YRGB / nit · BT.2020" : "线性 YRGB / nit · BT.2020",
+          en ? "L*a*b* · D65 (SDR)" : "L*a*b* · D65（SDR）", "ITP", "ICtCp",
+          en ? "Hue / Chroma · a*b* (SDR)" : "Hue / Chroma · a*b*（SDR）",
+          "Hue / Chroma · TP"};
+}
+
+void magnifier_grid_headings_and_columns() {
+  const auto titles = expected_magnifier_titles();
+  for (bool all : {false, true}) for (int width : {162, 163, 164, 165, 200, 202, 208, 216, 219, 220, 221}) {
     QWidget parent;
     CaptureMagnifierPanel panel(&parent);
-    // Force the long new heading to wrap so the previous fixed 19px height
-    // fails this regression even on platforms with a small default font.
     if (!all) panel.setFont(QFont(panel.font().family(), 16));
     MagnifierReadings fields;
     fields.selected.fill(all);
     if (!all) fields.selected[9] = true;
-    // Compute the very first frame with its target width, before setGeometry.
     const int text_height = panel.text_height(fields, width);
     panel.resize(width, CaptureMagnifierPanel::header_height() + width + text_height);
-    panel.show_sample({1, 2}, magnifier_readout({.2, .5, .1}, 203, false), fields, width, 8);
-    parent.resize(panel.size());
-    parent.show();
-    QApplication::processEvents();
+    panel.show_sample({1, 2}, magnifier_readout({.2, .5, .1}, 203, false), fields, width, 8, false);
     HDRSHOT_CHECK(panel.text_height(fields) == text_height);
     const auto headings = panel.findChildren<QLabel*>("magnifierGroupHeading");
-    HDRSHOT_CHECK(headings.size() == (all ? 11 : 1));
-    if (!all) HDRSHOT_CHECK(headings.front()->height() > 19);
-    QStringList actual;
-    for (const auto* label : headings) {
-      actual << label->text();
-      HDRSHOT_CHECK(label->wordWrap());
-      HDRSHOT_CHECK(label->height() >= label->heightForWidth(label->width()));
-      HDRSHOT_CHECK(label->geometry().right() < width - 8);
-    }
-    HDRSHOT_CHECK(actual == (all ? magnifier_reading_names().mid(0, 11)
-                                 : QStringList{magnifier_reading_names()[2]}));
-    const auto rows = magnifier_scalar_rows(magnifier_readout({.2, .5, .1}, 203, false), fields);
+    const auto channels = panel.findChildren<QLabel*>("magnifierChannel");
     const auto values = panel.findChildren<QLabel*>("magnifierScalarValue");
-    HDRSHOT_CHECK(values.size() == std::count_if(rows.begin(), rows.end(), [](const auto& r) { return !r.heading; }));
-    auto* content = panel.findChild<QWidget*>("captureMagnifierReadings");
-    for (const auto* label : values) {
+    const auto* content = panel.findChild<QWidget*>("captureMagnifierReadings");
+    HDRSHOT_CHECK(content && content->size() == QSize(width, text_height));
+    HDRSHOT_CHECK(content->geometry().bottom() == panel.rect().bottom());
+    HDRSHOT_CHECK(headings.size() == (all ? 13 : 1));
+    HDRSHOT_CHECK(values.size() == (all ? 44 : 4) && channels.size() == values.size());
+    if (!all) HDRSHOT_CHECK(headings.front()->height() > 19);
+    if (all && width == 220) {
+      std::cerr << "magnifier qpa=" << QApplication::platformName().toStdString()
+                << " style=" << qApp->style()->metaObject()->className()
+                << " language=" << (qApp->arguments().contains("--english-language-regression") ? "en" : "zh_CN")
+                << " logical_dpi=" << panel.logicalDpiX() << 'x' << panel.logicalDpiY()
+                << " dpr=" << panel.devicePixelRatioF() << '\n';
+      for (const auto *label : {headings.front(), channels.front(), values.front()}) {
+        const auto resolved = label->fontInfo();
+        std::cerr << label->objectName().toStdString() << " family=" << resolved.family().toStdString()
+                  << " pt=" << resolved.pointSizeF() << " px=" << resolved.pixelSize() << '\n';
+      }
+    }
+    const int inset = values.back()->geometry().right() - channels.back()->geometry().right();
+    HDRSHOT_CHECK(inset >= 2 && inset <= 7);
+    if (width >= panel.minimum_grid_width()) HDRSHOT_CHECK(inset == 7);
+    int n = 0, bottom = -1;
+    for (int i = 0; i < headings.size(); ++i) {
+      auto *label = headings[i];
+      HDRSHOT_CHECK(label->font().pointSizeF() == std::max(9., panel.font().pointSizeF()-1));
+      HDRSHOT_CHECK(label->text() == titles[all ? i : 2]);
+      HDRSHOT_CHECK(label->wordWrap() && label->height() >= label->heightForWidth(label->width()));
+      HDRSHOT_CHECK(label->y() > bottom && content->rect().contains(label->geometry()));
+      const QFontMetricsF fm(label->font(), label);
+      if (fm.horizontalAdvance(label->text()) <= label->width()) {
+        check_label_ink(label,2.,0,label->text());
+      } else if (all && i >= 1 && i <= 7) {
+        const auto parts = label->text().split(i <= 4 ? "/ " : "· ");
+        HDRSHOT_CHECK(parts.size() == 2);
+        const auto first = parts[0] + (i <= 4 ? "/" : "·");
+        if (fm.horizontalAdvance(first) <= label->width() && fm.horizontalAdvance(parts[1]) <= label->width())
+          check_label_ink(label,2.,0,first + '\n' + parts[1]);
+      }
+      if (!all || (i >= 1 && i <= 7)) {
+        HDRSHOT_CHECK(channels[n]->text() == (i <= 4 ? "Y′" : "Y"));
+        HDRSHOT_CHECK(label->geometry().right() < channels[n]->x());
+        HDRSHOT_CHECK(channels[n]->geometry().right() < values[n]->x());
+        HDRSHOT_CHECK(label->y() == channels[n]->y() && label->y() == values[n]->y());
+        ++n;
+      }
+      const int count = i >= 11 ? 2 : 3;
+      int right = -1;
+      for (int c = 0; c < count; ++c, ++n) {
+        HDRSHOT_CHECK(channels[n]->font().pointSizeF() == panel.font().pointSizeF());
+        // A centered pair can still lose the descender of Cp if the title
+        // is shifted down within a box without reserving a complete line.
+        const auto *channel = channels[n];
+        HDRSHOT_CHECK(channel->contentsRect().height() >= qCeil(QFontMetricsF(channel->font(), channel).height()));
+        HDRSHOT_CHECK(channel->height() >= channel->heightForWidth(channel->width()));
+        HDRSHOT_CHECK(channels[n]->y() > label->geometry().bottom());
+        HDRSHOT_CHECK(channels[n]->geometry().bottom() < values[n]->y());
+        HDRSHOT_CHECK(values[n]->x() == right + (c ? 2 : 1));
+        HDRSHOT_CHECK(values[n]->geometry().right() - channels[n]->geometry().right() == inset);
+        if (count == 3 && all) {
+          HDRSHOT_CHECK(values[n]->x() == values[c]->x());
+          HDRSHOT_CHECK(values[n]->width() == values[c]->width());
+        }
+        right = values[n]->geometry().right();
+        bottom = values[n]->geometry().bottom();
+      }
+      HDRSHOT_CHECK(right == width - 1);
+    }
+    HDRSHOT_CHECK(n == values.size() && bottom == text_height - 1);
+    for (const auto *label : values) {
       HDRSHOT_CHECK(label->text() != "--");
-      HDRSHOT_CHECK(label->mapTo(content, QPoint(0, label->height())).y() <= content->height() - 6);
+      HDRSHOT_CHECK(content->rect().contains(label->geometry()));
+      const auto fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      HDRSHOT_CHECK(label->font().pointSizeF() == fixed.pointSizeF());
+      HDRSHOT_CHECK(label->fontInfo().family() == QFontInfo(fixed).family());
+    }
+    if (all) {
+      HDRSHOT_CHECK(channels[40]->text() == "Hue a*b* · °" && channels[42]->text() == "Hue TP · °");
+      panel.show_sample({3,4}, magnifier_readout({.5,.5,.5},203,false),fields,width,8,false);
+      HDRSHOT_CHECK(values[40]->text() == "—" && values[42]->text() == "—");
+      panel.show_sample({5,6}, magnifier_readout({0,10000./203,0},203,false),fields,width,8,false);
+      HDRSHOT_CHECK(values[3]->text() == "--" && values[40]->text() == "--");
+      HDRSHOT_CHECK(values[21]->text() == "10000.0000" && values[24]->text() == "-2249.4018");
+      HDRSHOT_CHECK(values[25]->text() == "10420.5695");
     }
   }
+}
+
+void magnifier_stacked_ink_margins() {
+  QWidget parent;
+  CaptureMagnifierPanel panel(&parent);
+  MagnifierReadings fields;
+  fields.selected.fill(true);
+  const int width = panel.minimum_grid_width();
+  const int height = panel.text_height(fields, width);
+  panel.resize(width, CaptureMagnifierPanel::header_height() + height);
+  auto sample = magnifier_readout({.0001, .55, .76234}, 203, false);
+  sample.source[2] = -1e308; // Wrap in just one column.
+  panel.show_sample({1, 2}, sample, fields, 0, 8, false);
+  auto *grid = panel.findChild<QWidget*>("captureMagnifierReadings");
+  HDRSHOT_CHECK(grid);
+  const auto headings = grid->findChildren<QLabel*>("magnifierGroupHeading");
+  const auto values = grid->findChildren<QLabel*>("magnifierScalarValue");
+  const qreal scale = panel.devicePixelRatioF();
+  QImage image(qRound(width * scale), qRound(height * scale), QImage::Format_ARGB32_Premultiplied);
+  image.setDevicePixelRatio(scale);
+  image.fill(Qt::transparent);
+  grid->render(&image);
+  // Measure the ink of each label/value pair, excluding the grid rules and
+  // the single-line Y or Y-prime reading embedded in the heading.
+  const auto background = grid->palette().color(QPalette::Window);
+  int checked = 0;
+  for (int i = 0; i < headings.size(); ++i) {
+    const int start = headings[i]->geometry().bottom() + 2;
+    const int end = i + 1 < headings.size() ? headings[i + 1]->y() : height;
+    const int top = qRound(start * scale), bottom = qRound(end * scale);
+    for (auto *value : values) {
+      if (value->y() < start || value->y() >= end) continue;
+      const int left = qRound((value->x() + 1) * scale);
+      const int right = qRound(value->geometry().right() * scale);
+      int first = bottom, last = top - 1;
+      for (int y = top; y < bottom; ++y) for (int x = left; x < right; ++x) {
+        if (std::abs(qGreen(image.pixel(x, y)) - background.green()) <= 22) continue;
+        first = std::min(first, y);
+        last = std::max(last, y);
+      }
+      HDRSHOT_CHECK(first > top && first < qRound(value->y() * scale));
+      HDRSHOT_CHECK(last < bottom - 1 && last >= qRound(value->y() * scale));
+      const int above = first - top, below = bottom - 1 - last;
+      if (std::abs(above - below) > qCeil(2 * scale))
+        std::cerr << "stacked cell " << checked << " margins=" << above << '/' << below << '\n';
+      HDRSHOT_CHECK(std::abs(above - below) <= qCeil(2 * scale));
+      ++checked;
+    }
+  }
+  HDRSHOT_CHECK(checked == 37);
+}
+
+void magnifier_fixed_geometry_and_number_ink() {
+  QWidget parent;
+  CaptureMagnifierPanel panel(&parent);
+  MagnifierReadings fields;
+  const auto fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  const QFontMetricsF fm(fixed, &panel);
+  const int digits = qCeil(std::max(fm.horizontalAdvance("10000.0000"),
+                                     fm.horizontalAdvance("-2249.4018")));
+  const int minimum = panel.minimum_grid_width();
+  HDRSHOT_CHECK((minimum - 2) / 3 >= digits + 2 + 7);
+  std::cerr << "magnifier " << QFontInfo(fixed).family().toStdString() << ' '
+            << fixed.pointSizeF() << "pt, ten digits=" << fm.horizontalAdvance("-2249.4018") << '\n';
+  for (double dpr : {1.,1.25,1.5,1.75,2.}) for (int zoom : {4,8,12,16}) {
+    const int side = magnifier_odd_pixels(int(220*dpr),zoom)*zoom;
+    const int width = qCeil(side/dpr);
+    panel.resize(width, 28+width+panel.text_height(fields,width));
+    panel.show_sample({1,2},{},fields,width,zoom,false,side/dpr);
+    const auto values = panel.findChildren<QLabel*>("magnifierScalarValue");
+    const auto channels = panel.findChildren<QLabel*>("magnifierChannel");
+    HDRSHOT_CHECK(values.size() == 7 && channels.size() == 7);
+    // Check the actual painted digits against the caption edge, including Y.
+    const int pad = values[0]->geometry().right() - channels[0]->geometry().right();
+    HDRSHOT_CHECK(pad >= 2 && pad <= 7);
+    if (width >= minimum) HDRSHOT_CHECK(pad == 7);
+    const int span = values[0]->width();
+    if (span >= digits + 4) HDRSHOT_CHECK(span - pad - 2 >= digits);
+    std::vector<QRect> rects;
+    for (auto *v : values) rects.push_back(v->geometry());
+    auto pressure = magnifier_readout({.5,.5,.5},203,false);
+    pressure.nits = {-2249.4018,10000.,10420.5695};
+    pressure.y_nits = -123456.;
+    pressure.source = {1234567., -10000., -1e308};
+    panel.show_sample({3,4},pressure,fields,width,zoom,false,side/dpr);
+    HDRSHOT_CHECK(panel.findChildren<QLabel*>("magnifierScalarValue") == values);
+    const QStringList expected{"1234567.0000","-10000.0000","-1.0000e+308","-123456.0000",
+                               "-2249.4018","10000.0000","10420.5695"};
+    for (int i = 0; i < 7; ++i) {
+      auto *v = values[i];
+      HDRSHOT_CHECK(v->geometry() == rects[std::size_t(i)] && v->text() == expected[i]);
+      bool parsed = false;
+      v->text().toDouble(&parsed);
+      HDRSHOT_CHECK(parsed);
+      auto painted = expected[i];
+      if (fm.horizontalAdvance(painted) > v->width() - pad - 2)
+        painted.insert(painted.contains('e') ? painted.indexOf('e') : painted.indexOf('.'), '\n');
+      check_label_ink(v, dpr, pad, painted);
+    }
+    QImage ui(qRound(width*dpr),qRound(panel.height()*dpr),QImage::Format_ARGB32_Premultiplied);
+    ui.setDevicePixelRatio(dpr);
+    ui.fill(Qt::transparent);
+    panel.render(&ui);
+    const int top = qRound(28*dpr);
+    for (int y = 0; y < ui.height(); ++y) for (int x = 0; x < ui.width(); ++x) {
+      if (x >= side || y < top || y >= top + side)
+        HDRSHOT_CHECK(qAlpha(ui.pixel(x,y)) == 255);
+      if (x >= 4 && x < side-4 && y >= top+4 && y < top+side-4)
+        HDRSHOT_CHECK(qAlpha(ui.pixel(x,y)) == 0);
+    }
+  }
+  fields.selected.fill(true);
+  panel.show_sample({0,0},magnifier_readout({.5,.5,.5},203,false),fields,panel.width(),8,false);
+  const auto values = panel.findChildren<QLabel*>("magnifierScalarValue");
+  const auto channels = panel.findChildren<QLabel*>("magnifierChannel");
+  const int hue_pad = values[40]->geometry().right() - channels[40]->geometry().right();
+  check_label_ink(values[40], 2., hue_pad, "—");
 }
 FrozenDesktopRef magnifier_source(const std::shared_ptr<LinearSource>& pixel,double scale=1) {
   auto frozen=std::make_shared<FrozenDesktop>();frozen->frame_id={31};frozen->display_generation=9;
@@ -936,6 +1150,204 @@ class HoverCard final : public MagnifierCardPresenterPort {
   void invalidate_card(std::uint64_t) override {}
 };
 
+// Match the native underlay's physical -> global -> target-local forwarding.
+// A coordinate ramp in GatedPixelSource makes the readback independently
+// observable in the red and green labels after the sampler has settled.
+void magnifier_forwarded_physical_edges() {
+  test::TestInputPlatformAdapter input;
+  for (double scale : {1.25, 1.5, 1.75, 2., 3.}) for (int origin : {0,-1920,1920,1919}) {
+    QtOverlayHost host(std::make_unique<Window>(),{7},{1,{}},input);
+    host.move(origin,-origin);
+    host.resize(qRound(1000/scale),qRound(600/scale));
+    auto card = std::make_shared<HoverCard>();
+    host.set_magnifier_card(card);
+    auto pixels = std::make_shared<GatedPixelSource>();
+    pixels->block_first = false;
+    host.activate_capture({magnifier_source(pixels,scale),{{1},{1},{31},9,1,0}},
+                          std::make_shared<Presenter>(),std::make_shared<std::atomic<std::uint64_t>>(2));
+    QApplication::processEvents();
+    auto *editor = dynamic_cast<OverlayEditorWidget*>(host.findChild<QWidget*>("overlayEditor"));
+    HDRSHOT_CHECK(editor);
+    // Model an offset sibling receiving a grabbed move beyond its own bounds.
+    // No system mouse grab or input is needed.
+    QWidget child(&host);
+    child.setGeometry(13, 17, 10, 10);
+    child.setMouseTracking(true);
+    const auto send = [&](double x, double y, QWidget *receiver = nullptr,
+                          QEvent::Type type = QEvent::MouseMove, bool held = false) {
+      const QPointF local(x/scale,y/scale);
+      auto *target = receiver ? receiver : host.childAt(local.toPoint());
+      if (!target) target = &host;
+      const auto global = QPointF(host.mapToGlobal(QPoint{})) + local;
+      QMouseEvent event(type,global-QPointF(target->mapToGlobal(QPoint{})),local,global,
+                        type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                        held || target == &child ? Qt::LeftButton : Qt::NoButton,Qt::NoModifier);
+      QApplication::sendEvent(target,&event);
+    };
+    const auto outside = [&](double x, double y) {
+      const auto requests = host.magnifier_counters().requested;
+      send(x,y,&child);
+      HDRSHOT_CHECK(!host.magnifier_preview().visible && host.magnifier_counters().requested == requests);
+    };
+    const auto check_reading = [&](int x, int y) {
+      const PixelPoint expected{x,y};
+      HDRSHOT_CHECK(host.magnifier_preview().visible && host.magnifier_preview().center == expected);
+      const auto values = host.findChildren<QLabel*>("magnifierScalarValue");
+      HDRSHOT_CHECK(values.size() == 7);
+      auto settled = [&] {
+        return values[0]->text() == QString::number(x)+".0000" &&
+               values[1]->text() == QString::number(y)+".0000";
+      };
+      QElapsedTimer timer;
+      timer.start();
+      while (!settled() && timer.elapsed() < 2000) {
+        QApplication::processEvents();
+        QThread::msleep(1);
+      }
+      HDRSHOT_CHECK(settled() && host.magnifier_preview().center == expected);
+      HDRSHOT_CHECK(!card->frames.empty());
+      const auto &image = card->frames.back().image;
+      const auto &v = image.viewport;
+      HDRSHOT_CHECK(image.center == expected && image.revision == host.magnifier_preview().revision);
+      HDRSHOT_CHECK(magnifier_texel(image,{v.x+v.width/2,v.y+v.height/2}) == expected);
+    };
+    const auto check = [&](int x, int y, QWidget *target = nullptr) {
+      card->frames.clear();
+      const auto requests = host.magnifier_counters().requested;
+      send(x,y,target);
+      const PixelPoint expected{x,y};
+      HDRSHOT_CHECK(host.magnifier_preview().visible && host.magnifier_preview().center == expected);
+      send(x,y,target);
+      HDRSHOT_CHECK(host.magnifier_counters().requested == requests + 1);
+      check_reading(x,y);
+    };
+    outside(-.25,30);
+    check(0,0);
+    check(61,100,editor);
+    check(62,100,editor);
+    check(998,100);
+    check(999,100);
+    outside(1000,100);
+    check(150,599,&host);
+    outside(150,600);
+    check(999,599,&child);
+    outside(50,-.25);
+    check(0,599);
+    send(32.-.001,32.-.001);
+    HDRSHOT_CHECK(host.magnifier_preview().center == (PixelPoint{31,31}));
+    check(32,32);
+    // Press handling runs after the editor updates its selection. A newer
+    // drag must win, even if its pixel was already displayed and deduped.
+    check(61,100);
+    const auto before = host.magnifier_counters().requested;
+    send(62,100,editor,QEvent::MouseButtonPress,true);
+    if (origin == 1920) send(177,190,editor,QEvent::MouseMove,true);
+    if (origin == -1920) send(61,100,editor,QEvent::MouseMove,true);
+    QApplication::processEvents();
+    if (origin == 1920) check_reading(177,190);
+    else if (origin == -1920) check_reading(61,100);
+    else check_reading(62,100);
+    HDRSHOT_CHECK(host.magnifier_counters().requested == before + (origin == -1920 ? 0u : 1u));
+    send(300,220,editor,QEvent::MouseButtonRelease);
+    QApplication::processEvents();
+    HDRSHOT_CHECK(!editor->selection().desktop_rect.empty() && !host.magnifier_preview().visible);
+  }
+}
+
+void magnifier_host_zoom_and_edges() {
+  test::TestInputPlatformAdapter input;
+  for (double scale : {1., 1.25, 1.5, 1.75, 2.}) for (int zoom : {4,8,12,16})
+    for (PixelSize size : {PixelSize{1000,600}, PixelSize{477,501}, PixelSize{341,420}}) {
+      auto native = std::make_unique<Window>();
+      auto *window = native.get();
+      QtOverlayHost host(std::move(native),{7},{1,{}},input);
+      host.resize(qRound(size.width/scale), qRound(size.height/scale));
+      SettingsSnapshot settings;
+      auto& defaults = settings.analysis_defaults;
+      defaults.magnifier_zoom = zoom;
+      if (size.width == 477) defaults.magnifier.selected.fill(true);
+      if (size.width == 341) {
+        defaults.magnifier.selected[1] = true;
+        defaults.magnifier.selected[5] = true;
+      }
+      host.set_export_requested({},settings);
+      auto card = std::make_shared<HoverCard>();
+      host.set_magnifier_card(card);
+      auto frozen = std::make_shared<FrozenDesktop>();
+      frozen->frame_id = {31};
+      frozen->display_generation = 9;
+      CanonicalFrameSegment segment;
+      segment.display_id = {7};
+      segment.size_px = size;
+      segment.desktop_frame_points = {0,0,size.width/scale,size.height/scale};
+      segment.point_pixel_scale = scale;
+      segment.encoding = {ColorPrimaries::display_p3,TransferFunction::linear,AlphaMode::opaque,0};
+      segment.rgba_float.assign(std::size_t(size.width*size.height)*4, .5F);
+      frozen->canonical_segments.push_back(std::move(segment));
+      host.activate_capture({frozen,{{1},{1},{31},9,1,0}},std::make_shared<Presenter>(),
+                            std::make_shared<std::atomic<std::uint64_t>>(2));
+      auto *editor = host.findChild<QWidget*>("overlayEditor");
+      auto *panel = dynamic_cast<CaptureMagnifierPanel*>(host.findChild<QWidget*>("captureMagnifierPanel"));
+      HDRSHOT_CHECK(editor && panel);
+      const auto screen = editor->rect();
+      const auto backing = host.devicePixelRatioF();
+      // A native top-level window may round outwards at fractional DPR.
+      // Exercise all four sampleable corners, then any extra edge separately.
+      const auto sampleable = screen.intersected(
+          QRect(0, 0, qCeil(size.width / scale), qCeil(size.height / scale)));
+      const auto move_to = [&](QPoint point) {
+        QMouseEvent move(QEvent::MouseMove,point,point,editor->mapToGlobal(point),
+                         Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(editor,&move);
+      };
+      for (auto point : {sampleable.topLeft(), sampleable.bottomRight(), sampleable.topRight(),
+                         sampleable.bottomLeft(), sampleable.center()}) {
+        move_to(point);
+        const auto rect = window->card_rect;
+        HDRSHOT_CHECK(!card->frames.empty() && screen.contains(rect));
+        HDRSHOT_CHECK(rect == panel->geometry() && rect.height() >= rect.width()+28);
+        HDRSHOT_CHECK(rect.height() <= screen.height()-8);
+        const auto &first = card->frames.front(), &last = card->frames.back();
+        HDRSHOT_CHECK(first.size_px == last.size_px && first.generation == last.generation);
+        HDRSHOT_CHECK(qRound(rect.x()*backing) + last.size_px.width <= qRound(size.width/scale*backing));
+        HDRSHOT_CHECK(qRound(rect.y()*backing) + last.size_px.height <= qRound(size.height/scale*backing));
+        auto preview = host.magnifier_preview();
+        HDRSHOT_CHECK(valid_magnifier_preview(preview,size) && preview.visible && preview.zoom == zoom);
+        HDRSHOT_CHECK(preview.center == (PixelPoint{int(std::floor(point.x()*scale)),
+                                                    int(std::floor(point.y()*scale))}));
+        HDRSHOT_CHECK(preview.viewport.width == preview.viewport.height);
+        HDRSHOT_CHECK(rect.width() == qCeil(preview.viewport.width/scale));
+        if (size.width == 1000) {
+          const int nominal = magnifier_odd_pixels(int(220*scale),zoom)*zoom;
+          HDRSHOT_CHECK(rect.width() >= panel->minimum_grid_width());
+          // The host may have grown the panel for a wider system font.
+          auto *number = panel->findChild<QLabel*>("magnifierScalarValue");
+          auto *channel = panel->findChild<QLabel*>("magnifierChannel");
+          HDRSHOT_CHECK(number && channel);
+          HDRSHOT_CHECK(number->geometry().right() - channel->geometry().right() == 7);
+          check_label_ink(number, backing, 7, number->text());
+          HDRSHOT_CHECK(preview.viewport.width == nominal ||
+                        (preview.viewport.width > nominal &&
+                         qCeil((preview.viewport.width-2*zoom)/scale) < panel->minimum_grid_width()));
+        }
+        const auto &v = last.image.viewport;
+        HDRSHOT_CHECK(v.x == 0 && v.y == qRound(28*backing) && v.width == v.height);
+        HDRSHOT_CHECK(v.width <= preview.viewport.width && last.image.center == preview.center);
+        auto local = last.image;
+        local.center = {};
+        HDRSHOT_CHECK(valid_magnifier_preview(local,last.size_px));
+        HDRSHOT_CHECK(magnifier_texel(last.image,{v.width/2,v.y+v.height/2}) == preview.center);
+      }
+      for (auto point : {screen.bottomRight(), screen.topRight(), screen.bottomLeft()}) {
+        if (sampleable.contains(point)) continue;
+        move_to(sampleable.center());
+        HDRSHOT_CHECK(host.magnifier_preview().visible);
+        move_to(point);
+        HDRSHOT_CHECK(!host.magnifier_preview().visible);
+      }
+    }
+}
+
 void async_clean_uses_latest_window_hover() {
   for (int scenario = 0; scenario < 5; ++scenario) {
     test::TestInputPlatformAdapter input;
@@ -1180,11 +1592,20 @@ void card_geometry_content_and_late_callbacks_are_separate() {
     QApplication::sendEvent(editor,&event);
   };
   move(123,87);QApplication::processEvents();
+  auto* panel=host.findChild<QWidget*>("captureMagnifierPanel");HDRSHOT_CHECK(panel && !panel->isVisible());
+  // A neutral edge cannot catch an R/B swap. Paint a test-only RGB marker
+  // over the coordinate bar and verify both in the uploaded frame.
+  QWidget marker(panel);
+  marker.setGeometry(1, 1, 6, 6);
+  auto marker_palette = marker.palette();
+  marker_palette.setColor(QPalette::Window, QColor("#bbc2cc"));
+  marker.setPalette(marker_palette);
+  marker.setAutoFillBackground(true);
+  marker.show();
   const int backgrounds=preview->frames;const int moves=window->card_moves;
   for(int i=0;i<30;++i)move(130+i,90+i);
   HDRSHOT_CHECK(window->card_moves==moves+30 && window->card_shows==0);
   HDRSHOT_CHECK(preview->frames==backgrounds && !preview->last->model.magnifier.visible);
-  auto* panel=host.findChild<QWidget*>("captureMagnifierPanel");HDRSHOT_CHECK(panel && !panel->isVisible());
   const auto geometry=window->card_rect;
   const auto& frame=card->frames.back();
   HDRSHOT_CHECK(frame.image.center==(PixelPoint{159,119}));
@@ -1193,17 +1614,24 @@ void card_geometry_content_and_late_callbacks_are_separate() {
   const auto center=(std::size_t(frame.image.viewport.y+frame.image.viewport.height/2)*
       std::size_t(frame.size_px.width)+std::size_t(frame.image.viewport.width/2))*4;
   HDRSHOT_CHECK(frame.ui_rgba[center+3]==0); // Native HDR image must remain uncovered.
-  bool rgba_border=false;
-  for(std::size_t i=0;i<frame.ui_rgba.size();i+=4)
-    rgba_border |= frame.ui_rgba[i]==0xbb && frame.ui_rgba[i+1]==0xc2 &&
+  bool rgba_marker=false, neutral_edge=false;
+  for(std::size_t i=0;i<frame.ui_rgba.size();i+=4) {
+    rgba_marker |= frame.ui_rgba[i]==0xbb && frame.ui_rgba[i+1]==0xc2 &&
         frame.ui_rgba[i+2]==0xcc && frame.ui_rgba[i+3]==255;
-  HDRSHOT_CHECK(rgba_border); // ARGB painting must still upload straight RGBA bytes.
+    neutral_edge |= frame.ui_rgba[i]==0xc1 && frame.ui_rgba[i+1]==0xc1 &&
+        frame.ui_rgba[i+2]==0xc1 && frame.ui_rgba[i+3]==255;
+  }
+  HDRSHOT_CHECK(rgba_marker && neutral_edge);
   auto local=frame.image;local.center={0,0};HDRSHOT_CHECK(valid_magnifier_preview(local,frame.size_px));
+  // The event loop may deliver another sample and reallocate both vectors.
+  // Save the completion and revision of the same frame before pumping it.
+  const auto late_callback = card->callbacks.back();
+  const auto late_revision = frame.revision;
   // An older complete frame can show at the latest geometry, without moving it.
   card->callbacks.front()(Result<std::uint64_t,Error>::success(card->frames.front().revision));
   QApplication::processEvents();HDRSHOT_CHECK(window->card_rect==geometry && window->card_shows>0);
   host.set_system_dialog_active(true);const auto shows=window->card_shows;
-  card->callbacks.back()(Result<std::uint64_t,Error>::success(frame.revision));
+  late_callback(Result<std::uint64_t,Error>::success(late_revision));
   QApplication::processEvents();HDRSHOT_CHECK(window->card_shows==shows && !host.magnifier_preview().visible);
 }
 void panel_reuses_controls_and_invalidates_layout_and_theme() {
@@ -1223,10 +1651,22 @@ void panel_reuses_controls_and_invalidates_layout_and_theme() {
   HDRSHOT_CHECK(panel.findChildren<QLabel*>("magnifierGroupHeading")==headings);
   HDRSHOT_CHECK(headings.front()->height()>=19 && headings.front()->font().pointSizeF()>=16);
   QImage image(panel.size(),QImage::Format_ARGB32_Premultiplied);image.fill(Qt::transparent);panel.render(&image);
-  HDRSHOT_CHECK(image.pixelColor(1,1)==QColor("#25282d"));
+  const auto check_palette = [&](QColor title, QColor rule, QColor text, QColor channel) {
+    auto *grid = panel.findChild<QWidget*>("captureMagnifierReadings");
+    HDRSHOT_CHECK(grid);
+    const int y = grid->y();
+    HDRSHOT_CHECK(image.pixelColor(1, y) == title);
+    HDRSHOT_CHECK(image.pixelColor(1, y + headings.front()->height()) == rule);
+    HDRSHOT_CHECK(grid->palette().color(QPalette::WindowText) == text);
+    HDRSHOT_CHECK(grid->palette().color(QPalette::Text) == channel);
+    HDRSHOT_CHECK(grid->palette().color(QPalette::Window) == image.pixelColor(1, 1));
+  };
+  HDRSHOT_CHECK(image.pixelColor(1,1)==QColor("#282828"));
+  check_palette(QColor("#393939"), QColor("#4f4f4f"), QColor("#ececec"), QColor("#c6c6c6"));
   palette.setColor(QPalette::Window,QColor("#eeeeee"));panel.setPalette(palette);
   panel.show_sample({4,5},{},fields,180,16,false);panel.render(&image);
   HDRSHOT_CHECK(image.pixelColor(1,1)==QColor("#fafafa"));
+  check_palette(QColor("#eaeaea"), QColor("#cccccc"), QColor("#252525"), QColor("#5c5c5c"));
 }
 void pending_text_exports_final_clean_revision_without_present_completion(bool analyze = false, bool background = false, bool pin = false) {
   test::TestInputPlatformAdapter input;
@@ -1300,11 +1740,13 @@ void pending_text_exports_final_clean_revision_without_present_completion(bool a
 int main(int argc, char** argv) {
   QApplication app(argc, argv);
   hdrshot::QtUiLanguageRuntime language_runtime;
-  constexpr auto chinese = hdrshot::UiLanguage::simplified_chinese;
-  const auto initialization = language_runtime.initialize(app, chinese, [=] { return chinese; });
-  HDRSHOT_CHECK(initialization && initialization.value().active_language == chinese);
-#ifdef Q_OS_MACOS
+  const bool english = app.arguments().contains("--english-language-regression");
+  const auto language = english ? hdrshot::UiLanguage::english : hdrshot::UiLanguage::simplified_chinese;
+  const auto initialization = language_runtime.initialize(app, language, [=] { return language; });
+  HDRSHOT_CHECK(initialization && initialization.value().active_language == language &&
+                !initialization.value().catalog_error);
   if(app.arguments().contains("--magnifier-native-raster")) {
+#ifdef Q_OS_MACOS
     if(QApplication::platformName()!="cocoa" ||
         QByteArray(app.style()->metaObject()->className())!="QMacStyle") {
       std::fprintf(stderr,"Native raster regression requires cocoa and QMacStyle\n");
@@ -1317,15 +1759,32 @@ int main(int argc, char** argv) {
       std::fprintf(stderr,"%s: %s\n",context.category,qPrintable(message));
       if(type==QtFatalMsg) std::abort();
     });
+#elif defined(Q_OS_WIN)
+    if (QApplication::platformName() != "windows") {
+      std::fprintf(stderr, "Native raster regression requires the windows platform plugin\n");
+      return 1;
+    }
+#else
+    std::fprintf(stderr, "No native magnifier raster fixture for this platform\n");
+    return 1;
+#endif
     const auto result=hdrshot::test::run({
-      {"native QMacStyle card raster and straight RGBA payload",card_geometry_content_and_late_callbacks_are_separate},
-      {"native QMacStyle labels, separator and theme refresh",panel_reuses_controls_and_invalidates_layout_and_theme}});
+      {"native magnifier titles, channels and grid boundaries", magnifier_grid_headings_and_columns},
+      {"native stacked channel and number ink margins", magnifier_stacked_ink_margins},
+      {"native fixed geometry and unclipped number glyphs", magnifier_fixed_geometry_and_number_ink},
+      {"native physical pixel forwarding and settled readings", magnifier_forwarded_physical_edges},
+      {"native zoom, small displays and screen edges", magnifier_host_zoom_and_edges},
+      {"native card raster and straight RGBA payload",card_geometry_content_and_late_callbacks_are_separate},
+      {"native labels, separator and theme refresh",panel_reuses_controls_and_invalidates_layout_and_theme}});
+#ifdef Q_OS_MACOS
     qInstallMessageHandler(previous);
     std::printf("platform=cocoa style=QMacStyle dpr=%.2f invalid_context_warnings=%d\n",
         app.devicePixelRatio(),context_warnings);
     return result || context_warnings ? 1 : 0;
-  }
+#else
+    return result;
 #endif
+  }
   const auto screenshot=qEnvironmentVariable("HDRSHOT_MAGNIFIER_SCREENSHOT");
   if(!screenshot.isEmpty()){
     if(qEnvironmentVariableIsSet("HDRSHOT_MAGNIFIER_DARK")){auto pal=app.palette();pal.setColor(QPalette::Window,QColor("#25282d"));pal.setColor(QPalette::WindowText,Qt::white);app.setPalette(pal);}
@@ -1387,9 +1846,11 @@ int main(int argc, char** argv) {
        {"frozen SDR capture sampler keeps SDR scalar rows with strict "
         "ordinary/HDR inputs",
         sampler_frozen_sdr_provenance_reaches_scalar_rows},
-       {"all magnifier groups retain complete wrapped headings and one scalar "
-        "per line",
-        magnifier_all_groups_keep_complete_headings_and_scalar_lines},
+       {"all magnifier titles, channels and grid boundaries", magnifier_grid_headings_and_columns},
+       {"stacked channel and number ink margins", magnifier_stacked_ink_margins},
+       {"physical pixel forwarding and settled readings", magnifier_forwarded_physical_edges},
+       {"zoom, small displays and screen edges", magnifier_host_zoom_and_edges},
+       {"fixed geometry and unclipped number glyphs", magnifier_fixed_geometry_and_number_ink},
        {"host DPR mapping and paired native viewport, same-pixel dedup, off "
         "zero work",
         host_magnifier_pairs_physical_coordinates_and_off_does_no_work},

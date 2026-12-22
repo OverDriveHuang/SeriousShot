@@ -25,7 +25,7 @@ protected:
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     p.setPen(QPen(
-        underMouse() || hasFocus() ? QColor("#8dabbc") : QColor("#424750"), 2));
+        underMouse() || hasFocus() ? QColor("#a7a7a7") : QColor("#474747"), 2));
     if (orientation_ == Qt::Horizontal)
       p.drawLine(width() / 2, 4, width() / 2, height() - 4);
     else

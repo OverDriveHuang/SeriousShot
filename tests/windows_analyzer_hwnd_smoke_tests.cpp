@@ -1,6 +1,9 @@
 #include "platform/cpu/cpu_analysis_port.hpp"
+#include "analyzer_native_drag.hpp"
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "platform/windows/windows_capture.hpp"
+#include "platform/windows/windows_color.hpp"
+#include "platform/windows/windows_qt_analyzer_controller.hpp"
 #include "test_support.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/analyzer_window.hpp"
@@ -8,8 +11,12 @@
 #include <cmath>
 #include <QApplication>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QMouseEvent>
+#include <QPointer>
+#include <QProcess>
+#include <QThread>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -19,6 +26,100 @@
 
 using namespace hdrshot;
 namespace {
+// Use the real hand-off, including the native child created before show().
+// A prior top-level window in this process could consume the startup hint.
+ExportSnapshot startup_snapshot(unsigned sequence) {
+  auto desktop = std::make_shared<FrozenDesktop>();
+  desktop->frame_id = {sequence};
+  desktop->display_generation = 1;
+  CanonicalFrameSegment segment;
+  segment.display_id = {1};
+  segment.size_px = {64, 48};
+  segment.point_pixel_scale = 1;
+  desktop->desktop_bounds_points = segment.desktop_frame_points = {0, 0, 64, 48};
+  segment.encoding = WindowsColor::linear_p3_encoding();
+  segment.pixel_format = PixelFormat::rgba32_float;
+  segment.display_dynamic_range = DisplayDynamicRange::sdr;
+  segment.rgba_float.assign(64 * 48 * 4, 1.0f);
+  desktop->canonical_segments.push_back(std::move(segment));
+  ExportSnapshot shot;
+  shot.session_id = {sequence};
+  shot.operation_id = {sequence};
+  shot.frozen_desktop = desktop;
+  shot.target_display_id = {1};
+  shot.selection = {1, {0, 0, 64, 48}};
+  shot.annotations.revision = 1;
+  shot.annotation_render_plan = std::make_shared<AnnotationRenderPlan>(
+      AnnotationRenderPlan{1, {64, 48}, {}, shot.selection.desktop_rect,
+                           AnnotationScale::from(1).value()});
+  return shot;
+}
+
+void check_analyzer_startup(WORD show) {
+  STARTUPINFOW startup{};
+  GetStartupInfoW(&startup);
+  HDRSHOT_CHECK((startup.dwFlags & STARTF_USESHOWWINDOW) && startup.wShowWindow == show);
+  QApplication::setQuitOnLastWindowClosed(false);
+  WindowsQtAnalyzerController controller(*qApp, [](auto &&...) { return false; },
+      [] { return SettingsSnapshot{}; }, [](std::string) {}, nullptr);
+  for (unsigned sequence : {1u, 2u}) {
+    int callbacks = 0;
+    bool accepted = false;
+    controller.open(startup_snapshot(sequence), [&](auto result) {
+      ++callbacks;
+      accepted = result && result.value();
+    });
+    QElapsedTimer timer;
+    timer.start();
+    while (!callbacks && timer.elapsed() < 12000) {
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+      QThread::msleep(2);
+    }
+    HDRSHOT_CHECK(callbacks == 1 && accepted);
+    QCoreApplication::processEvents();
+    QPointer<AnalyzerWindow> analyzer;
+    for (auto *widget : QApplication::topLevelWidgets()) {
+      if (auto *candidate = dynamic_cast<AnalyzerWindow *>(widget)) {
+        HDRSHOT_CHECK(!analyzer);
+        analyzer = candidate;
+      }
+    }
+    HDRSHOT_CHECK(analyzer && analyzer->isVisible());
+    const auto top = reinterpret_cast<HWND>(analyzer->internalWinId());
+    const auto surface = reinterpret_cast<HWND>(
+        analyzer->source_widget()->presentation_surface()->internalWinId());
+    std::cout << "startup=" << show << " open=" << sequence
+              << " qtVisible=1 nativeVisible=" << !!IsWindowVisible(top) << '\n';
+    HDRSHOT_CHECK(top && IsWindowVisible(top) && !IsIconic(top));
+    HDRSHOT_CHECK(MonitorFromWindow(top, MONITOR_DEFAULTTONULL));
+    HDRSHOT_CHECK(surface && IsWindowVisible(surface) && GetAncestor(surface, GA_ROOT) == top);
+    analyzer->set_close_confirmation([] { return true; });
+    HDRSHOT_CHECK(controller.close_windows());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    HDRSHOT_CHECK(!analyzer);
+  }
+}
+
+void launch_analyzer_check(WORD show) {
+  // Keep the child on the caller's desktop, including isolated CI desktops.
+  wchar_t desktop[256]{};
+  HDRSHOT_CHECK(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),
+                                         UOI_NAME, desktop, sizeof(desktop), nullptr));
+  QProcess child;
+  child.setCreateProcessArgumentsModifier([show, &desktop](QProcess::CreateProcessArguments *args) {
+    args->startupInfo->lpDesktop = desktop;
+    args->startupInfo->dwFlags |= STARTF_USESHOWWINDOW;
+    args->startupInfo->wShowWindow = show;
+  });
+  child.setProcessChannelMode(QProcess::MergedChannels);
+  child.start(QCoreApplication::applicationFilePath(),
+              {QStringLiteral("--startup-child"), QString::number(show)});
+  HDRSHOT_CHECK(child.waitForStarted());
+  const bool finished = child.waitForFinished(35000);
+  std::cout << child.readAll().constData() << std::flush;
+  HDRSHOT_CHECK(finished && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0);
+}
+
 analysis::Input fixture() {
   analysis::FloatImage pixels;
   for (int y = 0; y < 8; ++y)
@@ -183,6 +284,13 @@ void native_source_child_composes_and_receives_input() {
   HDRSHOT_CHECK_NEAR(filter.position.x(), 5, 1);
   HDRSHOT_CHECK_NEAR(filter.position.y(), 7, 1);
 
+  test::check_native_picker_drag(*window, [&](test::DragStep step, QPointF pos) {
+    const UINT message = step == test::DragStep::press ? WM_LBUTTONDOWN
+                       : step == test::DragStep::move  ? WM_MOUSEMOVE : WM_LBUTTONUP;
+    const auto point = MAKELPARAM(qRound(pos.x() * dpr), qRound(pos.y() * dpr));
+    SendMessageW(hwnd, message, step == test::DragStep::release ? 0 : MK_LBUTTON, point);
+  });
+
   auto made = make_windows_analysis_presenter();
   HDRSHOT_CHECK(made.has_value());
   auto presenter = std::move(made.value());
@@ -261,11 +369,19 @@ void native_source_child_composes_and_receives_input() {
 } // namespace
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
+  if (argc == 3 && app.arguments().at(1) == "--startup-child") {
+    const auto show = app.arguments().at(2).toUShort();
+    return hdrshot::test::run({{"first and reopened analyzer HWND", [show] { check_analyzer_startup(show); }}});
+  }
   const auto displays = windows_enumerate_displays();
   if (!displays || displays.value().empty()) {
     std::cout << "SKIP: no available desktop display\n";
     return 77;
   }
+  if (app.arguments().contains("--verify-startup"))
+    return hdrshot::test::run({
+        {"hidden startup", [] { launch_analyzer_check(SW_HIDE); }},
+        {"normal startup", [] { launch_analyzer_check(SW_SHOWNORMAL); }}});
   if (app.arguments().contains("--empty-overlay-4k"))
     return hdrshot::test::run({{"100 empty 4K pans", [] {
       measure_empty_overlay(100, {3840, 2160});

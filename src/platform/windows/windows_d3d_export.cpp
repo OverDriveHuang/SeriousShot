@@ -2,7 +2,9 @@
 #include "platform/windows/windows_d3d.hpp"
 #include "platform/windows/windows_color.hpp"
 #include "platform/windows/windows_annotation_upload.hpp"
+#include "domain/output/screenshot_tone_map.hpp"
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -85,12 +87,20 @@ constexpr const char* shader=R"HLSL(
 Texture2D<float4> source : register(t0);
 StructuredBuffer<uint> coverage : register(t1);
 StructuredBuffer<float4> colors : register(t2);
+StructuredBuffer<float> tone_weights : register(t3);
 RWStructuredBuffer<uint4> output : register(u0);
 RWStructuredBuffer<uint> stats : register(u1);
 cbuffer Params : register(b0) {
   uint width; uint height; uint mode; float white_nits;
-  uint max_code; uint has_annotations; uint2 padding;
+  uint max_code; uint has_annotations; float sdr_limit; uint padding;
 };
+// stats[0..7] retain the original error, PNG and JPEG peak metadata.
+// HDR JPEG also uses [8..9] for curve parameters and [10..] for exact
+// binary16 MaxRGB counts. Slot zero of that histogram is implicitly empty.
+static const uint histogram_start = 10;
+static const uint white_half = 0x3c00;
+groupshared uint first_level;
+groupshared float tone_sums[256];
 groupshared uint light_max[256];
 groupshared uint2 light_sum[256];
 groupshared uint clipped_pixels[256];
@@ -106,6 +116,7 @@ float pq_encode(float nits) {
 void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
   uint gid=(group.y*65535+group.x)*256+lane;
   uint total=width*height;
+  uint level=0;
   light_max[lane]=0; light_sum[lane]=uint2(0,0);
   clipped_pixels[lane]=0; clipped_channels[lane]=0;
   if(gid<total) {
@@ -126,8 +137,17 @@ void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
       result=uint4(f32tof16(p3.r),f32tof16(p3.g),f32tof16(p3.b),0x3c00);
       float3 measured=mode==3 ? float3(f16tof32(result.r),f16tof32(result.g),f16tof32(result.b)) : p3;
       float maximum=max(measured.r,max(measured.g,measured.b));
-      InterlockedMax(stats[6],asuint(maximum));
-      if(index==0) InterlockedMax(stats[7],asuint(maximum));
+      if(mode==2) {
+        // Keep pre-quantization peaks for the existing classification and
+        // gain map. Only the SDR curve uses the submitted half RGB samples.
+        uint peak_bits=maximum>0.0 ? asuint(maximum) : 0u;
+        light_max[lane]=peak_bits;
+        light_sum[lane].x=index==0 ? peak_bits : 0u;
+        level=f32tof16(max(1.0,maximum))-white_half;
+      } else {
+        InterlockedMax(stats[6],asuint(maximum));
+        if(index==0) InterlockedMax(stats[7],asuint(maximum));
+      }
     } else {
       [unroll] for(uint c=0;c<3;++c) {
         float value;
@@ -146,6 +166,32 @@ void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     }
     output[gid]=result;
   }
+  if(mode==2) {
+    // Collapse the first level in each tile to one global atomic add. This
+    // includes the all-same-value case without requiring SM6 wave intrinsics.
+    if(lane==0) first_level=level;
+    GroupMemoryBarrierWithGroupSync();
+    if(level!=0 && level!=first_level)
+      InterlockedAdd(stats[histogram_start+level],1u);
+    clipped_pixels[lane]=level==first_level ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    for(uint span=128;span>0;span/=2) {
+      if(lane<span) {
+        light_max[lane]=max(light_max[lane],light_max[lane+span]);
+        light_sum[lane].x=max(light_sum[lane].x,light_sum[lane+span].x);
+        clipped_pixels[lane]+=clipped_pixels[lane+span];
+      }
+      GroupMemoryBarrierWithGroupSync();
+    }
+    if(lane==0) {
+      InterlockedMax(stats[6],light_max[0]);
+      InterlockedMax(stats[7],light_sum[0].x);
+      if(first_level!=0)
+        InterlockedAdd(stats[histogram_start+first_level],clipped_pixels[0]);
+    }
+    return;
+  }
+  if(mode!=1) return;
   GroupMemoryBarrierWithGroupSync();
   for(uint stride=128;stride>0;stride/=2) {
     if(lane<stride) {
@@ -158,7 +204,7 @@ void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
   }
-  if(lane==0 && mode==1) {
+  if(lane==0) {
     InterlockedAdd(stats[1],clipped_channels[0]);
     InterlockedAdd(stats[2],clipped_pixels[0]);
     InterlockedMax(stats[3],light_max[0]);
@@ -166,6 +212,75 @@ void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     InterlockedAdd(stats[4],light_sum[0].x,previous);
     InterlockedAdd(stats[5],light_sum[0].y+(previous+light_sum[0].x<previous ? 1:0));
   }
+}
+
+// One group. Each lane owns 64 descending binary16 codes. The inclusive
+// prefix sum selects the exact top ceil(N/100), including partial ties.
+[numthreads(256,1,1)]
+void tone_parameters(uint lane:SV_GroupIndex) {
+  uint high=f32tof16(max(1.0,asfloat(stats[6])))-white_half;
+  int first=int(high)-int(lane)*64;
+  int last=max(0,first-64);
+  uint n=0;
+  [loop] for(int j=first;j>last;--j) n+=stats[histogram_start+uint(j)];
+  light_max[lane]=n;
+  GroupMemoryBarrierWithGroupSync();
+  for(uint offset=1;offset<256;offset*=2) {
+    uint prior=light_max[max(lane,offset)-offset];
+    uint add=lane>=offset ? prior : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    light_max[lane]+=add;
+    GroupMemoryBarrierWithGroupSync();
+  }
+  uint k=(width*height+99u)/100u;
+  uint before=light_max[lane]-n;
+  uint remaining=min(n,k-min(k,before));
+  float sum=0.0;
+  [loop] for(int i=first;i>last && remaining>0;--i) {
+    uint take=min(remaining,stats[histogram_start+uint(i)]);
+    sum+=float(take)*tone_weights[uint(i)];
+    remaining-=take;
+  }
+  tone_sums[lane]=sum;
+  GroupMemoryBarrierWithGroupSync();
+  for(uint span=128;span>0;span/=2) {
+    if(lane<span) tone_sums[lane]+=tone_sums[lane+span];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if(lane==0) {
+    // Unfilled top-K places have zero weight, so the denominator stays K.
+    float mean=tone_sums[0]/float(k);
+    float t=saturate((mean-0.01)/0.03);
+    float c=min(tone_weights[high],mean+0.06*t*t*(3.0-2.0*t));
+    stats[8]=asuint(f16tof32(white_half+high));
+    stats[9]=asuint(c);
+  }
+}
+
+float tone_gain(float x,float peak,float c) {
+  float w=1.0-c;
+  if(x<=1.0) return w+0.6*c*(1.0-x)/(1.0+5.0*x);
+  if(c<=0.0 || x>=peak) return 1.0/x;
+  float u=0.45*c/(w-0.1*c);
+  float v=2.0*(peak-1.0)/(sqrt(peak)+1.0)-2.0*u;
+  float z=2.0*(x-1.0)/(sqrt(x)+1.0);
+  float t=z/(u+sqrt(max(0.0,u*u+v*z)));
+  return (w+c*t*(0.9+0.1*t))/x;
+}
+
+[numthreads(256,1,1)]
+void tone_sdr(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+  uint gid=(group.y*65535+group.x)*256+lane;
+  if(gid>=width*height || asfloat(stats[7])<=sdr_limit) return;
+  uint4 pixel=output[gid];
+  float3 rgb=f16tof32(pixel.rgb);
+  float x=max(rgb.r,max(rgb.g,rgb.b));
+  float3 y=saturate(rgb*tone_gain(x,asfloat(stats[8]),asfloat(stats[9])));
+  float3 codes=float3(srgb_encode(y.r),srgb_encode(y.g),srgb_encode(y.b));
+  uint3 q=uint3(saturate(codes)*255.0+0.5);
+  // HDR alpha is known to be opaque. Reuse its word for the second image
+  // so generating the base does not need another full-frame readback.
+  output[gid].w=q.r|(q.g<<8)|(q.b<<16)|0xff000000u;
 }
 )HLSL";
 Error invalid(const char* reason) {
@@ -184,12 +299,31 @@ struct WindowsD3DExportPixelProcessor::Impl {
   // together on loss, keeping the processor and its callers' references valid.
   struct Resources {
     WindowsD3DDevice gpu;
-    winrt::com_ptr<ID3D11ComputeShader> compute;
+    winrt::com_ptr<ID3D11ComputeShader> compute, parameters, sdr;
+    winrt::com_ptr<ID3D11ShaderResourceView> weights;
+
+    winrt::com_ptr<ID3D11ComputeShader> make_shader(const char* entry) {
+      auto blob=gpu.compile(shader,entry,"cs_5_0");
+      winrt::com_ptr<ID3D11ComputeShader> result;
+      winrt::check_hresult(gpu.device->CreateComputeShader(
+          blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,result.put()));
+      return result;
+    }
 
     Resources(void* context = nullptr, DeviceProbe probe = nullptr) {
       if (probe) winrt::check_hresult(probe(context, gpu.device.get(), true));
-      auto blob=gpu.compile(shader,"main","cs_5_0");
-      winrt::check_hresult(gpu.device->CreateComputeShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,compute.put()));
+      compute=make_shader("main");
+    }
+
+    void ensure_tone_resources() {
+      static_assert(kScreenshotBins==256U*64U && kWhiteHalf==0x3c00);
+      if (!parameters) parameters=make_shader("tone_parameters");
+      if (!sdr) sdr=make_shader("tone_sdr");
+      if (!weights) {
+        const auto& table=screenshot_weights();
+        weights=gpu.srv(gpu.buffer(static_cast<UINT>(sizeof(table)),
+            D3D11_BIND_SHADER_RESOURCE,4,table.data()));
+      }
     }
   };
   std::optional<Resources> resources{std::in_place};
@@ -238,26 +372,36 @@ struct WindowsD3DExportPixelProcessor::Impl {
       annotation_index_bytes+=index_bytes;
       const auto samples=gpu.buffer(static_cast<UINT>(upload.value().samples.size()*16U),D3D11_BIND_SHADER_RESOURCE,16,upload.value().samples.data());
       const auto result=gpu.buffer(static_cast<UINT>(count*16U),D3D11_BIND_UNORDERED_ACCESS,16);
-      const std::array<UINT,8> zeros{};
-      const auto stats=gpu.buffer(32,D3D11_BIND_UNORDERED_ACCESS,4,zeros.data());
-      struct Params { UINT width,height,mode; float white; UINT max_code,has_annotations; UINT padding[2]; };
+      if (mode==2) current.ensure_tone_resources();
+      static constexpr std::array<UINT,10U+kScreenshotBins> zeros{};
+      const auto stats=gpu.buffer(mode==2 ? static_cast<UINT>(sizeof(zeros)) : 32U,
+          D3D11_BIND_UNORDERED_ACCESS,4,zeros.data());
+      struct Params { UINT width,height,mode; float white; UINT max_code,has_annotations; float sdr_limit; UINT padding; };
       const Params params{desc.Width,desc.Height,mode,white,max_code,
-          cpu_plan.value().annotation_owned_spans.empty()?0U:1U,{}};
+          cpu_plan.value().annotation_owned_spans.empty()?0U:1U,
+          source_sdr_maximum_edr(source.capture_sdr_tolerance),0U};
       const auto constants=gpu.buffer(sizeof(params),D3D11_BIND_CONSTANT_BUFFER,0,&params);
       const auto source_srv=gpu.srv(texture), index_view=gpu.srv(indices), color_view=gpu.srv(samples);
       const auto output_view=gpu.uav(result), stats_view=gpu.uav(stats);
-      ID3D11ShaderResourceView* resources[]{source_srv.get(),index_view.get(),color_view.get()};
+      ID3D11ShaderResourceView* resources[]{source_srv.get(),index_view.get(),color_view.get(),
+          mode==2 ? current.weights.get() : nullptr};
       ID3D11UnorderedAccessView* outputs[]{output_view.get(),stats_view.get()};
       ID3D11Buffer* constant_buffers[]{constants.get()};
       gpu.context->CSSetShader(current.compute.get(),nullptr,0);
-      gpu.context->CSSetShaderResources(0,3,resources);
+      gpu.context->CSSetShaderResources(0,4,resources);
       gpu.context->CSSetUnorderedAccessViews(0,2,outputs,nullptr);
       gpu.context->CSSetConstantBuffers(0,1,constant_buffers);
       const auto groups=static_cast<UINT>((count+255U)/256U);
       gpu.context->Dispatch(std::min(groups,65535U),(groups+65534U)/65535U,1);
-      ID3D11ShaderResourceView* clear_resources[3]{};
+      if (mode==2) {
+        gpu.context->CSSetShader(current.parameters.get(),nullptr,0);
+        gpu.context->Dispatch(1,1,1);
+        gpu.context->CSSetShader(current.sdr.get(),nullptr,0);
+        gpu.context->Dispatch(std::min(groups,65535U),(groups+65534U)/65535U,1);
+      }
+      ID3D11ShaderResourceView* clear_resources[4]{};
       ID3D11UnorderedAccessView* clear_outputs[2]{};
-      gpu.context->CSSetShaderResources(0,3,clear_resources);
+      gpu.context->CSSetShaderResources(0,4,clear_resources);
       gpu.context->CSSetUnorderedAccessViews(0,2,clear_outputs,nullptr);
       Output out;
       if (probe) winrt::check_hresult(probe(probe_context, gpu.device.get(), false));
@@ -351,11 +495,20 @@ Result<LinearDisplayP3HalfImage,Error> WindowsD3DExportPixelProcessor::render(co
   if(!pixels) return Result<LinearDisplayP3HalfImage,Error>::failure(pixels.error());
   LinearDisplayP3HalfImage out;
   out.size_px=request.source->size_px;
-  out.rgba_half.reserve(pixels.value().pixels.size()*4U);
-  for(const auto& p:pixels.value().pixels) for(auto c:p) out.rgba_half.push_back(static_cast<std::uint16_t>(c));
   out.maximum_linear_component=std::bit_cast<float>(pixels.value().stats[6]);
   out.source_visible_maximum_linear_component=std::bit_cast<float>(pixels.value().stats[7]);
   out.capture_sdr_tolerance=request.source->capture_sdr_tolerance;
+  const bool include_base=mode==2 && jpeg_output_kind(out)==JpegOutputKind::ultra_hdr;
+  const auto& data=pixels.value().pixels;
+  out.rgba_half.resize(data.size()*4U);
+  if (include_base) out.sdr_rgba8.resize(data.size()*4U);
+  static_assert(std::endian::native==std::endian::little);
+  for(std::size_t i=0;i<data.size();++i) {
+    const auto& p=data[i];
+    for(std::size_t c=0;c<3;++c) out.rgba_half[i*4+c]=static_cast<std::uint16_t>(p[c]);
+    out.rgba_half[i*4+3]=0x3c00;
+    if (include_base) std::memcpy(out.sdr_rgba8.data()+i*4,&p[3],4);
+  }
   return Result<LinearDisplayP3HalfImage,Error>::success(std::move(out));
 }
 }  // namespace hdrshot

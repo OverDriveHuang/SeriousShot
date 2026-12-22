@@ -314,13 +314,14 @@ class QtOverlayHost final : public QWidget {
     editor_->show();
     editor_->raise();
     editor_->setFocus();
-    const auto initial_magnifier_revision = magnifier_revision_;
+    const auto initial_input = magnifier_input_sequence_;
     const QPointer<OverlayEditorWidget> initial_editor(editor_);
-    QTimer::singleShot(0, this, [this, initial_magnifier_revision, initial_editor] {
+    QTimer::singleShot(0, this, [this, initial_input, initial_editor] {
       if (!capture_active_ || editor_ != initial_editor) return;
       if (!interaction_locked_ && isVisible())
         editor_->refresh_window_candidate(editor_->mapFromGlobal(QCursor::pos()));
-      if(magnifier_revision_==initial_magnifier_revision)request_magnifier(editor_->mapFromGlobal(QCursor::pos()));
+      if (magnifier_input_sequence_ == initial_input)
+        request_magnifier(editor_->mapFromGlobal(QCursor::pos()));
       present();
     });
     std::cout << "qtHostReady=1 displayId=" << target_display_id_.value
@@ -355,8 +356,21 @@ class QtOverlayHost final : public QWidget {
     if (kind != RecoveryPointerEvent::move && mouse->button() != Qt::LeftButton) return false;
     const auto action = recovery_->pointer(kind);
     if (action == RecoveryPointerAction::forward) {
-      if(kind==RecoveryPointerEvent::move) request_magnifier(editor_->mapFromGlobal(mouse->globalPosition()));
-      if(kind!=RecoveryPointerEvent::move) QTimer::singleShot(0,this,[this]{if(editor_)request_magnifier(editor_->mapFromGlobal(QCursor::pos()));});
+      if (!editor_) return false;
+      // The window position survives propagation from a grabbed child.
+      // Qt can round the parent's local position, and a global round trip
+      // can also lose the fractional part of the window origin.
+      const auto position = mouse->scenePosition() - editor_->pos();
+      const auto sequence = ++magnifier_input_sequence_;
+      if (kind == RecoveryPointerEvent::move) {
+        request_magnifier(position);
+      } else {
+        // Let the editor apply the press/release before deciding visibility.
+        // Even a same-pixel move supersedes this event without a new sample.
+        QTimer::singleShot(0, this, [this, sequence, position] {
+          if (sequence == magnifier_input_sequence_) request_magnifier(position);
+        });
+      }
       return false;
     }
     hide_magnifier();
@@ -491,6 +505,7 @@ class QtOverlayHost final : public QWidget {
       magnifier_settle_timer_.start(int(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()));
   }
   void hide_magnifier() {
+    ++magnifier_input_sequence_;
     reset_magnifier_readout();
     ++magnifier_revision_;magnifier_sampler_.invalidate();
     const bool shown=magnifier_.visible;magnifier_.visible=false;
@@ -503,9 +518,14 @@ class QtOverlayHost final : public QWidget {
   }
   void request_magnifier(QPointF position) {
     if(!editor_ || !capture_active_ || interaction_locked_ || system_dialog_active_ || exporting_ || recovery_->pending() || recovery_->swallowing() ||
-       !export_settings_.analysis_defaults.magnifier_enabled || !editor_->magnifier_applicable() || !editor_->rect().contains(position.toPoint())) {hide_magnifier();return;}
+       !export_settings_.analysis_defaults.magnifier_enabled || !editor_->magnifier_applicable()) {hide_magnifier();return;}
     const auto* segment=target_segment();if(!segment)return;
-    const auto point=magnifier_source_point(position.x(),position.y(),segment->point_pixel_scale,segment->size_px);
+    // The full-screen editor has integral DIP dimensions. Its rounded
+    // right/bottom edges need not coincide with the frozen pixel grid.
+    const auto hit = magnifier_source_hit(position.x(), position.y(),
+                                         segment->point_pixel_scale, segment->size_px);
+    if (!hit.inside) { hide_magnifier(); return; }
+    const auto point = hit.point;
     if(magnifier_.visible && magnifier_.center==point)return;
     const auto revision=++magnifier_revision_;
     const auto now = std::chrono::steady_clock::now();
@@ -543,18 +563,43 @@ class QtOverlayHost final : public QWidget {
     const auto* segment=target_segment();if(!segment || !magnifier_panel_)return;
     const auto& d=export_settings_.analysis_defaults;
     const double scale=segment->point_pixel_scale;const int zoom=d.magnifier_zoom;
-    const int available=std::min({int(std::floor(220*scale)),segment->size_px.width,segment->size_px.height-int(std::ceil(CaptureMagnifierPanel::header_height()*scale))});
-    if(available<zoom)return;
-    const int image_px=magnifier_odd_pixels(available,zoom)*zoom;
-    const int panel_width=int(std::ceil(image_px/scale));const int image_height=panel_width;
-    const int max_height=std::max(1,editor_->height()-8);
-    const int panel_height=std::min(max_height,image_height+CaptureMagnifierPanel::header_height()+magnifier_panel_->text_height(d.magnifier,panel_width));
-    int x=int(sample.point.x/scale)+24,y=int(sample.point.y/scale)+24;
-    if(x+panel_width>editor_->width()-8)x=int(sample.point.x/scale)-panel_width-24;
-    if(y+panel_height>editor_->height()-8)y=int(sample.point.y/scale)-panel_height-24;
-    x=std::clamp(x,0,std::max(0,editor_->width()-panel_width));y=std::clamp(y,0,std::max(0,editor_->height()-panel_height));
-    const int native_x=std::min(int(std::round(x*scale)),segment->size_px.width-image_px);
-    const int native_y=std::min(int(std::round((y+CaptureMagnifierPanel::header_height())*scale)),segment->size_px.height-image_px);
+    const auto backing = devicePixelRatioF();
+    constexpr int header = CaptureMagnifierPanel::header_height();
+    // The frozen segment and the UI backing store have distinct pixel grids.
+    // Keep the entire square and header visible before budgeting reading rows.
+    const int max_height = editor_->height() - 8;
+    const int max_width = std::min(editor_->width(), max_height - header);
+    const int limit = std::min({int(std::floor(max_width * scale)), segment->size_px.width,
+                                segment->size_px.height - qCeil(header * scale)});
+    if (limit < zoom) return;
+    int image_px = magnifier_odd_pixels(std::min(limit, int(220 * scale)), zoom) * zoom;
+    const int required = magnifier_panel_->minimum_grid_width();
+    while (qCeil(image_px / scale) < required && image_px + 2 * zoom <= limit)
+      image_px += 2 * zoom;
+    // A fractional logical size rounds up to the next whole DIP. The native
+    // window position and dimensions are rounded independently on Windows.
+    const int screen_width = qRound(segment->size_px.width / scale * backing);
+    const int screen_height = qRound(segment->size_px.height / scale * backing);
+    while (image_px >= zoom && qRound(qCeil(image_px / scale) * backing) > screen_width)
+      image_px -= 2 * zoom;
+    if (image_px < zoom) return;
+    const int panel_width = qCeil(image_px / scale);
+    const int image_height = panel_width;
+    const int panel_height = std::min(max_height, image_height + header +
+        magnifier_panel_->text_height(d.magnifier, panel_width));
+    const auto position = [=](int point, int extent, int logical, int physical) {
+      const int cursor = int(point / scale);
+      const int preferred = cursor + 24 + extent > logical - 8
+          ? cursor - extent - 24 : cursor + 24;
+      int last = logical - extent;
+      while (last > 0 && qRound(last * backing) + qRound(extent * backing) > physical)
+        --last;
+      return std::clamp(preferred, 0, std::max(0, last));
+    };
+    const int x = position(sample.point.x, panel_width, editor_->width(), screen_width);
+    const int y = position(sample.point.y, panel_height, editor_->height(), screen_height);
+    const int native_x = std::min(qRound(x * scale), segment->size_px.width - image_px);
+    const int native_y = std::min(qRound((y + header) * scale), segment->size_px.height - image_px);
     const MagnifierPreview next{true,sample.point,{native_x,native_y,image_px,image_px},zoom,sample.revision};
     const bool image_changed=next!=magnifier_;magnifier_=next;
     magnifier_panel_->setGeometry(x,y,panel_width,panel_height);
@@ -562,13 +607,13 @@ class QtOverlayHost final : public QWidget {
       // Desktop movement never enters the render worker or its resource mutex.
       window_->move_magnifier(*this, QRect(x,y,panel_width,panel_height));
       editor_->set_magnifier_exclusion({});
-      magnifier_panel_->show_sample(sample.point,sample.readout,d.magnifier,image_height,zoom,false);
-      const auto backing = devicePixelRatioF();
       const PixelSize size{qRound(panel_width*backing),qRound(panel_height*backing)};
       // Logical ceil() can add a physical UI pixel at fractional DPI. Keep
       // the HDR image on the original odd, integral source-cell grid.
       const int output_image_px=std::min(image_px,
           magnifier_odd_pixels(qRound(image_height*backing),zoom)*zoom);
+      magnifier_panel_->show_sample(sample.point, sample.readout, d.magnifier,
+                                    image_height, zoom, false, output_image_px / backing);
       if (size != card_size_) {
         card_size_ = size; ++card_generation_;
         window_->hide_magnifier(); magnifier_card_->invalidate_card(card_generation_);
@@ -605,7 +650,8 @@ class QtOverlayHost final : public QWidget {
       });
     } else {
       editor_->set_magnifier_exclusion(magnifier_panel_->geometry());
-      magnifier_panel_->show_sample(sample.point,sample.readout,d.magnifier,image_height,zoom);
+      magnifier_panel_->show_sample(sample.point, sample.readout, d.magnifier,
+                                    image_height, zoom, true, image_px / scale);
       if(image_changed)present();
     }
   }
@@ -837,7 +883,7 @@ class QtOverlayHost final : public QWidget {
   std::uint64_t card_generation_{};
   PixelSize card_size_{};
   MagnifierPreview magnifier_{};
-  std::uint64_t magnifier_revision_{};
+  std::uint64_t magnifier_input_sequence_{}, magnifier_revision_{};
   MagnifierReadout magnifier_readout_{};
   QTimer magnifier_readout_timer_;
   QTimer magnifier_settle_timer_;

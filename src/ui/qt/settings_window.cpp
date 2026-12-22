@@ -536,6 +536,7 @@ SettingsWindow::SettingsWindow(
   screenshot_layout->setSpacing(18);
   //% "Screenshot"
   auto* screenshot_label = new QLabel(qtTrId("settings.tab.screenshot"), screenshot_content);
+  screenshot_label->setObjectName("screenshotSectionLabel");
   auto* screenshot_box = new QGroupBox(screenshot_content);
   screenshot_box->setObjectName("screenshotSettingsContainer");
   screenshot_form_ = new QFormLayout(screenshot_box);
@@ -565,8 +566,12 @@ SettingsWindow::SettingsWindow(
   move_row(compatibility_row);
   move_row(compatibility_options);
 #endif
-  screenshot_layout->addWidget(screenshot_label);
-  screenshot_layout->addWidget(screenshot_box);
+  auto* screenshot_section = new QVBoxLayout();
+  screenshot_section->setContentsMargins(0, 0, 0, 0);
+  screenshot_section->setSpacing(6);
+  screenshot_section->addWidget(screenshot_label);
+  screenshot_section->addWidget(screenshot_box);
+  screenshot_layout->addLayout(screenshot_section);
   screenshot_layout->addLayout(shortcuts_section);
   screenshot_layout->addStretch(1);
   auto* screenshot_scroll = new QScrollArea(screenshot_page);

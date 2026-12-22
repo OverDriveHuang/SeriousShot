@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
       "Minimum supported macOS version")
 endif()
 
-project(HDRShot VERSION 0.2.7 LANGUAGES CXX)
+project(HDRShot VERSION 0.2.8 LANGUAGES CXX)
 set(HDRSHOT_UPDATE_TEST_VERSION "" CACHE STRING "Isolated update POC version; requires testing build")
 if(HDRSHOT_UPDATE_TEST_VERSION)
   if(NOT HDRSHOT_UPDATE_TESTING OR NOT HDRSHOT_UPDATE_TEST_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -408,8 +408,11 @@ add_library(hdrshot_ultra_hdr_codec STATIC
 )
 target_link_libraries(hdrshot_ultra_hdr_codec
   PUBLIC hdrshot_core hdrshot_ports
-  PRIVATE hdrshot_color ${HDRSHOT_ULTRAHDR_TARGET}
+  PRIVATE hdrshot_color ${HDRSHOT_ULTRAHDR_TARGET} Threads::Threads
 )
+if(UHDR_ENABLE_INTRINSICS)
+  target_compile_definitions(hdrshot_ultra_hdr_codec PRIVATE UHDR_ENABLE_INTRINSICS)
+endif()
 target_include_directories(hdrshot_ultra_hdr_codec PUBLIC src)
 target_include_directories(hdrshot_ultra_hdr_codec SYSTEM PRIVATE
   "$<TARGET_PROPERTY:core,INCLUDE_DIRECTORIES>")
@@ -441,7 +444,7 @@ if(HDRSHOT_ENABLE_QT_HOST)
 
   add_library(hdrshot_qt_analyzer_ui STATIC
     src/ui/qt/analyzer_layout.cpp src/ui/qt/analyzer_source_view.cpp
-    src/ui/qt/source_presentation_controller.cpp
+    src/ui/qt/source_presentation_controller.cpp src/ui/qt/analyzer_reading_grid.cpp
     src/ui/qt/analyzer_scope_plot.cpp src/ui/qt/analyzer_swatch_panel.cpp
     src/ui/qt/analyzer_window.cpp)
   target_link_libraries(hdrshot_qt_analyzer_ui PUBLIC hdrshot_analysis_core Qt6::Widgets)
@@ -571,6 +574,13 @@ if(HDRSHOT_ENABLE_QT_HOST)
         COMMAND hdrshot_qt_overlay_host_tests --magnifier-native-raster)
       set_tests_properties(hdrshot_macos_magnifier_native_raster_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=cocoa" TIMEOUT 20)
+    elseif(WIN32)
+      # Exercise the system's own fixed font and metrics, including at
+      # fractional DPI. The desktop tests separately check D3D presentation.
+      add_test(NAME hdrshot_windows_magnifier_native_raster_tests
+        COMMAND hdrshot_qt_overlay_host_tests --magnifier-native-raster)
+      set_tests_properties(hdrshot_windows_magnifier_native_raster_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 30 RUN_SERIAL TRUE)
     endif()
 
     add_executable(hdrshot_qt_settings_store_tests

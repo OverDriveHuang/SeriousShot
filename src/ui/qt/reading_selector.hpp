@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/analysis/math.hpp"
 #include <QCoreApplication>
 #include <QApplication>
 #include <QCheckBox>
@@ -20,8 +21,20 @@
 #include <functional>
 #include <vector>
 namespace hdrshot {
-// Cocoa draws combo boxes at a fixed height. Reuse its fill for the wrapping
-// selector, without stretching its arrows or introducing a separate palette.
+// Keep the current theme's relative luminance and opacity on custom surfaces.
+// The native menu, check marks and focus cues retain the system palette.
+inline QColor reading_surface_color(const QColor &color) {
+  if (!color.isValid() || (color.redF() == color.greenF() && color.greenF() == color.blueF()))
+    return color;
+  using namespace analysis_math_double;
+  const auto linear = a3(srgb_decode(color.redF()), srgb_decode(color.greenF()),
+                         srgb_decode(color.blueF()));
+  const auto gray = static_cast<float>(srgb_encode(xyz_from_rgb(linear, 0u).y));
+  return QColor::fromRgbF(gray, gray, gray, color.alphaF());
+}
+
+// Cocoa draws combo boxes at a fixed height. Sample the native fill for the
+// wrapping selector without stretching its arrows.
 inline QColor settings_combo_fill(const QWidget* widget) {
   QImage sample(80, 32, QImage::Format_ARGB32_Premultiplied);
   sample.fill(Qt::transparent);
@@ -51,9 +64,11 @@ protected:
   void paintEvent(QPaintEvent *) override {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.setBrush(palette().brush(QPalette::Window));
-    auto border = palette().color(QPalette::WindowText);
-    border.setAlphaF(.45);
+    auto fill = palette().brush(QPalette::Window);
+    fill.setColor(reading_surface_color(fill.color()));
+    p.setBrush(fill);
+    auto border = reading_surface_color(palette().color(QPalette::WindowText));
+    border.setAlphaF(.45f);
     p.setPen(border);
     p.drawRoundedRect(QRectF(.5, .5, width() - 1., height() - 1.), 5, 5);
   }
@@ -196,7 +211,7 @@ protected:
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(Qt::NoPen);
-    painter.setBrush(settings_combo_fill(this));
+    painter.setBrush(reading_surface_color(settings_combo_fill(this)));
     painter.drawRoundedRect(QRectF(rect()), 6, 6);
   }
 

@@ -32,6 +32,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QCommonStyle>
 #include <QCheckBox>
 #include <QMouseEvent>
 #include <QMessageBox>
@@ -957,51 +958,152 @@ void save_format_switches_only_the_relevant_quality_rows() {
       UltraHdrJpegQuality::compact);
 }
 
-void general_sections_scroll_together_without_overlap() {
+void screenshot_sections_keep_exact_gaps_while_scrolling() {
   Fixture fixture;
-  fixture.window.setMinimumHeight(480);
-  fixture.window.reload_and_show();
-  fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
-  for (int height : {770, 730, 480}) {
-    fixture.window.resize(860, height);
-    HDRSHOT_CHECK(fixture.window.height()==height);
-    int previous_range=-1;
-    for (int format_value : {1, 0, 1, 0}) {
-      auto* format = fixture.window.findChild<QComboBox*>("saveFormatCombo");
-      format->setCurrentIndex(format_value);
-      auto* status = fixture.window.findChild<QLabel*>("settingsStatusLabel");
-      for (bool show_status : {true, false}) {
-        status->setVisible(show_status);
-        for (int i=0; i<6; ++i) QApplication::processEvents();
-        auto* scroll=fixture.window.findChild<QScrollArea*>("screenshotSettingsScrollArea");
-        HDRSHOT_CHECK(scroll);
-        auto* general=fixture.window.findChild<QGroupBox*>("screenshotSettingsContainer");
-        auto* fixed=fixture.window.findChild<QGroupBox*>("fixedOperationsContainer");
-        auto* label=fixture.window.findChild<QLabel*>("fixedOperationsSectionLabel");
-        auto* content=scroll->widget();
-        HDRSHOT_CHECK(content->isAncestorOf(general) && content->isAncestorOf(fixed));
-        HDRSHOT_CHECK(general->mapTo(content,QPoint(0,general->height())).y()+12 <= label->mapTo(content,QPoint{}).y());
-        HDRSHOT_CHECK(label->mapTo(content,QPoint(0,label->height())).y() <= fixed->mapTo(content,QPoint{}).y());
-        HDRSHOT_CHECK(general->height() >= general->minimumSizeHint().height());
-        HDRSHOT_CHECK(fixed->height() >= fixed->minimumSizeHint().height());
-        if (height==480) HDRSHOT_CHECK(scroll->verticalScrollBar()->maximum()>0);
-        if (show_status && height==480 && previous_range>=0) {
-          const auto save_format=static_cast<SaveFormat>(format->currentData().toInt());
-          if (save_format==SaveFormat::png_display_p3_dual_range)
-            HDRSHOT_CHECK(scroll->verticalScrollBar()->maximum()>previous_range);
-          else HDRSHOT_CHECK(scroll->verticalScrollBar()->maximum()<previous_range);
+  auto& window = fixture.window;
+  window.reload_and_show();
+  window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
+  QApplication::processEvents();
+  const bool english = Fixture::language_runtime->active_language() == UiLanguage::english;
+  auto* scroll = window.findChild<QScrollArea*>("screenshotSettingsScrollArea");
+  auto* capture = window.findChild<QGroupBox*>("screenshotSettingsContainer");
+  auto* shortcuts = window.findChild<QGroupBox*>("fixedOperationsContainer");
+  auto* first = window.findChild<QLabel*>("screenshotSectionLabel");
+  auto* second = window.findChild<QLabel*>("fixedOperationsSectionLabel");
+  auto* format = window.findChild<QComboBox*>("saveFormatCombo");
+  auto* status = window.findChild<QLabel*>("settingsStatusLabel");
+  auto* precision = window.findChild<QComboBox*>("hdrPqPrecisionCombo");
+  auto* quality = window.findChild<QComboBox*>("ultraHdrJpegQualityCombo");
+  HDRSHOT_CHECK(scroll && capture && shortcuts && first && second && format && status);
+  HDRSHOT_CHECK(precision && quality);
+  HDRSHOT_CHECK(first->text() == (english ? "Screenshot" : "截图"));
+  HDRSHOT_CHECK(second->text() == (english ? "Capture shortcuts" : "截图界面固定操作"));
+  auto* content = scroll->widget();
+  auto* bar = scroll->verticalScrollBar();
+  for (const QWidget* child : std::array<QWidget*, 4>{first, capture, second, shortcuts})
+    HDRSHOT_CHECK(content->isAncestorOf(child) && child->isVisible());
+  const auto gap = [content](const QWidget* above, const QWidget* below) {
+    return below->mapTo(content, QPoint{}).y() -
+           above->mapTo(content, QPoint(0, above->height())).y();
+  };
+
+  // Measure the actual production default and minimum before lowering the
+  // minimum height for the original 860-wide scroll stress fixtures.
+  const auto minimum = window.minimumSize();
+  QList<QSize> sizes{window.size(), minimum};
+  for (int height : {770, 730, 480})
+    if (!sizes.contains(QSize(860, height))) sizes.append(QSize(860, height));
+  for (const QSize size : sizes) {
+    if (size.height() < minimum.height())
+      window.setMinimumHeight(480);
+    window.resize(size);
+    int previous_range = -1;
+    for (const auto target : {SaveFormat::ultra_hdr_jpeg, SaveFormat::png_display_p3_dual_range,
+                              SaveFormat::ultra_hdr_jpeg, SaveFormat::png_display_p3_dual_range}) {
+      format->setCurrentIndex(format->findData(int(target)));
+      HDRSHOT_CHECK(fixture.store.snapshot.save_format == target);
+      const auto success = status->text();
+      HDRSHOT_CHECK(status->isVisible() && !success.isEmpty());
+      enum class Message { success, error, hidden };
+      for (const auto message : {Message::success, Message::error, Message::hidden}) {
+        if (message == Message::error) {
+          // A rejected change must restore the same visible format rows.
+          fixture.store.fail_next_save = true;
+          const auto other = target == SaveFormat::ultra_hdr_jpeg
+              ? SaveFormat::png_display_p3_dual_range : SaveFormat::ultra_hdr_jpeg;
+          format->setCurrentIndex(format->findData(int(other)));
+          HDRSHOT_CHECK(!status->text().isEmpty() && status->text() != success);
+        } else if (message == Message::hidden) {
+          status->hide();
         }
-        if (show_status) previous_range=scroll->verticalScrollBar()->maximum();
-        scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
-        for (int i=0; i<3; ++i) QApplication::processEvents();
-        const int bottom=fixed->mapTo(scroll->viewport(),QPoint(0,fixed->height())).y();
-        HDRSHOT_CHECK(bottom<=scroll->viewport()->height());
-        auto* page=scroll->parentWidget();
-        HDRSHOT_CHECK(page->height()-fixed->mapTo(page,QPoint(0,fixed->height())).y() >= page->layout()->contentsMargins().bottom());
-        scroll->verticalScrollBar()->setValue(0);
+        for (int i = 0; i < 6; ++i) QApplication::processEvents();
+        HDRSHOT_CHECK(window.size() == size && status->isVisible() == (message != Message::hidden));
+        HDRSHOT_CHECK(format->currentData().toInt() == int(target));
+        HDRSHOT_CHECK(precision->isVisible() == (target == SaveFormat::png_display_p3_dual_range));
+        HDRSHOT_CHECK(quality->isVisible() == (target == SaveFormat::ultra_hdr_jpeg));
+        HDRSHOT_CHECK(first->height() >= first->minimumSizeHint().height());
+        HDRSHOT_CHECK(second->height() >= second->minimumSizeHint().height());
+        const int top = gap(first, capture);
+        const int between = gap(capture, second);
+        const int bottom = gap(second, shortcuts);
+        if (previous_range < 0)
+          std::printf("screenshot %dx%d dpr=%.2f palette=%s gaps=%d/%d/%d DIP\n",
+                      window.width(), window.height(), window.devicePixelRatioF(),
+                      window.palette().color(QPalette::Window).lightness() < 128 ? "dark" : "light",
+                      top, between, bottom);
+        HDRSHOT_CHECK(top == 6 && between == 18 && bottom == 6);
+        HDRSHOT_CHECK(capture->height() >= capture->minimumSizeHint().height());
+        HDRSHOT_CHECK(shortcuts->height() >= shortcuts->minimumSizeHint().height());
+        if (size.height() == 480) {
+          HDRSHOT_CHECK(bar->maximum() > 0);
+          if (message == Message::success && previous_range >= 0) {
+            if (target == SaveFormat::png_display_p3_dual_range)
+              HDRSHOT_CHECK(bar->maximum() > previous_range);
+            else
+              HDRSHOT_CHECK(bar->maximum() < previous_range);
+          }
+        }
+        if (message == Message::success) previous_range = bar->maximum();
+        bar->setValue(bar->maximum());
+        for (int i = 0; i < 3; ++i) QApplication::processEvents();
+        HDRSHOT_CHECK(shortcuts->mapTo(scroll->viewport(), QPoint{}).y() >= 0);
+        HDRSHOT_CHECK(shortcuts->mapTo(scroll->viewport(), QPoint(0, shortcuts->height())).y()
+                      <= scroll->viewport()->height());
+        auto* page = scroll->parentWidget();
+        HDRSHOT_CHECK(page->height() - shortcuts->mapTo(page, QPoint(0, shortcuts->height())).y()
+                      >= page->layout()->contentsMargins().bottom());
+        bar->setValue(0);
       }
     }
   }
+}
+
+void saved_reading_names_are_localized_and_all_chips_are_reachable() {
+  const bool english = Fixture::language_runtime->active_language() == UiLanguage::english;
+  const QString edr = english ? "Linear P3 · EDR" : "线性 P3 · EDR";
+  Fixture fixture;
+  auto& window = fixture.window;
+  auto& defaults = fixture.store.snapshot.analysis_defaults;
+  defaults.magnifier.selected.fill(true);
+  defaults.analyzer.selected.fill(true);
+  window.reload_and_show();
+  window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(3);
+  window.resize(window.minimumSize());
+  for (int i = 0; i < 6; ++i) QApplication::processEvents();
+  HDRSHOT_CHECK(window.size() == window.minimumSize());
+  HDRSHOT_CHECK(fixture.store.save_attempts == 0);
+  auto* scroll = window.findChild<QScrollArea*>("analysisSettingsScrollArea");
+  HDRSHOT_CHECK(scroll && scroll->horizontalScrollBar()->maximum() == 0);
+  const auto check_selector = [&](const QString& name, int count) {
+    auto* chips = window.findChild<QWidget*>(name + "Chips");
+    HDRSHOT_CHECK(chips);
+    std::vector<QRect> previous;
+    for (int i = 0; i < count; ++i) {
+      auto* option = window.findChild<QCheckBox*>(name + "Option" + QString::number(i));
+      auto* chip = chips->findChild<QWidget*>(name + "Chip" + QString::number(i));
+      HDRSHOT_CHECK(option && option->isChecked() && chip && chip->isVisible());
+      const auto* label = chip->findChild<QLabel*>();
+      HDRSHOT_CHECK(label && label->text() == option->text());
+      if (!i) HDRSHOT_CHECK(label->text() == edr);
+      HDRSHOT_CHECK(label->width() >= label->sizeHint().width());
+      HDRSHOT_CHECK(label->height() >= label->sizeHint().height());
+      HDRSHOT_CHECK(chips->rect().contains(chip->geometry()));
+      for (const auto& rect : previous) HDRSHOT_CHECK(!rect.intersects(chip->geometry()));
+      previous.push_back(chip->geometry());
+      scroll->ensureWidgetVisible(chip);
+      QApplication::processEvents();
+      const QRect visible(chip->mapTo(scroll->viewport(), QPoint{}), chip->size());
+      HDRSHOT_CHECK(scroll->viewport()->rect().contains(visible));
+    }
+    HDRSHOT_CHECK(!window.findChild<QCheckBox*>(name + "Option" + QString::number(count)));
+  };
+  check_selector("magnifierReadings", 13);
+  check_selector("analyzerReadings", 7);
+  HDRSHOT_CHECK(window.findChild<QCheckBox*>("magnifierReadingsOption7")->text() ==
+                (english ? "Linear YRGB / nit · BT.2020" : "线性 YRGB / nit · BT.2020"));
+
+  const auto rows = magnifier_scalar_rows({}, defaults.magnifier);
+  HDRSHOT_CHECK(!rows.empty() && rows.front().heading && rows.front().name == edr);
 }
 
 void iso_jpeg_label_preserves_existing_format_and_quality() {
@@ -1296,6 +1398,53 @@ void analysis_tab_defaults_are_shared_independent_and_rollback_immediately() {
     HDRSHOT_CHECK(label && label->height()>=label->heightForWidth(label->width()));
     for(const auto& rect:previous) HDRSHOT_CHECK(!rect.intersects(chip->geometry()));
     previous.push_back(chip->geometry());
+  }
+}
+
+void reading_selectors_preserve_theme_luminance_without_a_tint() {
+  // Drive the native fill sample with a known tint, even on a gray desktop.
+  struct TintedStyle final : QCommonStyle {
+    void drawComplexControl(ComplexControl control, const QStyleOptionComplex* option,
+                            QPainter* painter, const QWidget* widget) const override {
+      if (control == CC_ComboBox)
+        painter->fillRect(option->rect, option->palette.color(QPalette::Button));
+      else
+        QCommonStyle::drawComplexControl(control, option, painter, widget);
+    }
+  } style;
+  Fixture fixture;
+  fixture.window.reload_and_show();
+  fixture.window.findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(3);
+  QApplication::processEvents();
+  const auto surface = [](QWidget* widget) {
+    QImage image(widget->size(), QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    widget->render(&image, QPoint(), QRegion(), QWidget::RenderFlags{});
+    return image;
+  };
+  HDRSHOT_CHECK(reading_surface_color(QColor(255, 0, 0, 137)).rgba() == qRgba(127, 127, 127, 137));
+  for (const auto* name : {"magnifierReadings", "analyzerReadings"}) {
+    auto* selector = fixture.window.findChild<QWidget*>(name);
+    HDRSHOT_CHECK(selector);
+    const auto chips = selector->findChildren<QWidget*>(QRegularExpression(QString(name) + "Chip[0-9]+$"));
+    HDRSHOT_CHECK(!chips.empty());
+    auto* chip = chips.front();
+    selector->setStyle(&style);
+    for (bool dark : {true, false}) {
+      auto palette = selector->palette();
+      palette.setColor(QPalette::Button, QColor(dark ? "#44484f" : "#b8bec6"));
+      palette.setColor(QPalette::Window, QColor(dark ? "#25282d" : "#e6eaf0"));
+      palette.setColor(QPalette::WindowText, QColor(dark ? "#bdc7d3" : "#505d6c"));
+      selector->setPalette(palette);
+      chip->setPalette(palette);
+      const auto background = surface(selector);
+      const auto tag = surface(chip);
+      HDRSHOT_CHECK(background.pixelColor(background.rect().center()) == QColor(dark ? "#484848" : "#bdbdbd"));
+      HDRSHOT_CHECK(tag.pixelColor(tag.rect().center()) == QColor(dark ? "#282828" : "#eaeaea"));
+      const auto edge = tag.pixelColor(tag.width() / 2, 0);
+      HDRSHOT_CHECK(edge.red() == edge.green() && edge.green() == edge.blue());
+      HDRSHOT_CHECK(edge != tag.pixelColor(tag.rect().center()));
+    }
   }
 }
 
@@ -1648,16 +1797,6 @@ int main(int argc, char** argv) {
   const auto initialization = language_runtime.initialize(application, expected_language, [=] { return expected_language; });
   HDRSHOT_CHECK(initialization && initialization.value().active_language == expected_language);
   Fixture::language_runtime = &language_runtime;
-  if (english_regression) {
-    return hdrshot::test::run({
-        {"English recording settings show fixed BT.2020 below SDR gamut", recording_hdr_gamut_is_fixed_below_sdr_gamut},
-        {"language buttons keep complete labels and stable state geometry", language_buttons_keep_complete_labels_and_stable_insets_across_states},
-        {"restart confirmation uses target language and safe queued callback", language_restart_confirmation_is_queued_targeted_and_recoverable},
-        {"partial restart catalog disables action with resource error", incomplete_restart_catalog_disables_action_and_explains_resource_error},
-        {"English settings retain startup language while saving a preference", language_selection_saves_without_switching_the_running_language},
-        {"English login dialog preserves native diagnostic fields", login_dialog_localizes_known_message_and_retains_original_system_details},
-    });
-  }
   if(qEnvironmentVariableIsSet("HDRSHOT_SETTINGS_LIGHT")) {
     application.styleHints()->setColorScheme(Qt::ColorScheme::Light);
     QApplication::processEvents();
@@ -1672,6 +1811,19 @@ int main(int argc, char** argv) {
     palette.setColor(QPalette::Button, QColor(48, 48, 48));
     palette.setColor(QPalette::ButtonText, QColor(240, 240, 240));
     application.setPalette(palette);
+  }
+  if (english_regression) {
+    return hdrshot::test::run({
+        {"reading selector surfaces follow theme luminance without a tint", reading_selectors_preserve_theme_luminance_without_a_tint},
+        {"screenshot sections keep 6/18/6 DIP gaps while scrolling", screenshot_sections_keep_exact_gaps_while_scrolling},
+        {"localized reading names and selected chips fit minimum width", saved_reading_names_are_localized_and_all_chips_are_reachable},
+        {"English recording settings show fixed BT.2020 below SDR gamut", recording_hdr_gamut_is_fixed_below_sdr_gamut},
+        {"language buttons keep complete labels and stable state geometry", language_buttons_keep_complete_labels_and_stable_insets_across_states},
+        {"restart confirmation uses target language and safe queued callback", language_restart_confirmation_is_queued_targeted_and_recoverable},
+        {"partial restart catalog disables action with resource error", incomplete_restart_catalog_disables_action_and_explains_resource_error},
+        {"English settings retain startup language while saving a preference", language_selection_saves_without_switching_the_running_language},
+        {"English login dialog preserves native diagnostic fields", login_dialog_localizes_known_message_and_retains_original_system_details},
+    });
   }
   if (argc >= 2 && std::string_view(argv[1]) == "--pinned-settings-regression") {
     return hdrshot::test::run({
@@ -1814,7 +1966,9 @@ int main(int argc, char** argv) {
       {"login permission return follows platform refresh policy with zero registration",login_startup_permission_roundtrip_requires_explicit_retry},
       {"login unknown and late write failure preserve system truth",login_startup_unknown_and_late_failure_preserve_truth},
       {"fixed shortcut groups use natural columns and 12px",fixed_shortcut_groups_use_natural_columns},
-      {"general sections share dynamic scroll without overlap", general_sections_scroll_together_without_overlap},
+      {"screenshot sections keep 6/18/6 DIP gaps while scrolling", screenshot_sections_keep_exact_gaps_while_scrolling},
+      {"localized reading names and selected chips fit minimum width", saved_reading_names_are_localized_and_all_chips_are_reachable},
+      {"reading selector surfaces follow theme luminance without a tint", reading_selectors_preserve_theme_luminance_without_a_tint},
       {"reading selector blank hit area and independent chips", reading_selector_blank_area_opens_menu_and_chips_stay_independent},
       {"pinned tab content and viewport preserve shared background", pinned_tab_does_not_fill_the_shared_tab_background},
       {"pinned tab native parent blank background matches general", pinned_tab_native_parent_background_matches_general},

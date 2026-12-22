@@ -1,3 +1,4 @@
+#include "ui/qt/ui_language_runtime.hpp"
 #include "application/capture_interaction_session.hpp"
 #include "platform/windows/windows_d3d_presenter.hpp"
 #include "platform/windows/windows_gpu_source.hpp"
@@ -363,13 +364,18 @@ void actual_screen_magnifier_readings(bool native_control = false,
     HDRSHOT_CHECK(labels.size() == qsizetype(expected.size()));
     for (qsizetype i = 0; i < labels.size(); ++i)
       HDRSHOT_CHECK(labels[i]->text() == expected[std::size_t(i)]);
-    if (gamut) {
+    {
+      const bool english = qApp->arguments().contains("--english-language-regression");
       QStringList selected_headings;
-      for (std::size_t position : {2u, 4u, 6u, 7u})
-        if (fields.selected[magnifier_reading_order[position]])
-          selected_headings << magnifier_reading_names()[int(position)];
+      if (fields.selected[0]) selected_headings << (english ? "Linear P3 · EDR" : "线性 P3 · EDR");
+      if (fields.selected[9]) selected_headings << (english ? "Y′R′G′B′ / sRGB-sRGB (SDR)" : "Y′R′G′B′ / sRGB-sRGB（SDR）");
+      if (fields.selected[10]) selected_headings << "Y′R′G′B′ / BT.2020-PQ";
+      if (fields.selected[3]) selected_headings << (english ? "Linear YRGB / nit · P3" : "线性 YRGB / nit · P3");
+      if (fields.selected[11]) selected_headings << (english ? "Linear YRGB / nit · sRGB" : "线性 YRGB / nit · sRGB");
+      if (fields.selected[12]) selected_headings << (english ? "Linear YRGB / nit · BT.2020" : "线性 YRGB / nit · BT.2020");
       const auto headings = panel.findChildren<QLabel*>("magnifierGroupHeading");
-      HDRSHOT_CHECK(headings.size() == selected_headings.size());
+      const auto channels = panel.findChildren<QLabel*>("magnifierChannel");
+      HDRSHOT_CHECK(headings.size() == selected_headings.size() && channels.size() == labels.size());
       int previous_bottom = -1;
       for (qsizetype i = 0; i < headings.size(); ++i) {
         HDRSHOT_CHECK(headings[i]->text() == selected_headings[i]);
@@ -377,6 +383,14 @@ void actual_screen_magnifier_readings(bool native_control = false,
         HDRSHOT_CHECK(headings[i]->height() >= headings[i]->heightForWidth(headings[i]->width()));
         previous_bottom = headings[i]->geometry().bottom();
         labels.push_back(headings[i]);
+        if (gamut || i == 1) {
+          const auto position = gamut ? 4*i : 3;
+          HDRSHOT_CHECK(position < channels.size());
+          const auto *y = channels[position];
+          HDRSHOT_CHECK(y->text() == "Y" || y->text() == "Y′");
+          HDRSHOT_CHECK(y->geometry().right() < labels[position]->x());
+          HDRSHOT_CHECK(y->y() == headings[i]->y() && headings[i]->geometry().right() < y->x());
+        }
       }
     }
     const QImage* image=nullptr;
@@ -484,10 +498,10 @@ void actual_screen_magnifier_readings(bool native_control = false,
   verify_default("placeholder", "--", "--");
   display_sample({100, 100}, magnifier_readout({.5, .5, .5}, 203, false),
                     fields, image_height, 8);
-  verify_default("half", "0.5000", "101.50");
+  verify_default("half", "0.5000", "101.5000");
   display_sample({100, 100}, magnifier_readout({.75, .75, .75}, 203, false),
                     fields, image_height, 8);
-  verify_default("three-quarters", "0.7500", "152.25");
+  verify_default("three-quarters", "0.7500", "152.2500");
   if (!native_control) {
     HDRSHOT_CHECK(!editor.testAttribute(Qt::WA_NativeWindow));
     HDRSHOT_CHECK(!toolbar->testAttribute(Qt::WA_NativeWindow));
@@ -918,7 +932,7 @@ void two_top_level_native_overlay_session(bool drag_selection,
                 !presenters[1]->failed->load());
   HDRSHOT_CHECK(wait_until([&]{return hosts[1]->magnifier_preview().visible;}));
   HDRSHOT_CHECK(!hosts[0]->magnifier_preview().visible);
-  check_magnifier_values(*hosts[1],"initial GPU sample before pointer move","0.5000","101.50");
+  check_magnifier_values(*hosts[1],"initial GPU sample before pointer move","0.5000","101.5000");
   if (message_replay) {
     // Protocol replay only: establish this thread's Qt active window without
     // sending system input through the external lock-screen desktop.
@@ -994,7 +1008,7 @@ void two_top_level_native_overlay_session(bool drag_selection,
   HDRSHOT_CHECK(hosts[0]->magnifier_preview().visible);
   HDRSHOT_CHECK(valid_magnifier_preview(hosts[0]->magnifier_preview(),
                                       frozen->canonical_segments[0].size_px));
-  check_magnifier_values(*hosts[0],"first host GPU sample","0.5000","101.50");
+  check_magnifier_values(*hosts[0],"first host GPU sample","0.5000","101.5000");
   HDRSHOT_CHECK(locks == 0);
 
   move_to(center(1));
@@ -1009,19 +1023,19 @@ void two_top_level_native_overlay_session(bool drag_selection,
   }));
   HDRSHOT_CHECK(hosts[1]->magnifier_preview().visible);
   HDRSHOT_CHECK(!hosts[0]->magnifier_preview().visible);
-  check_magnifier_values(*hosts[1],"second host GPU sample","0.5000","101.50");
+  check_magnifier_values(*hosts[1],"second host GPU sample","0.5000","101.5000");
   // Move across distinct source values without waiting for any readout. Once
   // stationary, the final 0.75 gray must replace both pending and stale values.
   for(int offset=0;offset<18;++offset)
     move_to(physical_point(*hosts[1],{50+(width-110)*offset/17,90}));
   HDRSHOT_CHECK(hosts[1]->magnifier_preview().center.x>=
       2*frozen->canonical_segments[1].size_px.width/3);
-  check_magnifier_values(*hosts[1],"continuous motion then stationary GPU sample","0.7500","152.25");
+  check_magnifier_values(*hosts[1],"continuous motion then stationary GPU sample","0.7500","152.2500");
   const auto stopped=hosts[1]->magnifier_counters();
   move_to(physical_point(*hosts[1],{width-60,90}));
   QApplication::processEvents();
   HDRSHOT_CHECK(hosts[1]->magnifier_counters().requested==stopped.requested);
-  check_magnifier_values(*hosts[1],"same stationary GPU pixel stays populated","0.7500","152.25");
+  check_magnifier_values(*hosts[1],"same stationary GPU pixel stays populated","0.7500","152.2500");
   // Old native input has no TrackMouseEvent/WM_MOUSELEAVE bridge: A remains
   // highlighted while B is highlighted after crossing the real HWND seam.
   trace_state("after cross-overlay move", trace, native_trace, *recovery);
@@ -1224,6 +1238,12 @@ bool interactive_input_desktop() {
 
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
+  hdrshot::QtUiLanguageRuntime language_runtime;
+  const bool english = app.arguments().contains("--english-language-regression");
+  const auto language = english ? hdrshot::UiLanguage::english : hdrshot::UiLanguage::simplified_chinese;
+  const auto initialization = language_runtime.initialize(app, language, [=] { return language; });
+  HDRSHOT_CHECK(initialization && initialization.value().active_language == language &&
+                !initialization.value().catalog_error);
   const bool message_replay =
       argc > 1 && std::string(argv[1]) == "--message-replay";
   const bool native_control =

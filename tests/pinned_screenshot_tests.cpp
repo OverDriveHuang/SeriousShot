@@ -127,6 +127,7 @@ void conditional_image_drag(bool native_surface,int scenario) {
   HDRSHOT_CHECK(target->cursor().shape()==(window_drag ? Qt::SizeAllCursor : Qt::ClosedHandCursor));
   global_mouse(target,QEvent::MouseButtonRelease,start+delta,Qt::LeftButton,Qt::NoButton);
   HDRSHOT_CHECK(!source->dragging());
+  HDRSHOT_CHECK(target->cursor().shape()==(window_drag ? Qt::SizeAllCursor : Qt::OpenHandCursor));
   if(window_drag) {
     HDRSHOT_CHECK(window.geometry()==original.translated(delta));
     same_transform(source->transform(),transform);
@@ -980,6 +981,18 @@ void thumbnail_preview_contract() {
   wait(160); HDRSHOT_CHECK(card->isVisible() && window.geometry()==collapsed);
   HDRSHOT_CHECK(card->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
   HDRSHOT_CHECK(card->windowFlags().testFlag(Qt::WindowTransparentForInput));
+  // Both passive views own an arrow even after a Source resize or refresh.
+  for(int index : {0,1}) {
+    auto &view=window.preview()->source(index);
+    auto *surface=view.presentation_surface();
+    HDRSHOT_CHECK(view.isVisible() && view.cursor().shape()==Qt::ArrowCursor);
+    const auto original=view.size();
+    view.resize(original+QSize(1,1));
+    HDRSHOT_CHECK(view.cursor().shape()==Qt::ArrowCursor && surface->cursor().shape()==Qt::ArrowCursor);
+    view.resize(original);
+    view.fit();
+    HDRSHOT_CHECK(view.cursor().shape()==Qt::ArrowCursor && surface->cursor().shape()==Qt::ArrowCursor);
+  }
   mouse(expand,QEvent::MouseButtonPress,expand->rect().center(),Qt::LeftButton,Qt::LeftButton);
   HDRSHOT_CHECK(!card->isVisible());
   mouse(expand,QEvent::MouseButtonRelease,expand->rect().center(),Qt::LeftButton,Qt::NoButton);

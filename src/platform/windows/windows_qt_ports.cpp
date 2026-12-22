@@ -358,8 +358,10 @@ struct WindowsQtOverlayWindow::NativeInput {
       const auto type=message==WM_LBUTTONDBLCLK ? QEvent::MouseButtonDblClick :
           (down ? QEvent::MouseButtonPress : (up ? QEvent::MouseButtonRelease:QEvent::MouseMove));
       const auto positions = forwarded_mouse_positions(*host, *target, local);
-      QMouseEvent event(type, positions.target_local, positions.global, button,
-                        buttons, modifiers);
+      // Keep the unrounded host position even when a grabbed child
+      // receives a move outside its own bounds and propagates it.
+      QMouseEvent event(type, positions.target_local, local, positions.global,
+                        button, buttons, modifiers);
       QApplication::sendEvent(target,&event);
       self->update_cursor(target);
       if(up && buttons==Qt::NoButton) {

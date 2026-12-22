@@ -755,9 +755,9 @@ void picker_colored_gain_is_four_times_user_gain_without_overdraw() {
       HDRSHOT_CHECK(reference.red()>0);
       p.set_display_gain(.5);const auto low=read(render(p));
       p.set_transient_hidden(false);const auto four=read(render(p));
-      // Vector base blends over #040506; the occupied tile is replaced over
+      // Vector base blends over #050505; the occupied tile is replaced over
       // black. Remove that background contribution from this pixel oracle.
-      const int background = kind == AnalyzerScopePlot::Kind::vectorscope ? 4 : 0;
+      const int background = kind == AnalyzerScopePlot::Kind::vectorscope ? 5 : 0;
       HDRSHOT_CHECK_NEAR(double(four.red()) / (low.red()-background), 4., .6);
       p.set_display_gain(2.);p.set_transient_hidden(true);const auto base=read(render(p));
       p.set_transient_hidden(false);const auto highlighted=render(p);const auto bright=read(highlighted);

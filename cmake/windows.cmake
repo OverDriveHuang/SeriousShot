@@ -90,7 +90,8 @@ if(HDRSHOT_ENABLE_QT_HOST)
   target_link_libraries(hdrshot_windows_qt_analyzer PUBLIC hdrshot_analysis_application
       hdrshot_qt_analyzer_ui hdrshot_windows_analysis hdrshot_windows_d3d_export
       hdrshot_windows_display_state
-      hdrshot_qt_overlay_ui hdrshot_qt_diagnostics hdrshot_qt_settings)
+      hdrshot_qt_overlay_ui hdrshot_qt_diagnostics hdrshot_qt_settings
+      PRIVATE hdrshot_windows_qt_ports)
   target_compile_definitions(hdrshot_windows_qt_analyzer PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_qt_analyzer)
   add_library(hdrshot_windows_qt_pinned_screenshot STATIC
@@ -211,11 +212,13 @@ if(HDRSHOT_ENABLE_QT_HOST)
         ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 60 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     add_executable(hdrshot_windows_analyzer_hwnd_smoke_tests tests/windows_analyzer_hwnd_smoke_tests.cpp)
     target_link_libraries(hdrshot_windows_analyzer_hwnd_smoke_tests PRIVATE hdrshot_windows_analysis
-        hdrshot_qt_analyzer_ui hdrshot_analysis_cpu)
+        hdrshot_qt_analyzer_ui hdrshot_analysis_cpu hdrshot_windows_qt_analyzer)
     target_include_directories(hdrshot_windows_analyzer_hwnd_smoke_tests PRIVATE tests)
     target_compile_definitions(hdrshot_windows_analyzer_hwnd_smoke_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     add_test(NAME hdrshot_windows_analyzer_hwnd_smoke_tests COMMAND hdrshot_windows_analyzer_hwnd_smoke_tests)
     set_tests_properties(hdrshot_windows_analyzer_hwnd_smoke_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 30 SKIP_RETURN_CODE 77)
+    add_test(NAME hdrshot_windows_analyzer_startup_tests COMMAND hdrshot_windows_analyzer_hwnd_smoke_tests --verify-startup)
+    set_tests_properties(hdrshot_windows_analyzer_startup_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 90 SKIP_RETURN_CODE 77)
     add_executable(hdrshot_windows_native_input_tests tests/windows_native_input_tests.cpp)
     target_link_libraries(hdrshot_windows_native_input_tests PRIVATE hdrshot_windows_qt_ports
         hdrshot_windows_analysis hdrshot_qt_analyzer_ui hdrshot_analysis_cpu)

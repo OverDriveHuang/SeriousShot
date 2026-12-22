@@ -619,8 +619,222 @@ void scalar_readings_are_separate_precise_and_deduplicated() {
   HDRSHOT_CHECK(std::isfinite(readout.encoded_luma));HDRSHOT_CHECK_NEAR(readout.encoded_luma,1,1e-12);
 }
 
+void analyzer_group_selection_and_saved_ids_cover_every_combination() {
+  using namespace hdrshot;
+  using Space = analysis::WorkingSpace;
+  using Kind = AnalyzerReadingKind;
+  using Mode = AnalyzerReadingMode;
+  const auto defaults = AnalyzerReadings{};
+  HDRSHOT_CHECK(defaults.selected[2] &&
+                std::count(defaults.selected.begin(), defaults.selected.end(), true) == 1);
+  for (unsigned mask = 0; mask < 128; ++mask) {
+    QJsonArray flags;
+    for (unsigned i = 0; i < 7; ++i) flags.append(bool(mask & (1u << i)));
+    const auto json = QJsonDocument(QJsonObject{{"version", 2}, {"analyzer", flags}});
+    const auto saved = analysis_defaults_from_json(QString::fromUtf8(json.toJson()));
+    const auto& f = saved.analyzer.selected;
+    for (std::size_t i = 0; i < f.size(); ++i)
+      HDRSHOT_CHECK(f[i] == bool(mask & (1u << i)));
+    HDRSHOT_CHECK(analysis_defaults_from_json(analysis_defaults_json(saved)) == saved);
+    for (const auto space : {Space::srgb_sdr, Space::display_p3_sdr, Space::display_p3_pq, Space::bt2020_pq}) {
+      const bool hdr = space == Space::display_p3_pq || space == Space::bt2020_pq;
+      for (const auto mode : {Mode::hover, Mode::fixed}) {
+        const auto groups = analyzer_reading_groups({}, saved.analyzer, space, mode);
+        std::vector<Kind> kinds;
+        QStringList channels;
+        for (const auto& group : groups) {
+          kinds.push_back(group.kind);
+          if (group.kind == Kind::working_rgb || group.kind == Kind::luma)
+            HDRSHOT_CHECK(group.unit == (hdr ? "PQ" : "sRGB"));
+          for (const auto& channel : group.channels) {
+            channels << channel.name;
+            HDRSHOT_CHECK(channel.value == "--");
+          }
+        }
+        std::vector<Kind> expected;
+        if (f[0]) expected.push_back(Kind::source_linear);
+        if (f[1]) expected.push_back(Kind::working_rgb);
+        if (f[2] || (!mask && mode == Mode::fixed)) expected.push_back(Kind::linear_nits);
+        if (f[3] && !f[1]) expected.push_back(Kind::luma);
+        if (hdr && f[4]) expected.push_back(Kind::itp);
+        if (hdr && f[5]) expected.push_back(Kind::ictcp);
+        if (!hdr && (f[4] || f[5])) expected.push_back(Kind::lab);
+        if (f[6]) expected.push_back(Kind::hue_chroma);
+        HDRSHOT_CHECK(kinds == expected);
+        HDRSHOT_CHECK(channels.count("Y′") == int(f[3]));
+        HDRSHOT_CHECK(channels.count("R′") == int(f[1]));
+        HDRSHOT_CHECK(channels.count("L*") == int(!hdr && (f[4] || f[5])));
+        HDRSHOT_CHECK(channels.count("I") == (hdr ? int(f[4]) + int(f[5]) : 0));
+      }
+    }
+  }
+}
+
+void analyzer_numbers_are_rounded_once_per_surface() {
+  using namespace hdrshot;
+  using Space = analysis::WorkingSpace;
+  using Mode = AnalyzerReadingMode;
+  AnalyzerReadings fields;
+  fields.selected.fill(true);
+  analysis::Readout r;
+  r.valid_count = 1;
+  r.source_rgb_edr = {1.012345, -0.000049, -0.000051};
+  r.encoded_luma = 0.413248;
+  r.signal_rgb = {0.476567, 0.401956, 0.331199};
+  r.y_nits = 40.64839;
+  r.work_rgb_nits = {72.37009, 31.115898, 14.75518};
+  r.perceptual = {0.42078, -0.042239, 0.08286};
+  r.hue_degrees = 116.343576;
+  r.chroma = 0.095071;
+  const auto hover = analyzer_reading_groups(r, fields, Space::display_p3_pq);
+  HDRSHOT_CHECK(hover.size() == 6);
+  const auto row = [](const AnalyzerReadingGroup& group) {
+    QStringList cells;
+    for (const auto& c : group.channels) cells << c.name + "=" + c.value;
+    return cells.join(" ");
+  };
+  HDRSHOT_CHECK(row(hover[0]) == "R=1.0123 G=0.0000 B=-0.0001");
+  HDRSHOT_CHECK(row(hover[1]) == "Y′=0.4132 R′=0.4766 G′=0.4020 B′=0.3312");
+  HDRSHOT_CHECK(row(hover[2]) == "Y=40.6484 R=72.3701 G=31.1159 B=14.7552");
+  HDRSHOT_CHECK(row(hover[3]) == "I=0.4208 T=-0.0422 P=0.0829");
+  HDRSHOT_CHECK(row(hover[4]) == "I=0.4208 Ct=-0.0845 Cp=0.0829");
+  HDRSHOT_CHECK(hover[5].heading() == "TP" && row(hover[5]) == "Hue=116.3436° Chroma=0.0951");
+  const auto fixed = analyzer_reading_groups(r, fields, Space::display_p3_pq, Mode::fixed);
+  HDRSHOT_CHECK(fixed.size() == 6);
+  for (std::size_t i : {0u, 1u, 3u, 4u}) HDRSHOT_CHECK(row(fixed[i]) == row(hover[i]));
+  HDRSHOT_CHECK(row(fixed[2]) == "Y=40.65 R=72.37 G=31.12 B=14.76");
+  HDRSHOT_CHECK(row(fixed[5]) == "Hue=116.3° Chroma=0.0951");
+  const auto text = analyzer_reading_rows(fixed);
+  HDRSHOT_CHECK(text == analyzer_reading_rows(r, fields, Space::display_p3_pq, true));
+  HDRSHOT_CHECK(text.contains("Y · nit   40.65") && text.contains("Y′   0.4132"));
+  HDRSHOT_CHECK(text.contains("Hue / Chroma · TP   116.3° / 0.0951"));
+  HDRSHOT_CHECK(analyzer_reading_rows(hover).contains("Hue / Chroma · TP   116.3436° / 0.0951"));
+  r.perceptual = {41.19779, -0.00017, 0.00123};
+  r.hue_degrees.reset();
+  r.chroma = 0;
+  const auto lab = analyzer_reading_groups(r, fields, Space::display_p3_sdr);
+  const auto card = analyzer_reading_groups(r, fields, Space::display_p3_sdr, Mode::fixed);
+  HDRSHOT_CHECK(lab.size() == 5 && card.size() == 5);
+  HDRSHOT_CHECK(lab[3].heading() == "Lab · D65" && row(lab[3]) == "L*=41.1978 a*=-0.0002 b*=0.0012");
+  HDRSHOT_CHECK(row(card[3]) == "L*=41.20 a*=0.00 b*=0.00");
+  HDRSHOT_CHECK(card[4].heading() == "a*b*" && row(card[4]) == "Hue=— Chroma=0.0000");
+  r.hue_degrees = std::numeric_limits<double>::quiet_NaN();
+  HDRSHOT_CHECK(row(analyzer_reading_groups(r, fields, Space::display_p3_sdr).back()) ==
+                "Hue=-- Chroma=0.0000");
+}
+
+void magnifier_all_thirteen_groups_preserve_individual_four_place_values() {
+  using namespace hdrshot;
+  HDRSHOT_CHECK(reading_number(-0.) == "0.0000");
+  HDRSHOT_CHECK(reading_number(-0.001, 1) == "0.0");
+  HDRSHOT_CHECK(reading_number(1., 4, false) == "--");
+  HDRSHOT_CHECK(reading_number(std::numeric_limits<double>::infinity()) == "--");
+  HDRSHOT_CHECK(reading_number(1234567.) == "1234567.0000");
+  HDRSHOT_CHECK(reading_number(12345678.) == "1.2346e+07");
+  const QStringList expected_headings{
+      "线性 P3 · EDR", "Y′R′G′B′ / P3-sRGB（SDR）", "Y′R′G′B′ / sRGB-sRGB（SDR）",
+      "Y′R′G′B′ / P3-PQ", "Y′R′G′B′ / BT.2020-PQ", "线性 YRGB / nit · P3",
+      "线性 YRGB / nit · sRGB", "线性 YRGB / nit · BT.2020", "L*a*b* · D65（SDR）",
+      "ITP", "ICtCp", "Hue / Chroma · a*b*（SDR）", "Hue / Chroma · TP"};
+  MagnifierReadings fields;
+  fields.selected.fill(true);
+  MagnifierReadout r;
+  r.valid = r.sdr = r.itp_valid = true;
+  r.source = {1.09, -0.002563, -0.00001};
+  r.srgb_y = 0.123459;
+  r.srgb_sdr_y = 0.23456;
+  r.pq_y = 0.34567;
+  r.bt2020_pq_y = 0.45678;
+  r.y_nits = 40.64839;
+  r.srgb_y_nits = 40.64849;
+  r.bt2020_y_nits = 40.64859;
+  r.nits = {10000., -2249.40178, 1234567.};
+  r.lab = {41.19779, 12.43966, -0.00002};
+  r.itp = {0.42078, -0.042239, 0.08286};
+  r.lab_hue = 116.343576;
+  r.lab_chroma = 0.095071;
+  QStringList headings;
+  std::vector<QStringList> groups;
+  for (const auto& scalar : magnifier_scalar_rows(r, fields)) {
+    if (scalar.heading) {
+      headings << scalar.name;
+      groups.emplace_back();
+    } else {
+      HDRSHOT_CHECK(!groups.empty());
+      groups.back() << scalar.name + "=" + scalar.value;
+    }
+  }
+  HDRSHOT_CHECK(headings == expected_headings);
+  HDRSHOT_CHECK(groups[0].join(" ") == "R=1.0900 G=-0.0026 B=0.0000");
+  const QStringList lumas{"0.1235", "0.2346", "0.3457", "0.4568"};
+  for (std::size_t i = 1; i <= 4; ++i)
+    HDRSHOT_CHECK(groups[i].join(" ") == "Y′=" + lumas[qsizetype(i - 1)] +
+                  " R′=0.0000 G′=0.0000 B′=0.0000");
+  HDRSHOT_CHECK(groups[5].join(" ") == "Y=40.6484 R=10000.0000 G=-2249.4018 B=1234567.0000");
+  HDRSHOT_CHECK(groups[6].join(" ") == "Y=40.6485 R=0.0000 G=0.0000 B=0.0000");
+  HDRSHOT_CHECK(groups[7].join(" ") == "Y=40.6486 R=0.0000 G=0.0000 B=0.0000");
+  HDRSHOT_CHECK(groups[8].join(" ") == "L*=41.1978 a*=12.4397 b*=0.0000");
+  HDRSHOT_CHECK(groups[9].join(" ") == "I=0.4208 T=-0.0422 P=0.0829");
+  HDRSHOT_CHECK(groups[10].join(" ") == "I=0.4208 Ct=-0.0845 Cp=0.0829");
+  HDRSHOT_CHECK(groups[11].join(" ") == "Hue a*b* · °=116.3436 Chroma a*b*=0.0951");
+  HDRSHOT_CHECK(groups[12].join(" ") == "Hue TP · °=— Chroma TP=0.0000");
+  for (const auto& scalar : magnifier_scalar_rows({}, fields))
+    HDRSHOT_CHECK(scalar.heading || scalar.value == "--");
+}
+
+void verify_saved_readings(QCoreApplication& app, const QString& path, bool english) {
+  using namespace hdrshot;
+  QtSettingsStorePort store(path.toStdString(), "Ctrl+Shift+2", "/Pictures");
+  const auto loaded = store.load();
+  const auto expected = english ? UiLanguage::english : UiLanguage::simplified_chinese;
+  HDRSHOT_CHECK(loaded && loaded.value().ui_language == expected);
+  QtUiLanguageRuntime language;
+  const auto init = language.initialize(app, loaded.value().ui_language, {});
+  HDRSHOT_CHECK(init && init.value().active_language == expected && !init.value().catalog_error);
+  const auto& d = loaded.value().analysis_defaults;
+  const QString edr = english ? "Linear P3 · EDR" : "线性 P3 · EDR";
+  HDRSHOT_CHECK(magnifier_reading_names().front() == edr && analyzer_reading_names().front() == edr);
+  const auto rows = magnifier_scalar_rows({}, d.magnifier);
+  HDRSHOT_CHECK(rows.size() == 9 && rows[0].name == edr && rows[4].name ==
+                (english ? "Linear YRGB / nit · BT.2020" : "线性 YRGB / nit · BT.2020"));
+  analysis::Readout sample;
+  sample.valid_count = 1;
+  sample.source_rgb_edr = {1.12, -0.002563, -0.00001};
+  const auto groups = analyzer_reading_groups(sample, d.analyzer, analysis::WorkingSpace::srgb_sdr,
+                                              AnalyzerReadingMode::fixed);
+  HDRSHOT_CHECK(groups.size() == 3 && groups.front().heading() == edr);
+  HDRSHOT_CHECK(groups.front().title + " " + groups.front().unit == edr);
+  HDRSHOT_CHECK(groups[1].heading() == (english ? "Working · sRGB" : "工作 · sRGB"));
+  HDRSHOT_CHECK(groups[2].heading() == (english ? "Linear · nit" : "线性 · nit"));
+  HDRSHOT_CHECK(analyzer_reading_rows(groups).first() == edr + "   1.1200 / -0.0026 / 0.0000");
+}
+
+void saved_readings_keep_ids_and_order_across_language_restarts() {
+  using namespace hdrshot;
+  QTemporaryDir directory;
+  HDRSHOT_CHECK(directory.isValid());
+  const auto path = directory.filePath("settings.ini");
+  QtSettingsStorePort store(path.toStdString(), "Ctrl+Shift+2", "/Pictures");
+  SettingsPatch patch;
+  auto& d = patch.analysis_defaults.emplace();
+  d.magnifier.selected.fill(false);
+  d.magnifier.selected[0] = d.magnifier.selected[12] = true;
+  d.analyzer.selected = {true, true, true, false, false, false, false};
+  HDRSHOT_CHECK(store.save(patch).has_value());
+  for (const bool english : {false, true}) {
+    const auto target = english ? UiLanguage::english : UiLanguage::simplified_chinese;
+    HDRSHOT_CHECK(SettingsWorkflow::change_ui_language(target, store).has_value());
+    const QStringList args{"--verify-readings", path, english ? "en" : "zh-CN"};
+    HDRSHOT_CHECK(QProcess::execute(QCoreApplication::applicationFilePath(), args) == 0);
+    const auto after = store.load();
+    HDRSHOT_CHECK(after && after.value().analysis_defaults == d);
+  }
+}
+
 void magnifier_storage_ids_and_menu_order_are_compatible() {
   using namespace hdrshot;
+  constexpr std::array<std::size_t, 13> storage_ids{0, 1, 9, 2, 10, 3, 11, 12, 4, 5, 6, 7, 8};
+  HDRSHOT_CHECK(magnifier_reading_order == storage_ids);
   HDRSHOT_CHECK(magnifier_reading_names().size() == 13);
   for (int old_id = 0; old_id < 9; ++old_id) {
     QJsonArray flags;
@@ -892,6 +1106,10 @@ void invalid_completion_action_fails_explicitly() {
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
   const auto args = app.arguments();
+  if (args.size() == 4 && args[1] == "--verify-readings") {
+    return hdrshot::test::run({{"readings from a saved language and selection",
+        [&] { verify_saved_readings(app, args[2], args[3] == "en"); }}});
+  }
   if (args.size() == 5 && args[1] == "--verify-range") {
     const QSettings raw(args[2], QSettings::IniFormat);
     const auto expected = args[3] == "<absent>" ? QString{} : args[3];
@@ -918,6 +1136,10 @@ int main(int argc, char** argv) {
       {"pinned defaults roundtrip and invalid patches are atomic", pinned_defaults_roundtrip_and_invalid_patch_is_atomic},
       {"pinned defaults migrate old config and recover corrupt fields independently", pinned_defaults_migrate_missing_and_recover_corrupt_fields_independently},
       {"scalar readings preserve precision, separate components, deduplicate I and reject nonfinite", scalar_readings_are_separate_precise_and_deduplicated},
+      {"analyzer groups follow all seven persisted switches", analyzer_group_selection_and_saved_ids_cover_every_combination},
+      {"hover and fixed precision come from unrounded readings", analyzer_numbers_are_rounded_once_per_surface},
+      {"magnifier has 13 headings and full four-place channels", magnifier_all_thirteen_groups_preserve_individual_four_place_values},
+      {"saved readings survive language restart with translated headings and copy", saved_readings_keep_ids_and_order_across_language_restarts},
       {"magnifier keeps all old storage IDs and maps 13 menu groups independently", magnifier_storage_ids_and_menu_order_are_compatible},
       {"defaults migrate once, persist independently and reject invalid patch", analysis_defaults_roundtrip_migration_and_local_isolation},
       {"corrupt defaults recover without reimporting local preferences", analysis_corrupt_values_recover_without_legacy_reentry},

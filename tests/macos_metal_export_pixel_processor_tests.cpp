@@ -2,6 +2,7 @@
 #include "domain/output/output_row_producer.hpp"
 #include "domain/annotation/annotation_geometry.hpp"
 #include "domain/output/ultra_hdr_input_renderer.hpp"
+#include "domain/output/screenshot_tone_map.hpp"
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
 #include "test_support.hpp"
 
@@ -257,6 +258,34 @@ void ultra_hdr_renderer_matches_cpu_linear_p3_reference() {
                expected.value().maximum_linear_component) < 0.003);
 }
 
+void metal_base_matches_reference_across_areas() {
+  // Odd width and a partial SIMD group at the end of the image.
+  constexpr int width = 101, height = 99;
+  auto metal = processor();
+  std::vector<std::uint16_t> rgba(width * height * 4U, 0x3c00U);
+  auto plan = AnnotationRenderPlanner::build_pixel_plan(AnnotationRenderPlan{
+      0, {width, height}, {}, {}, AnnotationScale::from(1).value()}).value();
+  SelectionRoiView view{FrameId{1}, DisplayGeneration{1}, SelectionRevision{1},
+      {0, 0, width, height}, {width, height}, 1.0,
+      {ColorPrimaries::display_p3, TransferFunction::linear, AlphaMode::straight, 0.0},
+      DisplayDynamicRange::hdr, rgba, 0U, width * 4U};
+  for (const unsigned hot : {0U, 1U, 6U, 15U, 100U, 301U, 9999U}) {
+    for (unsigned j = 0; j < hot; ++j) {
+      const auto i = rgba.size() - 4U * (j + 1U);
+      rgba[i] = 0x4500;
+      rgba[i + 1] = 0x3800;
+    }
+    const auto actual = metal->render({&view, &plan, 203.0});
+    HDRSHOT_CHECK(actual && actual.value().rgba_half == rgba);
+    if (!hot) { HDRSHOT_CHECK(actual.value().sdr_rgba8.empty()); continue; }
+    const auto expected = screenshot_sdr_base(rgba);
+    const auto& base = actual.value().sdr_rgba8;
+    HDRSHOT_CHECK(base.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+      HDRSHOT_CHECK(std::abs(int(expected[i]) - int(base[i])) <= 1);
+  }
+}
+
 void partial_coverage_matches_cpu() {
   const auto high=ExtendedP3Mapper::encode_binary16(ExtendedP3Mapper::encode_extended_srgb(4.0F));
   auto source=frame(high,0x3800);
@@ -454,5 +483,6 @@ int main() {
       {"Metal rejects overlapping pixel plan", malformed_pixel_plan_is_rejected_before_gpu_execution},
       {"Metal Ultra HDR input matches CPU linear P3 reference",
        ultra_hdr_renderer_matches_cpu_linear_p3_reference},
+      {"Metal paired SDR base and top one percent", metal_base_matches_reference_across_areas},
   });
 }

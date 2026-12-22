@@ -66,7 +66,7 @@ float3 source_pixel(int2 p){
 }
 float4 ps(Vertex v):SV_Target{
  float2 pos=(v.pos.xy-float2(ox,oy))/view_scale;
- float3 color=float3(.004,.006,.008);
+ float3 color=float3(.005700625,.005700625,.005700625);
  if(all(pos>=0)&&pos.x<sw&&pos.y<sh){
   if(false_color){float4 w=work.Load(int3(int2(pos),0));
    color=w.a>0?as_v3(false_color_rgb(dot3(y_coefficients(working_gamut(space)),as_a3(w.rgb)))):float3(.35,0,.35);

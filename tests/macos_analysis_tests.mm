@@ -1,3 +1,4 @@
+#include "analysis_picker_contract.hpp"
 #include "domain/analysis/engine.hpp"
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "platform/macos/macos_analysis_backend.hpp"
@@ -887,6 +888,10 @@ int main(int argc, char **argv) {
           gpu_matches_cpu_full_statistics},
          {"mask, fixed samples, stable bins, invalid input",
           mask_swatches_bins_and_invalid},
+         {"moving an existing sample updates its pair and preserves the mask mean", [] {
+            auto native = backend();
+            hdrshot::test::check_moving_picker(*native.port, source);
+          }},
          {"full-domain cache and independent scope refinement",
           full_domain_cache_and_independent_scope_refinement},
          {"64x detail from retained FP32 projections",

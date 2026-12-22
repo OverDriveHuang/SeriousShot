@@ -75,6 +75,8 @@ public:
   std::function<void(std::optional<QPointF>)> hover_changed;
   std::function<void(std::optional<AnalyzerSourceMask>)> mask_changed;
   std::function<void(QPointF, int)> pin_requested;
+  // The owner echoes each pixel change through set_pins, including rollback.
+  std::function<void(std::uint64_t, QPoint)> pin_moved;
   std::function<void(bool)> gesture_changed;
 
 protected:
@@ -89,9 +91,17 @@ protected:
   void wheelEvent(QWheelEvent *) override;
 
 private:
-  [[nodiscard]] bool picker_visible() const { return picker_ && transient_visible(); }
+  [[nodiscard]] bool picker_visible() const {
+    return picker_ && transient_visible() && !(grabbed_pin_ && moved_);
+  }
   void draw_overlay(QPainter &);
+  [[nodiscard]] bool in_viewport(QPointF local) const;
+  [[nodiscard]] std::optional<AnalyzerSourcePin> hit_pin(QPointF local) const;
+  void update_cursor();
   void update_hover(QPointF local);
+  void clear_hover();
+  void update_drag(QPointF local);
+  void move_pin(QPointF delta);
   void finish_gesture(QPointF local, bool cancel);
   void begin_multi_gesture(QPointF local);
   void finish_multi_gesture(QPointF local, bool cancel);
@@ -112,6 +122,10 @@ private:
   bool overlay_dirty_{true};
   bool native_presentation_{};
   std::optional<QPointF> hover_;
+  std::optional<QPointF> pointer_; // Includes visible labels in the margins.
+  std::optional<AnalyzerSourcePin> grabbed_pin_;
+  std::uint64_t hot_pin_{};
+  bool grabbing_mouse_{};
   bool picker_{};
   bool mask_armed_{};
   bool ellipse_{};

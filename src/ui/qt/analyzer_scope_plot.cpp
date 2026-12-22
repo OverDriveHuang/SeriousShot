@@ -12,10 +12,10 @@
 
 namespace hdrshot {
 namespace {
-const QColor ink("#e9ebef");
+const QColor ink("#ebebeb");
 const QColor sample_ink("#ffe3a3"), distribution_ink("#57d5df");
 constexpr double sample_highlight_multiplier = 4.;
-const QColor channels[]{QColor("#e9ebef"), QColor("#eb6472"), QColor("#4bb58b"),
+const QColor channels[]{QColor("#ebebeb"), QColor("#eb6472"), QColor("#4bb58b"),
                         QColor("#619df0")};
 QColor ui_color(double red, double green, double blue) {
   return QColor::fromRgbF(float(std::clamp(red, 0., 1.)),
@@ -129,7 +129,7 @@ void draw_density_layers(QPainter &p, QRectF clip, QRectF base_rect,
 }
 void focus(QPainter &p, QPointF point, QColor c, bool mean) {
   p.setOpacity(1);
-  p.setPen(QPen(QColor("#17202a"), 4));
+  p.setPen(QPen(QColor("#1f1f1f"), 4));
   p.setBrush(mean ? c : Qt::NoBrush);
   p.drawEllipse(point, mean ? 5 : 4, mean ? 5 : 4);
   p.setPen(QPen(c, mean ? 2 : 1.6));
@@ -284,7 +284,7 @@ void AnalyzerScopePlot::paintEvent(QPaintEvent *) {
   p.fillRect(rect(), kind_ == Kind::waveform && result_ &&
                              hdr(result_->settings.working_space)
                          ? Qt::black
-                         : QColor("#040506"));
+                         : QColor("#050505"));
   p.setPen(ink);
   QFont font = p.font();
   font.setPixelSize(11);
@@ -370,7 +370,7 @@ void AnalyzerScopePlot::draw_wave(QPainter &p) {
     if (tick.position < 0 || tick.position > 1)
       continue;
     const double y = r.bottom() - tick.position * r.height();
-    p.setPen(QPen(QColor(233, 235, 239, 45), 1));
+    p.setPen(QPen(QColor(235, 235, 235, 45), 1));
     p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y));
   }
   const double label_height = p.fontMetrics().height();
@@ -500,7 +500,7 @@ void AnalyzerScopePlot::draw_histogram(QPainter &p) {
       if (tick.position < 0 || tick.position > 1)
         continue;
       const double x = lane_rect.x() + tick.position * lane_rect.width();
-      p.setPen(QPen(QColor(233, 235, 239,
+      p.setPen(QPen(QColor(235, 235, 235,
                            tick.boundary ? 210
                            : tick.major  ? 110
                                          : 50),
@@ -582,7 +582,7 @@ void AnalyzerScopePlot::draw_vector(QPainter &p) {
                    !analysis::is_hdr(result_->settings.working_space);
   p.save();
   p.setClipRect(r);
-  p.setPen(QPen(QColor(233, 235, 239, 60), 1));
+  p.setPen(QPen(QColor(235, 235, 235, 60), 1));
   const auto reference = c.reference_extent.value_or(std::array<double, 2>{
       std::abs(options_.vector_pan[0]) + c.x_extent / options_.vector_zoom,
       std::abs(options_.vector_pan[1]) + c.y_extent / options_.vector_zoom});
@@ -608,7 +608,7 @@ void AnalyzerScopePlot::draw_vector(QPainter &p) {
                                center.x(), center.y());
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
-    QPen pen(QColor(233, 235, 239, 165), 1.);
+    QPen pen(QColor(235, 235, 235, 165), 1.);
     pen.setDashPattern({5., 4.});
     p.setPen(pen);
     p.setBrush(Qt::NoBrush);
@@ -625,7 +625,7 @@ void AnalyzerScopePlot::draw_vector(QPainter &p) {
     for (std::size_t i = 1; i < targets.size(); ++i)
       path.lineTo(at(targets[i].position));
     path.closeSubpath();
-    p.setPen(QPen(QColor(233, 235, 239, reduced ? 75 : 150), 1,
+    p.setPen(QPen(QColor(235, 235, 235, reduced ? 75 : 150), 1,
                   reduced ? Qt::DashLine : Qt::SolidLine));
     p.drawPath(path);
     if (!reduced)
@@ -647,7 +647,7 @@ void AnalyzerScopePlot::draw_vector(QPainter &p) {
     if (lab) extent = std::min(extent, std::min(reference[0] / std::max(1e-12, std::abs(dx)),
                                                 reference[1] / std::max(1e-12, std::abs(dy))));
     auto endpoint = at({dx * extent, dy * extent});
-    p.setPen(QPen(QColor(233, 235, 239, 150), 1, Qt::DashLine));
+    p.setPen(QPen(QColor(235, 235, 235, 150), 1, Qt::DashLine));
     p.drawLine(center, endpoint);
     const QString label = options_.vector_mode == analysis::VectorMode::ycbcr
                               ? "I-line"
@@ -733,7 +733,7 @@ void AnalyzerScopePlot::draw_vector(QPainter &p) {
     if (center.x() >= r.left() && center.x() <= r.right() && yp.y() <= r.bottom() && at({0, -reference[1]}).y() >= r.top())
       optional_label(QRectF(center.x()+6, std::max(r.top(), yp.y()), 22, 16), QString::fromStdString(c.y_label));
     if (lab_skin_label) {
-      p.setPen(QColor(233, 235, 239, 150));
+      p.setPen(QColor(235, 235, 235, 150));
       optional_label(*lab_skin_label, "Skin ref");
     }
     p.restore(); return;

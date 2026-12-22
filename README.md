@@ -1,6 +1,6 @@
 # SeriousShot · 严肃截图
 
-最后更新：2026-12-18 19:08:20 CST
+最后更新：2026-12-23 00:21:36 CST
 
 [For the English README, please click here.](README.en.md)
 
@@ -29,7 +29,7 @@ SeriousShot 是面向 macOS 与 Windows 的截图和录屏工具，支持 **HDR 
 
 HDR 呈现仍取决于查看器、系统和屏幕的支持；PNG 的 HDR 呈现需要查看器支持 PQ，Ultra HDR 的 HDR 呈现需要支持增益图。选择 JPEG 的优势是：不支持 HDR 的接收端仍有普通 SDR 图可看。
 
-[下载 SeriousShot 0.2.7](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7) · Windows x64 ZIP 和 macOS arm64 DMG
+[下载 SeriousShot 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8) · Windows x64 ZIP 和 macOS arm64 DMG
 
 ## 截图、标注、分享，一次完成
 
@@ -62,7 +62,7 @@ HDR 呈现仍取决于查看器、系统和屏幕的支持；PNG 的 HDR 呈现�
 
 ## 截图置顶、操作反馈与失败恢复
 
-截图可以直接贴在桌面上，支持同时保留多张。贴图可缩放、平移，切换适应窗口或 1:1，随时保存、复制或打开分析器；暂时不用时收起为缩略图，悬停预览并展开。
+截图可以直接贴在桌面上，支持同时保留多张。贴图可缩放、平移，切换适应窗口或 1:1，随时保存、复制或打开分析器；暂时不用时收起为缩略图，悬停预览并展开。打开置顶后，切换到其他应用时，贴图仍显示在普通窗口上方。
 
 等待屏幕画面时，连续2秒没有收到新的有效画面会提示截图超时。可再次按截图快捷键或从菜单重试；系统上一次捕获尚未结束时，会提示稍后再试。详细日志可查看当前捕获阶段与原始错误，便于排查设备上的截图失败。
 
@@ -81,19 +81,23 @@ PNG 支持 SDR 与 HDR 输出，HDR 精度可选 10／12／16-bit：
 
 HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查看器读取 SDR 基础图，支持增益图的查看器恢复 HDR。相比依赖特定 HDR 格式查看器的工作流，更便于向不同设备分享。
 
+SeriousShot 根据高光亮度和覆盖面积生成 SDR 基础图。少数亮点对界面和中间调的影响较小，大片高光则获得更多亮度空间。编码器会重新读取压缩后的 SDR 基础图，与原始线性 HDR 像素逐通道比较，并根据增益分布调整增益图的编码精度。
+
 纯 SDR 内容则直接保存为带 ICC 的普通 JPEG。
 
 
 ## 图像分析工作台
 
-![SeriousShot 分析器：左侧源图与采样色块，右侧波形、直方图和矢量示波器](docs/images/analyzer-20261029-150731.png)
+![SeriousShot 分析器：左侧源图与采样色块，右侧波形、直方图和矢量示波器](docs/images/analyzer-zh-CN-20261220-025314.png)
 
 
 
 - **Waveform／Parade**：观察亮度与各通道在画面中的分布，添加参考线，检查高光与暗部。
 - **Histogram**：查看亮度、RGB、色相分布，支持 Adobe Style 的 SDR／HDR 分段显示。
 - **Vectorscope**：查看 Y′CbCr、Lab 或 ITP 色平面中的分布及当前工作色域轮廓。SDR Lab 视图在 a*、b* 两轴标出 −128 和 +127 参考刻度。
-- **吸管与采样色块**：读取像素或区域平均值，保留采样色块，并在图表中定位均值与区域分布。
+- **吸管与采样色块**。单击固定一个像素或一块区域的均值，在图表中查看均值和区域分布。选中吸管后，拖动图钉、框边或编号就能移动原取样，编号和配对保持不变。
+- **比较两种颜色**。从第一个色块的 Δ 拖到第二个色块。第二张卡片第一行显示总色差，第二行显示 ΔL（SDR lightness）或 ΔI（HDR intensity）、ΔH（hue）和 ΔC（chroma）。正负号表示从第一个颜色到第二个颜色的变化方向。ΔH 旁的括号显示有方向的角差，任一颜色接近中性时显示 (—)。
+- **对照局部与整区**。悬停读数与蒙版均值按通道对齐，颜色读数保留四位小数。启用蒙版时，悬停只统计取样框与蒙版重叠的像素，整区均值始终覆盖整个蒙版。
 - **Mask 与 False Color**：限定分析区域，或用伪色辅助观察亮度；切换伪色不会改变其他图表的分析数据。
 
 支持 Display P3／sRGB／BT.2020 对应的四种分析工作空间、100／203 nit 分析参考白、Blur 与显示 Gain。面板可以拖动分隔线调整布局，图表可缩放和平移；当前分析界面也可以保存或复制为一张图（也支持HDR）。
@@ -111,11 +115,11 @@ HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查
 
 **截图** 页可配置全局截图快捷键（Windows 默认 `Ctrl+Shift+2`，macOS 默认 `Command+Shift+2`）、按 Enter 或双击选区时的完成动作以及输出格式。选用 PNG 可设置 HDR 精度和参考白，选用 JPEG 可调整质量。Windows 另有「Win 10 截图亮度兼容」选项。修改后立即生效。
 
-<img src="docs/images/settings-screenshot-zh-CN-20261218-190510.png" alt="截图快捷键、完成动作、保存格式和 HDR PNG 参数" width="860">
+<img src="docs/images/settings-screenshot-zh-CN-20261220-025314.png" alt="截图快捷键、完成动作、保存格式和 HDR PNG 参数" width="860">
 
-**分析** 页可设置截图放大镜、默认读数、HDR 和 SDR 工作空间、分析参考白、Blur 以及分析器吸管的采样范围和读数。
+**分析** 页可设置截图放大镜、默认读数、HDR 和 SDR 工作空间、分析参考白、Blur 以及分析器吸管的采样范围和读数。放大镜将 Y 或 Y′ 放在组名右侧，RGB 分三列显示，颜色读数保留四位小数。
 
-<img src="docs/images/settings-analysis-zh-CN-20261218-190510.png" alt="分析设置，含截图放大镜、工作空间、参考白和分析器吸管" width="860">
+<img src="docs/images/settings-analysis-zh-CN-20261220-025314.png" alt="分析设置，含截图放大镜、工作空间、参考白和分析器吸管" width="860">
 
 **贴图** 页可设置新建贴图的默认置顶状态和窗口短边（450–800 DIP，默认 500 DIP）。DIP 表示逻辑像素，窗口随屏幕缩放调整。每张贴图创建后仍可单独调整。
 
@@ -125,7 +129,7 @@ HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查
 
 ### Windows 解压运行
 
-下载 [0.2.7 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
+下载 [0.2.8 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
 
 ### macOS 软件更新
 
@@ -133,7 +137,7 @@ HDR 内容保存为带 **ISO 21496-1 + XMP 增益图**的 JPEG：普通 JPEG 查
 
 ### macOS 安装与首次使用
 
-下载 [0.2.7 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
+下载 [0.2.8 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
 
 1. 打开下载的 **DMG**，把 **SeriousShot.app** 图标拖到 **Applications（应用程序）** 文件夹。
 2. 从“应用程序”启动 SeriousShot，设置截图快捷键与默认输出格式。不要直接从 DMG 中运行。

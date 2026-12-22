@@ -22,6 +22,7 @@ namespace hdrshot {
 class AnalyzerSplitPane;
 class AnalyzerScopePlot;
 class AnalyzerSwatchPanel;
+class AnalyzerReadingGrid;
 class SourcePresentationController;
 
 class AnalyzerWindow final : public QWidget {
@@ -93,9 +94,7 @@ private:
   void present();
   void apply_layout();
   void refresh_readouts();
-  void refresh_swatches();
-  QString reading_text(const analysis::Readout &readout,
-                       bool fallback = false) const;
+  void refresh_swatches(bool relayout = true);
   void set_tool(int tool);
   void set_mask_shape(bool ellipse);
   void set_mask(std::optional<AnalyzerSourceMask> mask);
@@ -109,7 +108,9 @@ private:
   void dismiss_menus();
   bool cancel_transient();
   void export_action(analysis::ExportAction action);
+  void restore_sample_status();
   void update_minimum_height();
+  void fit_source_contents();
   void update_export_buttons();
   analysis::Input input_;
   analysis::Request request_;
@@ -126,7 +127,8 @@ private:
   std::function<bool()> confirm_close_;
   bool syncing_{}, report_mode_{}, gesture_active_{}, picker_{}, mask_armed_{},
       ellipse_{}, false_color_{}, closed_{};
-  bool readings_pending_{true};
+  std::optional<analysis::Settings> reading_settings_;
+  std::uint64_t first_hover_revision_{};
   bool export_busy_{};
   bool initialized_{}, first_show_{true}, adapting_size_{};
   QSize preferred_size_{1280, 720};
@@ -152,9 +154,10 @@ private:
   QWidget *swatch_panel_{};
   AnalyzerSwatchPanel *swatches_{};
   QScrollArea *swatch_scroll_{};
-  QLabel *readout_{};
+  AnalyzerReadingGrid *readout_{};
   QLabel *coordinate_{};
-  QLabel *mask_readout_{};
+  QLabel *mask_title_{};
+  AnalyzerReadingGrid *mask_readout_{};
   QLabel *false_legend_{};
   QLabel *status_{};
   QComboBox *space_{};

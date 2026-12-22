@@ -207,7 +207,7 @@ float3 source_pixel(int2 q) {
 }
 float3 report_source(float2 target) {
  float2 pos=(target-float2(report_offset_x,report_offset_y))/report_scale;
- if(any(pos<0)||pos.x>=width||pos.y>=height)return float3(.004f,.006f,.008f);
+ if(any(pos<0)||pos.x>=width||pos.y>=height)return float3(.005700625f,.005700625f,.005700625f);
  float3 color;
  if(report_false_color) {
    float4 w=work_pixels.Load(int3(uint2(pos),0));

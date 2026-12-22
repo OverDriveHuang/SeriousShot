@@ -61,7 +61,7 @@ inline float3 source_pixel(texture2d<float,access::read> source,int2 p,uint spac
 }
 inline float3 source_display(texture2d<float,access::read> source,texture2d<float,access::read> work,constant ViewParams& p,float2 q){
  float2 pos=(q-float2(p.offset_x,p.offset_y))/p.scale;
- if(any(pos<0)||pos.x>=source.get_width()||pos.y>=source.get_height())return float3(.004,.006,.008);
+ if(any(pos<0)||pos.x>=source.get_width()||pos.y>=source.get_height())return float3(.005700625);
  float3 color;
  if(p.false_color){float4 w=work.read(uint2(pos));color=w.a>0?v3(false_color_rgb(dot3(y_coefficients(working_gamut(p.space)),a3v(w.rgb)))):float3(.35,0,.35);}
  else {float2 f=pos-.5f;int2 low=int2(floor(f));float2 t=f-float2(low);color=mix(mix(source_pixel(source,low,p.space),source_pixel(source,low+int2(1,0),p.space),t.x),mix(source_pixel(source,low+int2(0,1),p.space),source_pixel(source,low+int2(1,1),p.space),t.x),t.y);}

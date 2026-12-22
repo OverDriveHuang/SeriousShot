@@ -1,6 +1,6 @@
 # SeriousShot
 
-Last updated: 2026-12-18 19:08:20 CST
+Last updated: 2026-12-23 00:21:36 CST
 
 [简体中文](README.md) · English
 
@@ -22,7 +22,7 @@ For SDR, SeriousShot converts pixels to standard Display P3 and embeds the match
 
 HDR rendering depends on your display, system, and viewer. HDR PNG requires PQ support. Ultra HDR JPEG requires a gain-map-aware viewer for HDR playback, and ordinary JPEG viewers can display the SDR base image.
 
-[Download SeriousShot 0.2.7](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7) · Windows x64 ZIP and macOS arm64 DMG
+[Download SeriousShot 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8) · Windows x64 ZIP and macOS arm64 DMG
 
 ## Capture, annotate, and share
 
@@ -55,7 +55,7 @@ To record HDR, first enable HDR for the selected display in Windows and show HDR
 
 ## Pin a screenshot and recover from a capture failure
 
-Pin multiple screenshots to the desktop. Pan or zoom each pinned window, fit the image to the window, or view it at 1:1. You can save, copy, or open it in the Analyzer. Collapse a window to a thumbnail and hover to preview it before expanding.
+Pin multiple screenshots to the desktop. Pan or zoom each pinned window, fit the image to the window, or view it at 1:1. You can save, copy, or open it in the Analyzer. Collapse a window to a thumbnail and hover to preview it before expanding. With Always on Top enabled, pinned screenshots stay above ordinary windows when you switch apps.
 
 If no new valid screen frame arrives for two seconds, SeriousShot reports a capture timeout. Retry with the capture shortcut or menu. When the system is still finishing the previous capture, the app asks you to wait. Detailed logs show the capture stage and the underlying error.
 
@@ -72,14 +72,18 @@ The editor and Analyzer use the same SDR or HDR classification when you save a c
 
 For HDR content, the JPEG contains an SDR base image and a gain map with ISO 21496-1 and XMP metadata. Ordinary viewers display the SDR image. Gain-map-aware viewers can reconstruct HDR. SDR captures are saved as ordinary JPEGs with an embedded ICC profile.
 
+SeriousShot uses highlight brightness and coverage to tone map the SDR base. A few bright pixels have little effect on the rest of the screenshot. Larger bright areas get more room for highlight detail. The encoder decodes the compressed SDR base, compares each channel with the original linear HDR pixels and adapts gain map precision to the distribution of gains.
+
 ## Analyzer
 
-![SeriousShot Analyzer with the source image and color samples on the left and waveform, histogram, and vectorscope on the right](docs/images/analyzer-20261029-150731.png)
+![SeriousShot Analyzer with the source image and color samples on the left and waveform, histogram, and vectorscope on the right](docs/images/analyzer-en-20261220-025324.png)
 
 - **Waveform and Parade.** Inspect luminance and channel distributions across the image. Add reference lines to check highlights and shadows.
 - **Histogram.** View luminance, RGB, and hue distributions, including an Adobe Style view with separate SDR and HDR ranges.
 - **Vectorscope.** View the distribution and working-gamut boundary in Y′CbCr, Lab, or ITP. In SDR Lab, the a* and b* axes mark −128 and +127 as reference ticks.
-- **Eyedropper and Swatches.** Sample a pixel or average an area. Keep swatches and locate their mean values and area distributions in the scopes.
+- **Eyedropper and Swatches.** Click to pin a pixel or an area average. Check the mean and distribution in the scopes. With the eyedropper active, drag a pin, box edge, or number to move the sample and keep its number and pairings.
+- **Compare two colors.** Drag Δ from the first swatch to the second. The first row of the second card shows the total color difference. The second row shows ΔL (SDR lightness) or ΔI (HDR intensity), ΔH (hue), and ΔC (chroma). Signs indicate the direction from the first sample to the second. The signed angle beside ΔH reads (—) when either color is near neutral.
+- **Compare a local sample with the mask average.** Hover readings and the mask average share channel columns and display four decimal places. With a mask active, the hover sample covers only the overlap with the mask. The average covers the entire mask.
 - **Mask and False Color.** Limit the analysis area or inspect luminance with False Color. Changing the False Color view leaves the data used by the other scopes intact.
 
 The Analyzer offers four working spaces based on Display P3, sRGB, and BT.2020, 100 or 203 nit reference white, Blur, and display Gain. Drag the splitters to arrange panels. Zoom and pan the scopes. You can save or copy the current Analyzer view as an image, including in HDR.
@@ -96,11 +100,11 @@ The interface supports Simplified Chinese and English. Until you choose a langua
 
 In **Screenshot**, set the capture shortcut (`Ctrl+Shift+2` on Windows or `Command+Shift+2` on macOS by default), actions for Enter and double-click, and the output format. PNG offers HDR precision and reference white settings. JPEG has its own quality setting. Windows also offers capture brightness compatibility for Windows 10. These settings take effect immediately.
 
-<img src="docs/images/settings-screenshot-en-20261218-190515.png" alt="Screenshot shortcut, completion actions, output format, and HDR PNG settings" width="860">
+<img src="docs/images/settings-screenshot-en-20261220-025324.png" alt="Screenshot shortcut, completion actions, output format, and HDR PNG settings" width="860">
 
-In **Analysis**, set the capture magnifier, default readings, HDR and SDR working spaces, reference white, Blur, and the sample area and readings for the Analyzer eyedropper.
+In **Analysis**, set the capture magnifier, default readings, HDR and SDR working spaces, reference white, Blur, and the sample area and readings for the Analyzer eyedropper. The magnifier places Y or Y′ beside the group name, aligns RGB values in three columns, and shows four decimal places.
 
-<img src="docs/images/settings-analysis-en-20261218-190515.png" alt="Analysis settings for the capture magnifier, working spaces, reference white, and Analyzer eyedropper" width="860">
+<img src="docs/images/settings-analysis-en-20261220-025324.png" alt="Analysis settings for the capture magnifier, working spaces, reference white, and Analyzer eyedropper" width="860">
 
 In **Pinned**, set whether new windows stay on top and their initial short edge. Choose 450 to 800 DIP, with 500 DIP as the default. DIP are logical pixels that follow display scaling. You can still adjust each window after opening it.
 
@@ -110,11 +114,11 @@ In **Pinned**, set whether new windows stay on top and their initial short edge.
 
 ### Windows
 
-Download the [Windows x64 ZIP for 0.2.7](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
+Download the [Windows x64 ZIP for 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
 
 ### macOS
 
-Download the [macOS arm64 DMG for 0.2.7](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.7). It requires an Apple silicon Mac running macOS 15.5 or later.
+Download the [macOS arm64 DMG for 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8). It requires an Apple silicon Mac running macOS 15.5 or later.
 
 1. Open the DMG and drag **SeriousShot.app** into **Applications**.
 2. Launch SeriousShot from Applications and set the capture shortcut and output format.

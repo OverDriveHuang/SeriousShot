@@ -1,3 +1,4 @@
+#include "ui/qt/ui_language_runtime.hpp"
 #include "platform/macos/macos_qt_overlay_window.hpp"
 #include "platform/macos/macos_qt_nonactivating_window.hpp"
 #include "test_support.hpp"
@@ -295,6 +296,24 @@ void complete_card_renders_real_panel_text() {
     const int height=width+panel.header_height()+panel.text_height(fields,width);
     panel.resize(width,height);
     panel.show_sample({31,31},magnifier_readout({.25F,.5F,.75F},100,false),fields,width,8,false);
+    const bool english = qApp->arguments().contains("--english-language-regression");
+    const auto titles = panel.findChildren<QLabel*>("magnifierGroupHeading");
+    const auto channels = panel.findChildren<QLabel*>("magnifierChannel");
+    const auto values = panel.findChildren<QLabel*>("magnifierScalarValue");
+    HDRSHOT_CHECK(titles.size() == (all ? 13 : 2) && values.size() == (all ? 44 : 7));
+    HDRSHOT_CHECK(channels.size() == values.size());
+    HDRSHOT_CHECK(titles[0]->text() == (english ? "Linear P3 · EDR" : "线性 P3 · EDR"));
+    if (all) {
+      HDRSHOT_CHECK(titles[2]->text() == (english ? "Y′R′G′B′ / sRGB-sRGB (SDR)" : "Y′R′G′B′ / sRGB-sRGB（SDR）"));
+      HDRSHOT_CHECK(titles[7]->text() == (english ? "Linear YRGB / nit · BT.2020" : "线性 YRGB / nit · BT.2020"));
+    }
+    for (int i = 1; i <= (all ? 7 : 1); ++i) {
+      const int y = 3 + 4 * (i - 1);
+      HDRSHOT_CHECK(titles[i]->geometry().right() < channels[y]->x());
+      HDRSHOT_CHECK(channels[y]->geometry().right() < values[y]->x());
+      HDRSHOT_CHECK(titles[i]->y() == values[y]->y());
+    }
+    HDRSHOT_CHECK(values[0]->text() == "0.2500" && values[all ? 20 : 4]->text() == "25.0000");
     QImage ui(width*dpr,height*dpr,QImage::Format_ARGB32_Premultiplied);ui.setDevicePixelRatio(dpr);ui.fill(Qt::transparent);
     panel.render(&ui);
     ui=ui.convertToFormat(QImage::Format_RGBA8888);
@@ -327,6 +346,12 @@ void complete_card_renders_real_panel_text() {
 
 int main(int argc, char** argv) {
   QApplication application(argc, argv);
+  hdrshot::QtUiLanguageRuntime language_runtime;
+  const bool english = application.arguments().contains("--english-language-regression");
+  const auto language = english ? hdrshot::UiLanguage::english : hdrshot::UiLanguage::simplified_chinese;
+  const auto initialization = language_runtime.initialize(application, language, [=] { return language; });
+  HDRSHOT_CHECK(initialization && initialization.value().active_language == language &&
+                !initialization.value().catalog_error);
   if (QApplication::platformName() != QStringLiteral("cocoa") || !NSScreen.mainScreen) {
     std::cout << "SKIP: native Cocoa window/screen unavailable\n";
     return 77;

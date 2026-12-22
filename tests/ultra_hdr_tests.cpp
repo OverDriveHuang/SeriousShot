@@ -2,6 +2,7 @@
 #include "domain/color/extended_p3_mapper.hpp"
 #include "domain/color/display_p3_icc_profile.hpp"
 #include "domain/output/ultra_hdr_input_renderer.hpp"
+#include "domain/output/screenshot_tone_map.hpp"
 #include "domain/annotation/brush_stroke_builder.hpp"
 #include "domain/annotation/annotation_render_plan.hpp"
 #include "test_support.hpp"
@@ -10,6 +11,7 @@
 
 #include <ultrahdr_api.h>
 #include <ultrahdr/jpegdecoderhelper.h>
+#include <ultrahdr/gainmapmath.h>
 
 #include <algorithm>
 #include <cmath>
@@ -242,6 +244,117 @@ void codec_writes_dual_metadata_and_decodes_linear_hdr() {
   }
 }
 
+void unaligned_jpeg_base_extends_the_right_edge() {
+  // The first block of the following row must never fill the last block.
+  constexpr unsigned w = 19, h = 16;
+  LinearDisplayP3HalfImage image;
+  image.size_px = {w, h};
+  image.maximum_linear_component = 4.0;
+  image.rgba_half.assign(w * h * 4U, 0x3c00);
+  image.sdr_rgba8.assign(w * h * 4U, 255);
+  for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+    for (unsigned c = 0; c < 3; ++c) {
+      const auto i = (y * w + x) * 4U + c;
+      image.rgba_half[i] = x < 8 && (x + y) % 2 == 0 ? 0 : 0x4400;
+      image.sdr_rgba8[i] = x < 8 ? ((x + y) % 2 ? 255 : 0) : 181;
+    }
+  }
+  auto result = LibUltraHdrEncoder{}.encode({&image, UltraHdrJpegQuality::balanced});
+  HDRSHOT_CHECK(result.has_value() && result.value().kind == JpegOutputKind::ultra_hdr);
+  const auto& bytes = result.value().bytes;
+  ultrahdr::JpegDecoderHelper decoder;
+  HDRSHOT_CHECK(decoder.decompressImage(bytes.data(), bytes.size(),
+      ultrahdr::DECODE_TO_YCBCR_CS).error_code == UHDR_CODEC_OK);
+  const auto decoded = decoder.getDecompressedImage();
+  HDRSHOT_CHECK(decoded.w == w && decoded.h == h && decoded.fmt == UHDR_IMG_FMT_24bppYCbCr444);
+  for (unsigned p = 0; p < 3; ++p) for (unsigned y = 0; y < h; ++y) {
+    const auto* row = static_cast<const std::uint8_t*>(decoded.planes[p]) + y * decoded.stride[p];
+    for (unsigned x = 16; x < w; ++x) HDRSHOT_CHECK(row[x] == row[8]);
+  }
+}
+
+void gain_gamma_depends_on_distribution_at_a_fixed_peak() {
+  // A white SDR base decodes to exactly 1.0. Holding the peak and endpoints
+  // fixed makes the normalized mean the fraction of 4x pixels.
+  LibUltraHdrEncoder encoder;
+  constexpr unsigned w = 512, h = 256;
+  for (const unsigned columns : {64U, 256U, 448U}) {
+    LinearDisplayP3HalfImage image;
+    image.size_px = {w, h};
+    image.maximum_linear_component = 4.0;
+    image.rgba_half.assign(w * h * 4, 0x3c00);
+    image.sdr_rgba8.assign(w * h * 4, 255);
+    for (unsigned y = 0; y < h; ++y) {
+      for (unsigned x = 0; x < columns; ++x) {
+        for (unsigned c = 0; c < 3; ++c) image.rgba_half[(y * w + x) * 4 + c] = 0x4400;
+      }
+    }
+    auto encoded = encoder.encode({&image, UltraHdrJpegQuality::balanced});
+    HDRSHOT_CHECK(encoded.has_value());
+    DecoderHandle decoder{uhdr_create_decoder(), &uhdr_release_decoder};
+    uhdr_compressed_image_t input{};
+    input.data = encoded.value().bytes.data();
+    input.data_sz = input.capacity = encoded.value().bytes.size();
+    HDRSHOT_CHECK(uhdr_dec_set_image(decoder.get(), &input).error_code == UHDR_CODEC_OK);
+    HDRSHOT_CHECK(uhdr_dec_probe(decoder.get()).error_code == UHDR_CODEC_OK);
+    const auto md = check_dual_metadata(decoder.get());
+    const double expected = std::clamp(
+        2.0 / (1.0 - std::log(static_cast<double>(columns) / w)), 0.5, 1.2);
+    const double offset = 0.5 / 203;
+    for (unsigned c = 0; c < 3; ++c) {
+      HDRSHOT_CHECK(std::abs(md.iso.gamma[c] - expected) < 1e-5);
+      HDRSHOT_CHECK(std::abs(md.iso.min_content_boost[c] - 1.0) < 1e-5);
+      HDRSHOT_CHECK(std::abs(md.iso.max_content_boost[c] -
+                             (4.0 + offset) / (1.0 + offset)) < 1e-5);
+      HDRSHOT_CHECK(std::abs(md.iso.offset_sdr[c] - offset) < 1e-7);
+      HDRSHOT_CHECK(std::abs(md.iso.offset_hdr[c] - offset) < 1e-7);
+    }
+    HDRSHOT_CHECK(md.iso.hdr_capacity_max == 4.0F);
+  }
+}
+
+void neutral_gain_does_not_lift_exact_black() {
+  // Two nonzero gain levels straddle zero. The old curve aligned the
+  // 8-bit neutral code but the decoder's 10-bit lookup rounded it upward.
+  LinearDisplayP3HalfImage image;
+  constexpr unsigned w = 256, h = 32;
+  image.size_px = {w, h};
+  image.maximum_linear_component = 4.0;
+  image.rgba_half.assign(w * h * 4U, 0x3c00);
+  image.sdr_rgba8.assign(w * h * 4U, 255);
+  for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+    for (unsigned c = 0; c < 3; ++c) {
+      const auto i = (y * w + x) * 4U + c;
+      image.rgba_half[i] = x < 32 ? 0x3400 : x < 96 ? 0x4400 : 0;
+      if (x >= 96) image.sdr_rgba8[i] = 0;
+    }
+  }
+  LibUltraHdrEncoder encoder;
+  auto encoded = encoder.encode({&image, UltraHdrJpegQuality::balanced});
+  HDRSHOT_CHECK(encoded.has_value());
+  DecoderHandle decoder{uhdr_create_decoder(), &uhdr_release_decoder};
+  uhdr_compressed_image_t input{};
+  input.data = encoded.value().bytes.data();
+  input.data_sz = input.capacity = encoded.value().bytes.size();
+  HDRSHOT_CHECK(uhdr_dec_set_image(decoder.get(), &input).error_code == UHDR_CODEC_OK);
+  HDRSHOT_CHECK(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat)
+                    .error_code == UHDR_CODEC_OK);
+  HDRSHOT_CHECK(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR)
+                    .error_code == UHDR_CODEC_OK);
+  HDRSHOT_CHECK(uhdr_dec_set_out_max_display_boost(decoder.get(), 4.0F)
+                    .error_code == UHDR_CODEC_OK);
+  HDRSHOT_CHECK(uhdr_dec_probe(decoder.get()).error_code == UHDR_CODEC_OK);
+  const auto meta = check_dual_metadata(decoder.get());
+  HDRSHOT_CHECK(meta.iso.hdr_capacity_max == 4.0F);
+  HDRSHOT_CHECK(uhdr_decode(decoder.get()).error_code == UHDR_CODEC_OK);
+  const auto* hdr = uhdr_get_decoded_image(decoder.get());
+  HDRSHOT_CHECK(hdr && hdr->w == w && hdr->h == h && hdr->planes[0]);
+  const auto* px = static_cast<const std::uint16_t*>(hdr->planes[0]);
+  for (unsigned y = 0; y < h; ++y) for (unsigned x = 128; x < w; ++x) {
+    for (unsigned c = 0; c < 3; ++c) HDRSHOT_CHECK(px[4 * (y * hdr->stride[0] + x) + c] == 0);
+  }
+}
+
 void rgb_gain_ranges_are_common_and_content_adaptive() {
   // First-pass R2/G4/B8 ranges differ; merge their union BEFORE quantization.
   // Realtime would use fixed 10000/203 instead of this content-adaptive range.
@@ -275,14 +388,43 @@ void rgb_gain_ranges_are_common_and_content_adaptive() {
     const auto* meta = uhdr_dec_get_gainmap_metadata(decoder.get());
     HDRSHOT_CHECK(meta != nullptr);
     HDRSHOT_CHECK(std::abs(meta->hdr_capacity_max - 8.0F) < 1e-5F);
-    const float expected_max[] = {9.015366F, 9.015366F, 9.015366F};
+    // Recompute the required range from the actual JPEG. In particular,
+    // residuals on nominally zero channels can require a negative log gain.
+    auto* data = uhdr_dec_get_base_image(decoder.get());
+    ultrahdr::JpegDecoderHelper base;
+    HDRSHOT_CHECK(base.decompressImage(data->data, data->data_sz,
+        ultrahdr::DECODE_TO_YCBCR_CS).error_code == UHDR_CODEC_OK);
+    auto pixels = base.getDecompressedImage();
+    constexpr float offset = 0.5F / 203.0F;
+    float lo = 0, hi = 0;
+    double sum = 0;
+    for (unsigned y = 0; y < 32; ++y) for (unsigned x = 0; x < 96; ++x) {
+      const auto rgb = ultrahdr::srgbInvOetfLUT(
+          ultrahdr::p3YuvToRgb(ultrahdr::getYuv444Pixel(&pixels, x, y)));
+      const float sdr[] = {rgb.r, rgb.g, rgb.b};
+      for (unsigned c = 0; c < 3; ++c) {
+        const auto hdr = c == x / 32 ? levels[c] : 0.0F;
+        const float gain = std::log2((hdr + offset) / (sdr[c] + offset));
+        lo = std::min(lo, gain);
+        hi = std::max(hi, gain);
+        sum += gain;
+      }
+    }
+    const double mu = (sum / (32 * 96 * 3) - lo) / (hi - lo);
+    const auto expected = std::clamp(2.0 / (1.0 - std::log(mu)), 0.5, 1.2);
     for (unsigned c = 0; c < 3; ++c) {
-      HDRSHOT_CHECK(std::abs(meta->min_content_boost[c] - 1.0F) < 1e-5F);
-      // A fixed algorithm regression oracle, not an image-quality threshold.
-      HDRSHOT_CHECK(std::abs(meta->max_content_boost[c] - expected_max[c]) < 0.04F);
-      HDRSHOT_CHECK(meta->gamma[c] == 1.0F);
-      HDRSHOT_CHECK(std::abs(meta->offset_sdr[c] - 1e-7F) < 1e-10F);
-      HDRSHOT_CHECK(std::abs(meta->offset_hdr[c] - 1e-7F) < 1e-10F);
+      const auto a = std::log2(meta->min_content_boost[c]);
+      const auto b = std::log2(meta->max_content_boost[c]);
+      HDRSHOT_CHECK(a <= lo + 1e-5F && b >= hi - 1e-5F);
+      HDRSHOT_CHECK(std::min(std::abs(a - lo), std::abs(b - hi)) < 1e-5F);
+      HDRSHOT_CHECK(b - a < 1.1F * (hi - lo));
+      const auto neutral = 255.0F * std::pow(-a / (b - a), meta->gamma[c]);
+      const auto u = std::pow(std::round(neutral) / 255.0F, 1.0F / meta->gamma[c]);
+      const auto tabulated = std::round(u * 1023.0F) / 1023.0F;
+      HDRSHOT_CHECK(std::abs(-a / (b - a) - std::max(u, tabulated)) < 1e-5F);
+      HDRSHOT_CHECK(std::abs(meta->gamma[c] - expected) < 1e-5);
+      HDRSHOT_CHECK(std::abs(meta->offset_sdr[c] - offset) < 1e-7F);
+      HDRSHOT_CHECK(std::abs(meta->offset_hdr[c] - offset) < 1e-7F);
     }
     HDRSHOT_CHECK(uhdr_decode(decoder.get()).error_code == UHDR_CODEC_OK);
     const auto* gain = uhdr_get_decoded_gainmap_image(decoder.get());
@@ -495,6 +637,49 @@ void sdr_input_is_an_ordinary_jpeg() {
   }
 }
 
+void screenshot_base_uses_the_brightest_percent() {
+  // K=100. The other 99 places contribute zero even if only one pixel is bright.
+  std::vector<std::uint16_t> image(10000U * 4U, 0x3c00U);
+  for (const unsigned hot : {1U, 10U, 30U, 100U, 200U}) {
+    for (unsigned i = 0; i < hot; ++i) image[i * 4U] = 0x4000U;  // red = 2.0
+    const auto base = screenshot_sdr_base(image);
+    const double limit = 0.76 / 4.05;
+    const double mean = limit * std::min(100U, hot) / 100;
+    const double t = std::clamp((mean - .01) / .03, 0., 1.);
+    const double white = 1. - std::min(limit, mean + .06 * t * t * (3. - 2. * t));
+    const auto code = std::lround(255 * (1.055 * std::pow(white, 1./2.4) - .055));
+    HDRSHOT_CHECK(base.size() == image.size());
+    HDRSHOT_CHECK(base[0] == 255 && base[1] == 188 && base[2] == 188 && base[3] == 255);
+    HDRSHOT_CHECK(base[9999U * 4U] == code);
+  }
+  image[0] = 0x7c00;
+  HDRSHOT_CHECK(screenshot_sdr_base(image).empty());
+}
+
+void paired_sdr_intent_survives_packaging() {
+  LinearDisplayP3HalfImage image;
+  image.size_px = {32, 32};
+  image.maximum_linear_component = 4.;
+  image.rgba_half.assign(32U * 32U * 4U, 0x4400U);
+  for (std::size_t i = 3; i < image.rgba_half.size(); i += 4) image.rgba_half[i] = 0x3c00;
+  image.sdr_rgba8.assign(image.rgba_half.size(), 180);
+  for (std::size_t i = 3; i < image.sdr_rgba8.size(); i += 4) image.sdr_rgba8[i] = 255;
+  // Supply a deliberately different base to detect accidental HDR-only encoding.
+  LibUltraHdrEncoder encoder;
+  auto encoded = encoder.encode({&image, UltraHdrJpegQuality::balanced});
+  HDRSHOT_CHECK(encoded && encoded.value().kind == JpegOutputKind::ultra_hdr);
+  auto& bytes = encoded.value().bytes;
+  ultrahdr::JpegDecoderHelper decoder;
+  HDRSHOT_CHECK(decoder.decompressImage(bytes.data(), bytes.size(),
+      ultrahdr::DECODE_TO_RGB_CS).error_code == UHDR_CODEC_OK);
+  const auto base = decoder.getDecompressedImage();
+  HDRSHOT_CHECK(base.w == 32 && base.h == 32);
+  const auto* pixels = static_cast<const std::uint8_t*>(base.planes[UHDR_PLANE_PACKED]);
+  for (unsigned j = 0; j < 3; ++j) HDRSHOT_CHECK(std::abs(int(pixels[j]) - 180) <= 1);
+  image.sdr_rgba8.pop_back();
+  HDRSHOT_CHECK(!encoder.encode({&image, UltraHdrJpegQuality::balanced}));
+}
+
 void first_half_step_above_one_still_encodes_hdr() {
   LinearDisplayP3HalfImage image;
   image.size_px = {32, 32};
@@ -597,6 +782,8 @@ int main(int argc, char** argv) {
       {"real brush and line survive production Ultra HDR codec",real_brush_and_line_encode_decode_with_dual_metadata},
       {"AA residual edges clip in SDR JPEG", explicit_edge_clipping_stays_sdr},
       {"SDR input is an ordinary JPEG", sdr_input_is_an_ordinary_jpeg},
+      {"Top one percent controls the screenshot SDR base", screenshot_base_uses_the_brightest_percent},
+      {"Paired SDR image is the final JPEG base", paired_sdr_intent_survives_packaging},
       {"First half step above one remains HDR", first_half_step_above_one_still_encodes_hdr},
       {"SDR invalid samples are rejected", invalid_sdr_samples_are_not_silently_clipped},
       {"CPU Ultra HDR input is 203-nit linear P3",
@@ -604,6 +791,10 @@ int main(int argc, char** argv) {
       {"CPU rejects invalid pixel ownership", cpu_renderer_rejects_invalid_pixel_ownership},
       {"libultrahdr writes ISO and XMP and decodes RGB HDR",
        codec_writes_dual_metadata_and_decodes_linear_hdr},
+      {"Neutral gain preserves black at W=1", neutral_gain_does_not_lift_exact_black},
+      {"Unaligned JPEG base extends its right edge", unaligned_jpeg_base_extends_the_right_edge},
+      {"Gain gamma adapts to distribution at fixed peak",
+       gain_gamma_depends_on_distribution_at_a_fixed_peak},
       {"RGB gain uses common content-adaptive two-pass range",
        rgb_gain_ranges_are_common_and_content_adaptive},
       {"Constant neutral HDR keeps valid equal channel ranges",

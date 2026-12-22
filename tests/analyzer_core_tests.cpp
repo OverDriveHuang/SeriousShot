@@ -1,3 +1,4 @@
+#include "analysis_picker_contract.hpp"
 #include "domain/analysis/engine.hpp"
 #include "domain/color/extended_p3_mapper.hpp"
 #include "domain/color/pq_reference_white_mapper.hpp"
@@ -685,6 +686,9 @@ int main() {
         hue_false_color_and_projection},
        {"stable full-domain histograms and CPU adapter",
         stable_histogram_and_cpu_adapter},
+       {"moving an existing sample updates its pair and preserves the mask mean", [] {
+          hdrshot::test::check_moving_picker(*make_cpu_analysis_port());
+        }},
        {"full-domain view-independent counts and immutable sharing",
         full_domain_counts_survive_views_and_share_immutable_payload},
        {"Lab fixed ticks and bounded domain", lab_reference_ticks_and_bounds},

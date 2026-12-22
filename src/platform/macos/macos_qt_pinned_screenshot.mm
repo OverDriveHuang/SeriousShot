@@ -297,7 +297,13 @@ public:
     NSWindow *native=window(widget);
     if (!widget.findChild<QObject *>("macPinnedDecoration")) new MacPinnedDecoration(widget);
     if (!widget.findChild<QObject *>("macPinnedHover")) new MacPinnedHover(widget);
-    native.level=topmost ? NSFloatingWindowLevel : NSNormalWindowLevel;
+    // Once a persistent tool (save feedback, recording) has been created,
+    // Qt Cocoa rewrites normal and floating window levels during activation.
+    // Keep pins just above that pair and below modal panels, without raising
+    // them or stealing focus on every app switch.
+    constexpr NSWindowLevel pinnedLevel = NSFloatingWindowLevel + 1;
+    static_assert(pinnedLevel < NSModalPanelWindowLevel);
+    native.level=topmost ? pinnedLevel : NSNormalWindowLevel;
     native.collectionBehavior=NSWindowCollectionBehaviorManaged |
                               NSWindowCollectionBehaviorFullScreenAuxiliary;
   }

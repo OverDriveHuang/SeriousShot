@@ -447,6 +447,56 @@ void boundary_native_roundtrip() {
   std::cout<<"native boundary: shadow, native composition layer, input passthrough, resize/collapse, export source and disposal passed\n";
 }
 
+bool pinned_level(NSWindow *window) {
+  return window.level >= NSFloatingWindowLevel && window.level < NSModalPanelWindowLevel;
+}
+
+// A save notification or recording toolbar creates a persistent Qt tool
+// window. Its Cocoa activation handling continues even after that tool closes.
+// Exercise the production controller, then deliver lifecycle notifications
+// within this test process. No global input or change to the active app.
+void activation_roundtrip() {
+  {
+    QWidget feedback(nullptr, Qt::Tool | Qt::FramelessWindowHint |
+                              Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
+    feedback.setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+    feedback.setAttribute(Qt::WA_ShowWithoutActivating);
+    feedback.show();
+    QApplication::processEvents();
+  }
+  QtPinnedScreenshotController controller(*qApp,prepare_macos_pinned_screenshot,
+      make_macos_pinned_window_port(),{},{},[]{return SettingsSnapshot{};},{});
+  bool done=false;
+  controller.open(fixture(false),[&](auto result){HDRSHOT_CHECK(result.has_value());done=true;});
+  HDRSHOT_CHECK(spin([&]{return done;}));
+  PinnedScreenshotWindow *window=nullptr;
+  for(auto *top:QApplication::topLevelWidgets())
+    if(auto *pin=dynamic_cast<PinnedScreenshotWindow *>(top);pin && pin->isVisible()) window=pin;
+  HDRSHOT_CHECK(window);
+  auto *button=window->findChild<QToolButton *>("pinTopmost");
+  auto *collapse=window->findChild<QToolButton *>("pinCollapse");
+  auto *root=(__bridge NSView *)(void *)window->winId();
+  HDRSHOT_CHECK(button && collapse && button->isChecked() && pinned_level(root.window));
+  const auto level=root.window.level;
+  auto cycle=[&](bool pinned) {
+    for(NSString *name in @[NSApplicationWillResignActiveNotification,
+                            NSApplicationWillBecomeActiveNotification]) {
+      [NSNotificationCenter.defaultCenter postNotificationName:name object:NSApp];
+      QApplication::processEvents();
+      std::cout<<"activation "<<name.UTF8String<<" checked="<<button->isChecked()
+               <<" level="<<root.window.level<<" expected="<<(pinned?level:NSNormalWindowLevel)<<std::endl;
+      HDRSHOT_CHECK(root.window.visible && button->isChecked()==pinned);
+      HDRSHOT_CHECK(root.window.level==(pinned?level:NSNormalWindowLevel));
+    }
+  };
+  cycle(true);
+  button->click();cycle(false);
+  button->click();cycle(true);
+  collapse->click();cycle(true);
+  collapse->click();cycle(true);
+  controller.shutdown();
+}
+
 void collapse_native_roundtrip() {
   auto prepared=prepare_macos_pinned_screenshot(fixture());
   HDRSHOT_CHECK(prepared.has_value());
@@ -482,7 +532,7 @@ void collapse_native_roundtrip() {
     HDRSHOT_CHECK(surface_ns.hiddenOrHasHiddenAncestor);
     HDRSHOT_CHECK(window->width()==size_before.width()&&window->height()<100);
     HDRSHOT_CHECK(source->size()==source_size);
-    HDRSHOT_CHECK(root.window.level==NSFloatingWindowLevel);
+    HDRSHOT_CHECK(pinned_level(root.window));
     HDRSHOT_CHECK(spin([&]{auto s=macos_analysis_presentation_status(*data.presenter);return !s.worker_active&&!s.pending;}));
     const auto settled=macos_analysis_presentation_status(*data.presenter);
     const int submitted_before=submissions;
@@ -499,7 +549,7 @@ void collapse_native_roundtrip() {
     HDRSHOT_CHECK(window->size()==size_before&&window->pos()==moved);
     HDRSHOT_CHECK(source->transform().fit==transform.fit);
     HDRSHOT_CHECK(source->image_rect()==image_before);
-    HDRSHOT_CHECK(root.window.level==NSFloatingWindowLevel);
+    HDRSHOT_CHECK(pinned_level(root.window));
   }
   collapse->click();
   window->findChild<QToolButton *>("pinTopmost")->click();
@@ -555,11 +605,11 @@ void native() {
     };
     window.show();native->set_always_on_top(window,true);native->bring_forward(window);
     auto *ns=(__bridge NSView *)(void *)window.winId();
-    HDRSHOT_CHECK(ns.window.level==NSFloatingWindowLevel);
+    HDRSHOT_CHECK(pinned_level(ns.window));
     HDRSHOT_CHECK(spin([&]{return macos_analysis_presentation_status(*data.presenter).completed>0;}));
     auto *pin=window.findChild<QToolButton *>("pinTopmost");HDRSHOT_CHECK(pin);
     pin->click();HDRSHOT_CHECK(ns.window.level==NSNormalWindowLevel);
-    pin->click();HDRSHOT_CHECK(ns.window.level==NSFloatingWindowLevel);
+    pin->click();HDRSHOT_CHECK(pinned_level(ns.window));
     const auto before=macos_analysis_presentation_status(*data.presenter).completed;
     window.source_view()->zoom_at({180,180},1.5);
     HDRSHOT_CHECK(spin([&]{return macos_analysis_presentation_status(*data.presenter).completed>before;}));
@@ -807,6 +857,7 @@ int main(int argc,char **argv) {
   QApplication app(argc,argv);app.setQuitOnLastWindowClosed(false);
   if(!MTLCreateSystemDefaultDevice() || !NSScreen.screens.count) return 77;
   try {
+    if(app.arguments().contains("--activation-only")) {activation_roundtrip();return 0;}
     if(app.arguments().contains("--expansion-probe")) {preview_expansion_probe();return 0;}
     if(app.arguments().contains("--thumbnail-click-only")) {thumbnail_native_clicks();return 0;}
     if(app.arguments().contains("--preview-only")) {thumbnail_native();thumbnail_native(true);return 0;}
@@ -822,7 +873,7 @@ int main(int argc,char **argv) {
     inactive_hover();
     // Native flag recreation can affect activation; keep it after the existing
     // inactive-hover scenario so the latter retains its original preconditions.
-    if(!inactive_only) { boundary_native_roundtrip();thumbnail_native(); }
+    if(!inactive_only) { boundary_native_roundtrip();thumbnail_native();activation_roundtrip(); }
     std::cout<<"native pin tests passed\n";return 0;
   }
   catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}
