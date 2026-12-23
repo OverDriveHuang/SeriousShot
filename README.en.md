@@ -1,18 +1,18 @@
 # SeriousShot
 
-Last updated: 2026-12-23 00:21:36 CST
+Last updated: 2026-12-23 20:05:04 CST
 
 [简体中文](README.md) · English
 
-**Capture HDR and wide-gamut screens, annotate the selection, and preserve the color. Open the Analyzer when you need a closer look.**
+SeriousShot captures, annotates, and records the screen on macOS and Windows. It preserves HDR highlights and converts SDR screenshots to Display P3 with an embedded ICC profile.
 
-SeriousShot is a screenshot and screen recording tool for macOS and Windows. It focuses on HDR capture, SDR color management, and predictable color when sharing images.
+[Download SeriousShot 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8) · Windows x64 ZIP and macOS arm64 DMG
 
-- **Annotate in the selection.** Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colors. Move and resize annotations, change their color or thickness, and undo or redo edits.
-- **Color management for HDR and SDR.** Exports preserve HDR information and the corresponding color metadata.
-- **Two screenshot formats.** Use PNG to preserve detail. Ultra HDR JPEG uses an ISO 21496-1 gain map for HDR playback and opens in ordinary JPEG viewers.
-- **Analyze a capture immediately.** Inspect the Waveform, Histogram, Vectorscope, or individual readings. Use an eyedropper, an analysis mask, or False Color.
-- **[Record a region](#screen-recording).** Capture HDR or SDR video with separate tracks for the mix, system audio, and microphone.
+- **[Capture magnifier](#capture-magnifier)** — Zoom in as you select an area. Check pixel coordinates, linear P3 values, and readings in nits.
+- **[Capture and annotate](#capture-and-annotate)** — Draw, write, or add shapes before you copy, save, or pin a screenshot.
+- **[Analyzer](#analyzer)** — Move samples, compare colors, and inspect the waveform, histogram, and vectorscope.
+- **[Screen recording](#screen-recording)** — Record HDR or SDR video with separate tracks for the mix, system audio, and microphone.
+- **[PNG and Ultra HDR JPEG](#sdr-and-hdr-output)** — Choose PNG for high precision or a gain-map JPEG with an SDR base image for ordinary viewers.
 
 ## Capture and format choices
 
@@ -22,13 +22,25 @@ For SDR, SeriousShot converts pixels to standard Display P3 and embeds the match
 
 HDR rendering depends on your display, system, and viewer. HDR PNG requires PQ support. Ultra HDR JPEG requires a gain-map-aware viewer for HDR playback, and ordinary JPEG viewers can display the SDR base image.
 
-[Download SeriousShot 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8) · Windows x64 ZIP and macOS arm64 DMG
+## Capture and annotate
 
-## Capture, annotate, and share
+Press the capture shortcut (`Ctrl+Shift+2` on Windows or `Command+Shift+2` on macOS by default) and drag to select a region. To capture a window, hover over it until the outline snaps into place, then click. This also works on the SeriousShot Settings window.
 
-Start a capture and drag to select an area, or hover over a window and click to select it. This includes the SeriousShot Settings window. Add rectangles, ellipses, lines, arrows, text, or freehand strokes in the selection. Move, resize, recolor, or change the thickness of annotations. Then copy the result, save it, choose Save As, or open the Analyzer.
+Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colors. Move or resize annotations, change their color or thickness, and undo or redo edits. To rotate a rectangle or ellipse, select it and drag just outside its bounding box.
 
-<img src="docs/images/annotation-toolbar-20261029-150731.png" alt="SeriousShot 0.1.9 annotation toolbar with line and brush tools, a seven-color palette, and stroke widths in DIP" width="700">
+<img src="docs/images/annotation-toolbar-20261223-195931.png" alt="Brush selected with a seven-color palette and stroke width above the annotation, undo, redo, analysis, save, copy and pin controls" width="700">
+
+Click the green chart icon to **Analyze** or the pushpin to **Pin screenshot**. You can also save, choose Save As, or copy. By default, pressing `Enter` or double-clicking the selection copies it to the clipboard.
+
+### Capture magnifier
+
+The magnifier follows your pointer before you select a region and while you drag or adjust the selection. Its crosshair marks one pixel in the frozen capture. The top left shows physical pixel coordinates on the current display. The top right shows the zoom level. The magnifier hides when you finish selecting and start annotating.
+
+<img src="docs/images/magnifier-en-20261223-195946.png" alt="The 8× magnifier over the SeriousShot icon, with the crosshair on pixel (32, 32) and linear P3 and YRGB readings below" width="260">
+
+The magnifier is on by default at **8×**. **Linear P3 · EDR** shows the source RGB values. **Linear YRGB / nit · P3** uses the analysis reference white. At the default 203 nit reference white, the green channel shown above reads 0.0720, or about 14.62 nits. These values describe the image signal. Measuring the light emitted by your screen requires a meter.
+
+In **Settings → Analysis → Capture magnifier**, choose 4×, 8×, 12×, or 16×. Combine any of 13 reading groups, including sRGB, BT.2020-PQ, Lab D65, ITP, and ICtCp. SDR-only readings show `--` for HDR pixels.
 
 ## Screen recording
 
@@ -37,9 +49,9 @@ Start a capture and drag to select an area, or hover over a window and click to 
 3. **Choose audio sources.** The panel opens with **No Audio** selected. Choose **System Audio**, **Microphone**, or both. While SeriousShot checks the inputs, the toolbar keeps the current settings visible and **Start recording** is temporarily disabled. Allow microphone access if prompted.
 4. **Start and stop.** Click **Start recording** or press the recording shortcut again. While the toolbar says **Waiting**, click **×** or press `Esc` to cancel. You can pause and resume during recording. Click **Stop and save** or press the shortcut again to finish. SeriousShot saves a hardware-encoded H.265 MP4 in the `Recordings` subfolder of your default save folder.
 
-In **Settings → Recording**, check the full save path, change the shortcut, or adjust quality and chroma preferences. The SDR gamut defaults to BT.709 (BT.709-sRGB). You can choose Display P3 (P3-sRGB) instead. Your choice persists across restarts. Set the frame rate limit to 30, 60, or 120 fps. Actual frame rate depends on how often the screen changes and how fast the hardware can process it.
+In **Settings → Recording**, check the full save path, change the shortcut, or adjust quality and chroma preferences. The default is 4:2:0. If you choose **Prefer 4:4:4** and it is unavailable for a recording, SeriousShot lets you know and tries 4:2:0. The SDR gamut defaults to BT.709 (BT.709-sRGB). You can choose Display P3 (P3-sRGB) instead. Your choice persists across restarts. Set the frame rate limit to 30, 60, or 120 fps. Actual frame rate depends on how often the screen changes and how fast the hardware can process it.
 
-<img src="docs/images/settings-recording-en-20261218-190515.png" alt="Recording settings on macOS with shortcut, chroma, frame rate, quality, gamut and recording folder" width="860">
+<img src="docs/images/settings-recording-en-20261223-195946.png" alt="Recording settings on macOS with shortcut, chroma, frame rate, quality, gamut and recording folder" width="860">
 
 ### Audio tracks and meters
 
@@ -55,7 +67,7 @@ To record HDR, first enable HDR for the selected display in Windows and show HDR
 
 ## Pin a screenshot and recover from a capture failure
 
-Pin multiple screenshots to the desktop. Pan or zoom each pinned window, fit the image to the window, or view it at 1:1. You can save, copy, or open it in the Analyzer. Collapse a window to a thumbnail and hover to preview it before expanding. With Always on Top enabled, pinned screenshots stay above ordinary windows when you switch apps.
+Pin multiple screenshots to the desktop. New windows stay above ordinary windows by default, even when you switch apps. Pan or zoom each image, fit it to the window, or view it at 1:1. You can copy, save, or open it in the Analyzer. The arrow next to Save offers Save As. Collapse a window to a thumbnail and hover over it to preview the screenshot.
 
 If no new valid screen frame arrives for two seconds, SeriousShot reports a capture timeout. Retry with the capture shortcut or menu. When the system is still finishing the previous capture, the app asks you to wait. Detailed logs show the capture stage and the underlying error.
 
@@ -76,39 +88,52 @@ SeriousShot uses highlight brightness and coverage to tone map the SDR base. A f
 
 ## Analyzer
 
-![SeriousShot Analyzer with the source image and color samples on the left and waveform, histogram, and vectorscope on the right](docs/images/analyzer-en-20261220-025324.png)
+Choose **Analyze** on the capture toolbar or **Open in Analyzer** in a pinned window. The upper left shows the source and readings, with pinned swatches below. Toggle the three scopes on the right independently. Drag the dividers to resize panels, or zoom and pan within a scope.
 
-- **Waveform and Parade.** Inspect luminance and channel distributions across the image. Add reference lines to check highlights and shadows.
-- **Histogram.** View luminance, RGB, and hue distributions, including an Adobe Style view with separate SDR and HDR ranges.
-- **Vectorscope.** View the distribution and working-gamut boundary in Y′CbCr, Lab, or ITP. In SDR Lab, the a* and b* axes mark −128 and +127 as reference ticks.
-- **Eyedropper and Swatches.** Click to pin a pixel or an area average. Check the mean and distribution in the scopes. With the eyedropper active, drag a pin, box edge, or number to move the sample and keep its number and pairings.
-- **Compare two colors.** Drag Δ from the first swatch to the second. The first row of the second card shows the total color difference. The second row shows ΔL (SDR lightness) or ΔI (HDR intensity), ΔH (hue), and ΔC (chroma). Signs indicate the direction from the first sample to the second. The signed angle beside ΔH reads (—) when either color is near neutral.
-- **Compare a local sample with the mask average.** Hover readings and the mask average share channel columns and display four decimal places. With a mask active, the hover sample covers only the overlap with the mask. The average covers the entire mask.
-- **Mask and False Color.** Limit the analysis area or inspect luminance with False Color. Changing the False Color view leaves the data used by the other scopes intact.
+![Analyzer showing a rectangular mask, hover and mask readings, two paired swatches, a waveform, an RGB histogram and a Lab vectorscope](docs/images/analyzer-en-20261223-195946.png)
 
-The Analyzer offers four working spaces based on Display P3, sRGB, and BT.2020, 100 or 203 nit reference white, Blur, and display Gain. Drag the splitters to arrange panels. Zoom and pan the scopes. You can save or copy the current Analyzer view as an image, including in HDR.
+### Sample and compare colors
+
+1. **Pin a sample.** Select the eyedropper. Use the arrow beside it to choose one of six sample sizes from 1×1 to 101×101 pixels and select the readings to show. Click the source to pin a sample. In the example, `#1` is a single pixel and `#2` is the average of a 31×31 area.
+2. **Move or copy a sample.** With the eyedropper active, drag a pin, box edge, or number. The sample keeps its number and pairings. Use the copy button on a swatch to copy its readings.
+3. **Compare colors.** Drag **Δ** from the first swatch to the second, or click **Δ** on each in order. The comparison at the bottom of the second card shows the total color difference, ΔE00 for SDR or ΔE_ITP for HDR. The next row shows ΔL (SDR lightness) or ΔI (HDR intensity), ΔH (hue), and ΔC (chroma). Signs indicate the direction from the first sample to the second. The signed angle beside ΔH reads (—) when either color is near neutral.
+
+Use **Analysis Mask** to draw a rectangle or ellipse around the area to analyze. Below the source, the hover readings and mask mean share channel columns and show four decimal places. The hover sample includes only pixels inside the mask. The mask mean covers the whole mask. Pinned samples keep their own sampling areas.
+
+### Inspect scopes and export
+
+- **Waveform and Parade.** Inspect Y′ in SDR, I in HDR, or the individual RGB channels across the image. Add reference lines to check highlights and shadows.
+- **Histogram.** View Y′ or I, RGB, and hue distributions. HDR working spaces also offer Adobe-style views that separate SDR and HDR ranges.
+- **Vectorscope.** View Y′CbCr in either mode, Lab D65 a\*b\* in SDR, or the ITP T–P plane in HDR. The plot shows the working-gamut boundary. Both Lab axes mark −128 and +127.
+- **False Color.** Inspect exposure without changing the data used by the other scopes.
+
+In **Working Space**, choose sRGB / sRGB or Display P3 / sRGB for SDR, or Display P3 / PQ or BT.2020 / PQ for HDR. Set the reference white to 100 or 203 nits and adjust Blur. Type a value from 0.1 to 3 in **Gain** and press Enter to adjust the trace intensity of Waveform, Parade, and Vectorscope only.
+
+Use the arrows beside the save and copy buttons at the top right to choose **Original** or **Analysis**. The analysis image supports HDR and includes visible pinned samples and color comparisons. It omits temporary hover markers.
 
 ## Settings
 
-The examples below show macOS. In **General**, choose whether to launch at login and where to save files. The [Recording](#screen-recording) tab has separate video settings.
+The examples below show macOS. The bottom of Settings also has **Check for Updates**, **Verbose logs (debug)**, and **Open Log Folder**.
 
-<img src="docs/images/settings-general-en-20261218-190515.png" alt="General settings with the language switch, launch at login, and save folder" width="860">
+In **General**, choose whether to launch at login and where to save files. The [Recording](#screen-recording) tab has separate video settings.
+
+<img src="docs/images/settings-general-en-20261223-195946.png" alt="General settings with the language switch, launch at login, and save folder" width="860">
 
 The interface supports Simplified Chinese and English. Until you choose a language, SeriousShot uses Simplified Chinese for Chinese system languages and English for all other languages. Choose **中** or **EN** at the top right of Settings to save your preference. Click the restart message beside the buttons and confirm to restart the app and apply the language.
 
 **Launch at login** is off by default. When enabled, SeriousShot starts in the Windows notification area or macOS menu bar with both shortcuts ready. Opening the app manually shows Settings. Quitting preserves the next-login preference. If Windows has disabled the startup entry, turn SeriousShot on in Windows **Settings → Apps → Startup**. The checkbox refreshes when you return to the app.
 
-In **Screenshot**, set the capture shortcut (`Ctrl+Shift+2` on Windows or `Command+Shift+2` on macOS by default), actions for Enter and double-click, and the output format. PNG offers HDR precision and reference white settings. JPEG has its own quality setting. Windows also offers capture brightness compatibility for Windows 10. These settings take effect immediately.
+In **Screenshot**, set the capture shortcut, actions for Enter and double-click, and the output format. PNG offers HDR precision and reference white settings. JPEG has its own quality setting. Windows also offers capture brightness compatibility for Windows 10. These settings take effect immediately.
 
 <img src="docs/images/settings-screenshot-en-20261220-025324.png" alt="Screenshot shortcut, completion actions, output format, and HDR PNG settings" width="860">
 
-In **Analysis**, set the capture magnifier, default readings, HDR and SDR working spaces, reference white, Blur, and the sample area and readings for the Analyzer eyedropper. The magnifier places Y or Y′ beside the group name, aligns RGB values in three columns, and shows four decimal places.
+In **Analysis**, set the capture magnifier, default readings, HDR and SDR working spaces, reference white, Blur, and the sample area and readings for the Analyzer eyedropper. The magnifier and the Analyzer eyedropper have separate default readings.
 
 <img src="docs/images/settings-analysis-en-20261220-025324.png" alt="Analysis settings for the capture magnifier, working spaces, reference white, and Analyzer eyedropper" width="860">
 
 In **Pinned**, set whether new windows stay on top and their initial short edge. Choose 450 to 800 DIP, with 500 DIP as the default. DIP are logical pixels that follow display scaling. You can still adjust each window after opening it.
 
-<img src="docs/images/settings-pinned-en-20261218-190515.png" alt="Pinned settings with always-on-top and default short edge" width="860">
+<img src="docs/images/settings-pinned-en-20261223-195946.png" alt="Pinned settings with always-on-top and default short edge" width="860">
 
 ## Getting started
 
@@ -144,10 +169,11 @@ On Windows, run these commands from the extracted app folder.
 .\SeriousShot.exe --list-displays
 .\SeriousShot.exe --capture
 $id = Read-Host 'Enter a display ID from --list-displays'
-.\SeriousShot.exe --capture --display $id 100 80 900 680
+.\SeriousShot.exe --capture --display $id
+.\SeriousShot.exe --capture 100 80 900 680
 ```
 
-On macOS, run the executable inside the app bundle.
+On macOS, grant screen recording access in the app before running `--list-displays` or `--capture`. Run the executable inside the app bundle.
 
 ```sh
 /Applications/SeriousShot.app/Contents/MacOS/SeriousShot --help
@@ -155,7 +181,7 @@ On macOS, run the executable inside the app bundle.
 /Applications/SeriousShot.app/Contents/MacOS/SeriousShot --capture
 ```
 
-`--list-displays` prints display IDs, the primary display flag, and desktop coordinates and dimensions in logical points. `--capture` defaults to the primary display. Use `--display ID` to select another display and optionally append `x1 y1 x2 y2` for a rectangle. Coordinates increase to the right and down. A display to the left of or above the primary display can have negative coordinates. The rectangle is clipped to the target display.
+`--list-displays` prints display IDs, the primary display flag, and desktop coordinates and dimensions in logical points. `--capture` defaults to the primary display. Use `--display ID` to select another display and optionally append `x1 y1 x2 y2` for a rectangle. Coordinates increase to the right and down. A display to the left of or above the primary display can have negative coordinates. Only the portion inside the target display is captured. The command fails if the rectangle does not intersect that display.
 
 The output uses the captured physical resolution and the app's saved export settings. A successful capture prints the full file path to standard output and exits with code 0. Invalid usage exits with code 2. Capture failure exits with code 1.
 
@@ -180,7 +206,7 @@ The maintainer observed the following capture results on specific devices.
 
 HDR previews require a compatible display and system configuration. On Windows, color handling differs across Legacy SDR, Auto Color Management (ACM), and HDR. Legacy SDR uses the display's ICC profile for pixel conversion. Unrecognized display modes use the Legacy path. Systems without borderless capture use the bordered capture API.
 
-Some Windows 10 systems can produce captures that are too bright, dark, or washed out. On affected Windows 10 21H2 systems, capture values were approximately twice the expected linear values. The Windows 10 capture brightness compatibility setting is off by default. Enabling both options sets scRGB gain to **0.5** and bypasses SDRWhiteLevel normalization for HDR capture. The tested Windows 11 systems did not need this setting.
+Some Windows 10 systems can produce captures that are too bright, dark, or washed out. On affected Windows 10 21H2 systems, capture values were approximately twice the expected linear values. If this happens, enable **Win 10 brightness fix** in **Settings → Screenshot**. It is off by default. You can adjust scRGB gain (0–3, default 0.5) and choose whether to skip SDRWhiteLevel normalization for HDR capture independently. The tested Windows 11 systems did not need this setting.
 
 ## Development and feedback
 

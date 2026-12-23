@@ -19,11 +19,11 @@
       "mode": 420
     },
     "README.en.md": {
-      "sha256": "4d19168fc9783f0133d03e9bc9727e62e02dad1a1f719b3444eb76cc90cb4ce7",
+      "sha256": "a89aceb3df57198df6b45b3491bbe269cf342dc6be47ae0d76f7d19113696657",
       "mode": 420
     },
     "README.md": {
-      "sha256": "688c5933f5b56d11c1871e9a509b7e89fb7614ab405e9be3401d0ce6da19b526",
+      "sha256": "6240a04bfdd2deb99acc1d6087913a62deeddc71261adc9e3668be085d08b747",
       "mode": 420
     },
     "THIRD_PARTY_NOTICES.md": {
@@ -166,12 +166,32 @@
       "sha256": "5be11bc6893bdf53c665248df71d2d45589fe9c72bb9bde8ec35311614e79eb2",
       "mode": 420
     },
+    "docs/images/analyzer-en-20261223-195946.png": {
+      "sha256": "5d085dafc688f300ef296749ed56ac53a5fd4c1b2d4c473fae2e125382f00057",
+      "mode": 420
+    },
     "docs/images/analyzer-zh-CN-20261220-025314.png": {
       "sha256": "54e8c7e00c006dc027cd6f2d8385a05e32c284c69825c60f25594e5f2b2b52f0",
       "mode": 420
     },
+    "docs/images/analyzer-zh-CN-20261223-195931.png": {
+      "sha256": "b055839e847d165101d98afefd932a41889d7b635a84a990a879cbb88107147c",
+      "mode": 420
+    },
     "docs/images/annotation-toolbar-20261029-150731.png": {
       "sha256": "2fbb718e3acc4ce41ea834294b5ad2af95dd4f3f685848516f3fb9277f0306ea",
+      "mode": 420
+    },
+    "docs/images/annotation-toolbar-20261223-195931.png": {
+      "sha256": "22e2dd256909951bb8435de6c6bce8f3f61197c81be3c3bde56a2944348c44b0",
+      "mode": 420
+    },
+    "docs/images/magnifier-en-20261223-195946.png": {
+      "sha256": "6e629ea6ed03ae91301a64547cbf5d33d17dc5abbd401b4bbb757930cf4c7ba8",
+      "mode": 420
+    },
+    "docs/images/magnifier-zh-CN-20261223-195931.png": {
+      "sha256": "4c3b0f30b1a97af9b2197f3157ed3ffc3e15217298a0b45f89796125e876d432",
       "mode": 420
     },
     "docs/images/settings-analysis-20261031-155505.png": {
@@ -214,8 +234,16 @@
       "sha256": "411a05e00188b5b2a96d7d6a5c9e63a04098dd48390af9e513eeda2eab70c7f1",
       "mode": 420
     },
+    "docs/images/settings-general-en-20261223-195946.png": {
+      "sha256": "cff81a8575f7d14ab82a22727243f5fe674776e7af3768329ba0f635d391ee6d",
+      "mode": 420
+    },
     "docs/images/settings-general-zh-CN-20261218-190510.png": {
       "sha256": "38b8898b4cf0dd131cb05195f141610cd075fc1a128ae188903ba762074edfce",
+      "mode": 420
+    },
+    "docs/images/settings-general-zh-CN-20261223-195931.png": {
+      "sha256": "cb3d986b2cd4b6d7066b99c70c04522946dd84674a079e9c2efbc9ee33dc50bb",
       "mode": 420
     },
     "docs/images/settings-pinned-20261031-155505.png": {
@@ -230,16 +258,32 @@
       "sha256": "737cda74cbc956eb18e08ca17ebb7538b8473b3b1d35a769159be247f9e2122c",
       "mode": 420
     },
+    "docs/images/settings-pinned-en-20261223-195946.png": {
+      "sha256": "8f1980fc7191e9407b40645c24ae75ec682476e4a1a45d354026eda126565041",
+      "mode": 420
+    },
     "docs/images/settings-pinned-zh-CN-20261218-190510.png": {
       "sha256": "a88939acbe52283ec048b01c865c91804870de975790bc8e0f701d9e43ab5418",
+      "mode": 420
+    },
+    "docs/images/settings-pinned-zh-CN-20261223-195931.png": {
+      "sha256": "98e3d1c4107f06c9ce13abbcbe89599215c9711ed5564b27897dd5c9b7f5878d",
       "mode": 420
     },
     "docs/images/settings-recording-en-20261218-190515.png": {
       "sha256": "d5793c8481052b61e48c9b4295e5fcad093fb1816e81ec1bb76ec960100f5e5c",
       "mode": 420
     },
+    "docs/images/settings-recording-en-20261223-195946.png": {
+      "sha256": "240054d5743698abbc8b89c5c3cd83ff5cf85cb3a97107a8449afaff114e091d",
+      "mode": 420
+    },
     "docs/images/settings-recording-zh-CN-20261218-190510.png": {
       "sha256": "39852a5bcc33a65db5d884b81ed388dc7c5260a1fa051c50b8529be86beab9bc",
+      "mode": 420
+    },
+    "docs/images/settings-recording-zh-CN-20261223-195931.png": {
+      "sha256": "daab38facdd23cb8ae584c06e4ebc46f927a857a9f289fb9648b801dc2fbfee4",
       "mode": 420
     },
     "docs/images/settings-screenshot-en-20261218-190515.png": {
