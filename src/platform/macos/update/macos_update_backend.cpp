@@ -1,4 +1,5 @@
 #include "platform/qt/update/native_update_backend.hpp"
+#include "platform/qt/update/macos_update_identity.hpp"
 #include "platform/qt/update/update_package.hpp"
 #include <QCoreApplication>
 #include <QDir>
@@ -97,6 +98,11 @@ static QJsonValue plist_value(QXmlStreamReader &xml) {
   return {};
 }
 static Result<QString, Error> current_mount(const QString &image) {
+  const auto canonical = QFileInfo(image).canonicalFilePath();
+  // Missing files both resolve to an empty string. Never match an unrelated
+  // detached or deleted image by comparing two empty paths.
+  if (canonical.isEmpty())
+    return Result<QString, Error>::success({});
   const auto info = run("/usr/bin/hdiutil", {"info", "-plist"});
   if (!info)
     return Result<QString, Error>::failure(info.error());
@@ -114,8 +120,7 @@ static Result<QString, Error> current_mount(const QString &image) {
     return Result<QString, Error>::failure(failure("mount_info_parse"));
   for (const auto &value : object["images"].toArray()) {
     const auto entry = value.toObject();
-    if (QFileInfo(entry["image-path"].toString()).canonicalFilePath() !=
-        QFileInfo(image).canonicalFilePath())
+    if (QFileInfo(entry["image-path"].toString()).canonicalFilePath() != canonical)
       continue;
     for (const auto &entity : entry["system-entities"].toArray()) {
       const auto mount = entity.toObject()["mount-point"].toString();
@@ -125,7 +130,29 @@ static Result<QString, Error> current_mount(const QString &image) {
   }
   return Result<QString, Error>::success({});
 }
-Result<bool, Error> verify_macos_update_bundle(const QString &mount, const Candidate &c) {
+static bool signed_by_developer(const QString &app) {
+  // Apple Developer ID Application, not a development or ad-hoc identity.
+  const auto requirement = QStringLiteral(
+      "=anchor apple generic and identifier \"%1\" and "
+      "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "
+      "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and "
+      "certificate leaf[subject.OU] = \"74FTHN4Q8D\"")
+      .arg(QString::fromLatin1(macos_update_bundle_id));
+  return bool(run("/usr/bin/codesign", {"--verify", "--deep", "--strict", "-R", requirement, app}));
+}
+static bool matches_host(const QString &app, const Identity &identity) {
+  if (app.isEmpty() || app.toStdString() != identity.install || !signed_by_developer(app))
+    return false;
+  const auto info = run("/usr/bin/plutil", {"-convert", "json", "-o", "-", app + "/Contents/Info.plist"});
+  if (!info)
+    return false;
+  const auto plist = QJsonDocument::fromJson(info.value()).object();
+  const auto version = QString::fromStdString(identity.version.text());
+  return plist["CFBundleIdentifier"] == macos_update_bundle_id &&
+         plist["CFBundleVersion"] == version && plist["CFBundleShortVersionString"] == version;
+}
+static Result<bool, Error> verify_bundle(const QString &mount, const Candidate &c,
+                                          bool automatic) {
   using R = Result<bool, Error>;
   const auto app = mount + "/SeriousShot.app";
   for (const auto &file :
@@ -139,7 +166,7 @@ Result<bool, Error> verify_macos_update_bundle(const QString &mount, const Candi
     return R::failure(manifest.error());
   const auto &package = manifest.value();
   if (package.raw["app_name"] != "SeriousShot.app" ||
-      package.raw["bundle_id"] != "dev.hdrshot.desktop" ||
+      package.raw["bundle_id"] != macos_update_bundle_id ||
       package.entrypoint != "Contents/MacOS/SeriousShot")
     return R::failure(failure("mac_manifest_identity"));
   auto files = verify_tree(app, package);
@@ -176,8 +203,9 @@ Result<bool, Error> verify_macos_update_bundle(const QString &mount, const Candi
   if (!info)
     return R::failure(failure("mac_bundle_info"));
   const auto plist = QJsonDocument::fromJson(info.value()).object();
-  if (plist["CFBundleIdentifier"] != "dev.hdrshot.desktop" ||
+  if (plist["CFBundleIdentifier"] != macos_update_bundle_id ||
       plist["CFBundleShortVersionString"].toString().toStdString() != c.version.text() ||
+      (automatic && plist["CFBundleVersion"].toString().toStdString() != c.version.text()) ||
       plist["CFBundleExecutable"] != "SeriousShot")
     return R::failure(failure("mac_bundle_identity"));
   QFile executable(app + "/" + package.entrypoint);
@@ -251,10 +279,14 @@ Result<bool, Error> verify_macos_update_bundle(const QString &mount, const Candi
   }
   if (!macos || pos != commands.size())
     return R::failure(failure("mac_macho_platform"));
-  const auto signed_ok = run("/usr/bin/codesign", {"--verify", "--deep", "--strict", app});
+  const bool signed_ok = automatic ? signed_by_developer(app)
+                                   : bool(run("/usr/bin/codesign", {"--verify", "--deep", "--strict", app}));
   if (!signed_ok)
     return R::failure(failure("mac_bundle_signature"));
   return R::success(true);
+}
+Result<bool, Error> verify_macos_update_bundle(const QString &mount, const Candidate &c) {
+  return verify_bundle(mount, c, false);
 }
 class MacInstaller final : public NativeInstaller {
 public:
@@ -265,7 +297,59 @@ public:
   }
   bool manual() const override {
     return true;
-  } // Ad-hoc/Gatekeeper POC gate is intentionally closed.
+  }
+  Result<bool, Error> verify_host(const Identity &identity) const override {
+    // The bundle at the running process's original path may already have
+    // been replaced. Never authorize a downgrade over that newer copy.
+    if (!matches_host(install_identity(), identity))
+      return Result<bool, Error>::failure(translated_failure(
+          "当前应用的安装位置、版本或签名无法验证。请重新启动后重试，或手动下载安装。",
+          //% "Could not verify this app’s location, version or signature. Relaunch and try again or download manually."
+          QT_TRID_NOOP("update.detail.mac.host_identity")));
+    return Result<bool, Error>::success(true);
+  }
+  Result<bool, Error> preflight(Slot &slot, const Candidate &candidate) override {
+    using R = Result<bool, Error>;
+    if (!slot.lock || slot.record["owner"] != slot.owner || slot.record["channel"] != slot.channel ||
+        slot.owner.isEmpty() || slot.owner != install_identity())
+      return R::failure(failure("mac_invalid_slot"));
+    if (slot.record["phase"] == "manual_pending") {
+      auto detached = cancel_manual(slot);
+      if (!detached)
+        return detached;
+    }
+    if (slot.record["phase"] != "ready" || slot.record["suffix"] != ".dmg")
+      return R::failure(failure("mac_invalid_slot"));
+    const auto attached = current_mount(slot.payload());
+    if (!attached)
+      return R::failure(attached.error());
+    if (!attached.value().isEmpty())
+      return R::failure(translated_failure(
+          "安装包已被打开，请先推出该磁盘映像，再重试。",
+          //% "The installer is already open. Eject its disk image and try again."
+          QT_TRID_NOOP("update.detail.mac.eject_first")));
+
+    // Persist ownership before attach so a crash can use the existing recovery
+    // path. Never open Finder or detach a path read from an untrusted receipt.
+    slot.record["phase"] = "manual_pending";
+    slot.record["mount"] = "";
+    auto saved = slot.save();
+    if (!saved)
+      return saved;
+    const auto image = run("/usr/bin/hdiutil", {"attach", "-readonly", "-nobrowse",
+                                                  "-noautoopen", "-plist", slot.payload()});
+    const auto mount = image ? mount_from_plist(image.value()) : QString{};
+    auto result = !image ? R::failure(image.error())
+                         : mount.isEmpty() ? R::failure(failure("mac_mount_unknown"))
+                                           : verify_bundle(mount, candidate, true);
+    auto detached = cancel_manual(slot);
+    if (!result && !detached) {
+      auto error = result.error();
+      error.safe_context["cleanup_error"] = detached.error().safe_context.at("reason");
+      return R::failure(std::move(error));
+    }
+    return result ? detached : result;
+  }
   Result<bool, Error> install(Slot &slot, const Candidate &candidate, const QByteArray &,
                               std::function<bool()> quit) override {
     if (slot.record["phase"] == "manual_pending") {

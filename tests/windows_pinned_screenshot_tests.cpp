@@ -7,6 +7,7 @@
 #include "adapters/shared/libultrahdr_encoder.hpp"
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "application/clean_content_cache.hpp"
+#include "pinned_composite_contract.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/pinned_screenshot_preview.hpp"
 #include "test_support.hpp"
@@ -164,6 +165,16 @@ void single_readback_per_operation() {
   }
   HDRSHOT_CHECK(once);
 }
+void pinned_desktop_analysis() {
+  auto backend = make_windows_analysis_backend();
+  HDRSHOT_CHECK(backend.has_value());
+  WindowsLinearP3RangeProbe range;
+  test::check_pinned_composite([](const ExportSnapshot& shot) {
+    auto pin = prepare_windows_pinned_screenshot(shot);
+    HDRSHOT_CHECK(pin.has_value());
+    return std::move(pin.value().image);
+  }, *backend.value().port, &range);
+}
 void native_content() {
   for(bool hdr:{false,true}) {
     auto snapshot=fixture(hdr);
@@ -203,6 +214,10 @@ void native_content() {
     HDRSHOT_CHECK(png.size()>24 && png[19]==240 && png[23]==144);
     PinnedScreenshotWindow window(data.image.input,{});window.resize(400,400);
     auto attached=data.attach_window(window); if(!attached) for(const auto &[key,value]:attached.error().safe_context) std::cerr<<key<<"="<<value<<" "; HDRSHOT_CHECK(attached.has_value());
+    BOOL animations = TRUE;
+    const bool reduced = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations;
+    HDRSHOT_CHECK(window.reduced_motion && window.reduced_motion() == reduced);
+    HDRSHOT_CHECK(window.findChildren<QObject *>("windowsPinnedGestures").size() == 1);
     auto native=make_windows_pinned_window_port();
     window.topmost_changed=[&](bool top){native->set_always_on_top(window,top);};
     window.front_requested=[&]{native->bring_forward(window);};
@@ -776,6 +791,7 @@ int main(int argc,char **argv) {
   if(argc>1 && std::string_view(argv[1])=="--roi-readback")
     return hdrshot::test::run({{"readback per operation",single_readback_per_operation}});
   return hdrshot::test::run({{"Windows pinned content and HWND",native_content},
+                            {"Windows cross-display pin to independent D3D analysis",pinned_desktop_analysis},
                             {"readback per operation",single_readback_per_operation},
                             {"thumbnail invalid client and recovery",thumbnail_skips_invalid_client_and_recovers},
                             {"Windows decoration collapse and native preview",decoration_and_preview}});

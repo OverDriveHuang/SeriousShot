@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <array>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -24,12 +25,19 @@ struct ObjectPreview {
 };
 using AnnotationPreviewRequest = std::variant<ObjectPreview, BrushPreview>;
 
+struct AnnotationOwnedSpan;
+
 struct AnnotationRenderPlan {
   DocumentRevision source_document_revision{};
   PixelSize output_size_px{};
   std::vector<AnnotationCoverageLayer> ordered_layers;
   PixelRect source_selection_rect_px{};
   AnnotationScale scale;
+  // Only for a desktop preview where several output pixels share one
+  // display pixel. Colors have already been layered, but the frozen source
+  // has not been applied. Display-local coordinates survive ROI rebases.
+  // Mutually exclusive with ordered_layers.
+  std::shared_ptr<const std::vector<AnnotationOwnedSpan>> preview_owned;
 
   AnnotationRenderPlan(DocumentRevision revision, PixelSize output,
                        std::vector<AnnotationCoverageLayer> layers,
@@ -37,11 +45,12 @@ struct AnnotationRenderPlan {
       : source_document_revision(revision), output_size_px(output),
         ordered_layers(std::move(layers)), source_selection_rect_px(selection),
         scale(scale) {}
+  [[nodiscard]] bool same_coverage(const AnnotationRenderPlan&) const;
   friend bool operator==(const AnnotationRenderPlan &a,
                          const AnnotationRenderPlan &b) {
     return a.source_document_revision == b.source_document_revision &&
            a.output_size_px == b.output_size_px &&
-           a.ordered_layers == b.ordered_layers &&
+           a.same_coverage(b) &&
            a.source_selection_rect_px == b.source_selection_rect_px &&
            a.scale == b.scale;
   }
@@ -80,8 +89,36 @@ struct AnnotationOwnedSpan {
   LinearSampleRef native_samples{};
   std::size_t native_sample_offset{};
 
+  // Reduced preview edges only. Unmarked positions keep signed source RGB.
+  // Keep this fraction separate from the residual source weight, which also
+  // includes partially covered positions and is consumed by clean composition.
+  std::vector<float> preview_unmarked_weights{};
+
+  [[nodiscard]] bool valid_preview_weights() const {
+    if (preview_unmarked_weights.empty()) return true;
+    const auto count = std::size_t(length);
+    if (preview_unmarked_weights.size() != count ||
+        (native_samples ? !clean_composited || !edge_samples.empty() : edge_samples.size() != count))
+      return false;
+    for (std::size_t i = 0; i < preview_unmarked_weights.size(); ++i) {
+      const float weight = preview_unmarked_weights[i];
+      if (!std::isfinite(weight) || weight < 0.F || weight >= 1.F ||
+          (!clean_composited && weight > edge_samples[i][3])) return false;
+    }
+    return true;
+  }
+
   friend bool operator==(const AnnotationOwnedSpan&, const AnnotationOwnedSpan&) = default;
 };
+
+// The same linear source-over operation is used at each output position
+// before either export or reduction to a lower-density display.
+inline void apply_annotation_coverage(std::array<float, 4>& sample,
+                                      const std::array<float, 3>& ink, float alpha) {
+  const auto remaining = 1.F - alpha;
+  for (std::size_t c = 0; c < 3; ++c) sample[c] = alpha * ink[c] + remaining * sample[c];
+  sample[3] *= remaining;
+}
 
 // Resolves layer ordering into mutually exclusive pixel spans.
 // Every output pixel belongs to exactly one source-visible or annotation-owned
@@ -92,6 +129,9 @@ struct AnnotationPixelPlan {
   PixelSize output_size_px{};
   std::vector<SourceVisibleSpan> source_visible_spans;
   std::vector<AnnotationOwnedSpan> annotation_owned_spans;
+
+  // Use after projecting sorted, disjoint owned spans into this ROI.
+  void fill_source_gaps();
 
   friend bool operator==(const AnnotationPixelPlan&, const AnnotationPixelPlan&) = default;
 };

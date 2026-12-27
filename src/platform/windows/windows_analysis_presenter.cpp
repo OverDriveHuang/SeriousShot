@@ -1,9 +1,11 @@
 #include "platform/windows/windows_analysis_backend.hpp"
+#include "platform/cpu/cpu_analysis_port.hpp"
 #include "platform/windows/windows_analysis_shader_math.hpp"
 #include "platform/windows/windows_capture.hpp"
 #include "platform/windows/windows_d3d.hpp"
 #include "platform/windows/windows_display_transform.hpp"
 #include "platform/windows/windows_display_state.hpp"
+#include "platform/windows/windows_frame_feedback.hpp"
 #include "ports/diagnostics_port.hpp"
 #include <algorithm>
 #include <array>
@@ -159,17 +161,31 @@ public:
 
   Result<bool, Error> draw(const Input &input, const SourceView &view,
                            HWND hwnd, const WindowsDisplayStateRef &display = {},
-                           const std::function<bool()> &current = {}) {
+                           const std::function<bool()> &current = {},
+                           LinearSourceRef tiled_owner = {}) {
     using Out = Result<bool, Error>;
     if (!input.source || !valid_source_view(view))
       return Out::failure(presentation_error("invalid_source_view"));
     const auto size = input.source->size_px();
-    if (size.width <= 0 || size.height <= 0 || size.width > 16384 ||
-        size.height > 16384)
+    if (size.width <= 0 || size.height <= 0)
       return Out::failure(presentation_error("invalid_source_size"));
     if (hwnd && !IsWindow(hwnd))
       return Out::failure(presentation_error("surface_unavailable"));
     try {
+      if (needs_tiled_analysis(size)) {
+        // Sample the visible image without creating a desktop-sized texture.
+        // The view is already filtered and masked. Keep operation marks and
+        // monitor-specific color conversion in the existing presentation pass.
+        if (current && !current()) return Out::success(false);
+        auto viewport = render_tiled_viewport(input, view);
+        if (!viewport) return Out::failure(viewport.error());
+        if (!viewport.value().input.source ||
+            viewport.value().input.source->size_px() != view.target_size ||
+            needs_tiled_analysis(view.target_size))
+          return Out::failure(presentation_error("invalid_tiled_viewport"));
+        if (current && !current()) return Out::success(false);
+        return draw(viewport.value().input, viewport.value().view, hwnd, display, current, input.source);
+      }
       Constants c;
       c.sw = UINT(size.width);
       c.sh = UINT(size.height);
@@ -198,11 +214,14 @@ public:
           return Out::failure(pixels.error());
         if (pixels.value().size() != std::size_t(size.width) * size.height * 4)
           return Out::failure(presentation_error("invalid_source_length"));
-        source_ = texture(size, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                          D3D11_BIND_SHADER_RESOURCE, pixels.value().data(),
-                          UINT(size.width) * 16);
-        source_view_ = gpu_.srv(source_);
+        auto source = texture(size, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                              D3D11_BIND_SHADER_RESOURCE, pixels.value().data(),
+                              UINT(size.width) * 16);
+        auto srv = gpu_.srv(source);
+        source_ = std::move(source);
+        source_view_ = std::move(srv);
         source_owner_ = input.source;
+        tiled_owner_ = std::move(tiled_owner);
         work_settings_.reset();
         work_ = nullptr;
         work_view_ = nullptr;
@@ -216,14 +235,14 @@ public:
           return Out::failure(presentation_error("invalid_blur_radius"));
         std::copy(weights.begin(), weights.end(), c.weights.begin());
         c.radius = UINT(weights.size() / 2);
-        if (!work_ || changed) {
+        if (!work_ || !work_view_ || changed) {
           work_ =
               texture(size, DXGI_FORMAT_R32G32B32A32_FLOAT,
                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
           work_view_ = gpu_.srv(work_);
         }
         if (c.radius) {
-          if (!horizontal_ || changed) {
+          if (!horizontal_ || !horizontal_view_ || changed) {
             horizontal_ = texture(size, DXGI_FORMAT_R32G32B32A32_FLOAT,
                                   D3D11_BIND_SHADER_RESOURCE |
                                       D3D11_BIND_UNORDERED_ACCESS);
@@ -236,16 +255,21 @@ public:
         work_settings_ = view.settings;
       }
       if (marks_owner_ != view.operation_overlay) {
-        marks_ = nullptr;
-        marks_view_ = nullptr;
-        marks_owner_ = view.operation_overlay;
-        if (marks_owner_) {
-          marks_ = texture(view.target_size, DXGI_FORMAT_R8G8B8A8_UNORM,
-                           D3D11_BIND_SHADER_RESOURCE,
-                           marks_owner_->rgba.data(), c.tw * 4);
-          marks_upload_bytes_ += marks_owner_->rgba.size();
-          marks_view_ = gpu_.srv(marks_);
+        // A failed texture/view creation must leave the old cache valid.
+        // Qt may retry with exactly the same overlay pointer.
+        if (view.operation_overlay) {
+          auto marks = texture(view.target_size, DXGI_FORMAT_R8G8B8A8_UNORM,
+                               D3D11_BIND_SHADER_RESOURCE,
+                               view.operation_overlay->rgba.data(), c.tw * 4);
+          auto srv = gpu_.srv(marks);
+          marks_ = std::move(marks);
+          marks_view_ = std::move(srv);
+          marks_upload_bytes_ += view.operation_overlay->rgba.size();
+        } else {
+          marks_ = nullptr;
+          marks_view_ = nullptr;
         }
+        marks_owner_ = view.operation_overlay;
       }
       prepare_target(view.target_size, hwnd);
       c.output_scrgb = hwnd ? 1.0F : 0.0F;
@@ -406,7 +430,7 @@ private:
     gpu_.context->CSSetShaderResources(0, 2, empty);
   }
   void prepare_target(PixelSize size, HWND hwnd) {
-    if (size == target_size_ && hwnd == hwnd_ && output_)
+    if (size == target_size_ && hwnd == hwnd_ && output_ && target_)
       return;
     target_ = nullptr;
     output_ = nullptr;
@@ -488,6 +512,9 @@ private:
     target_size_ = size;
     hwnd_ = hwnd;
   }
+  // The renderer can outlive its widget. The viewport cache belongs to
+  // the originating tiled input, including its working-set reservation.
+  LinearSourceRef tiled_owner_;
   WindowsD3DDevice gpu_;
   LinearSourceRef source_owner_;
   std::shared_ptr<const UiImage> marks_owner_;
@@ -520,6 +547,7 @@ struct Delivery {
     std::uint64_t display_generation{};
     std::uint64_t binding_generation{};
     WindowsDisplayStateRef display;
+    std::uint64_t feedback_id{};
   };
   std::mutex mutex;
   std::condition_variable ready;
@@ -529,6 +557,8 @@ struct Delivery {
   std::optional<Frame> pending;
   WindowsAnalysisPresentationStatus status;
   std::function<void(Error)> error;
+  WindowsFrameFeedback feedback;
+  WindowsFrameCallback frame_callback;
   bool bound{};
   std::uintptr_t surface{}, monitor{};
   std::uint64_t binding_generation{};
@@ -616,6 +646,7 @@ public:
           result = Result<bool, Error>::failure(
               presentation_error("allocation_or_worker_failure"));
         }
+        bool notify_frame = false;
         {
           std::lock_guard lock(state->mutex);
           state->status.worker_active = false;
@@ -636,17 +667,23 @@ public:
           } else {
             ++state->status.failed;
           }
+          if (!superseded)
+            notify_frame = state->feedback.finish(frame.feedback_id, bool(result)) &&
+                           bool(state->frame_callback);
         }
-        if (!result && !superseded) {
+        if (notify_frame || (!result && !superseded)) {
           std::lock_guard delivery_lock(state->callback_mutex);
           std::function<void(Error)> callback;
+          WindowsFrameCallback frame_callback;
           {
             std::lock_guard lock(state->mutex);
-            if (!state->stopping)
-              callback = state->error;
+            if (state->stopping) return;
+            if (!result) callback = state->error;
+            if (notify_frame) frame_callback = state->frame_callback;
           }
-          if (callback)
-            callback(result.error());
+          if (frame_callback)
+            frame_callback(frame.feedback_id, result ? std::nullopt : std::optional{result.error()});
+          if (callback) callback(result.error());
         }
       }
     }).detach();
@@ -658,15 +695,19 @@ public:
       state_->stopping = true;
       state_->pending.reset();
       state_->error = {};
+      state_->frame_callback = {};
       state_->status.pending = false;
     }
     state_->ready.notify_one();
   }
   Result<bool, Error> present(const Input &input, const SourceView &view,
                               std::uintptr_t native_surface) override {
-    if (!native_surface || !input.source || !valid_source_view(view))
+    if (!native_surface || !input.source || !valid_source_view(view)) {
+      std::lock_guard lock(state_->mutex);
+      state_->feedback.rejected();
       return Result<bool, Error>::failure(
           presentation_error("invalid_source_view_or_surface"));
+    }
     {
       std::lock_guard lock(state_->mutex);
       if (state_->stopping)
@@ -684,6 +725,7 @@ public:
           input, view, reinterpret_cast<HWND>(native_surface), generation,
           state_->status.display_generation, state_->binding_generation,
           state_->display};
+      state_->pending->feedback_id = state_->feedback.begin();
       state_->status.pending = true;
     }
     state_->ready.notify_one();
@@ -714,10 +756,25 @@ void set_windows_analysis_presenter_error_callback(
     native->state_->error = std::move(callback);
   }
 }
+void set_windows_frame_callback(AnalysisPresenterPort &presenter, WindowsFrameCallback callback) {
+  if (auto *native = dynamic_cast<Presenter *>(&presenter)) {
+    std::lock_guard delivery_lock(native->state_->callback_mutex);
+    std::lock_guard lock(native->state_->mutex);
+    native->state_->feedback.invalidate();
+    native->state_->frame_callback = std::move(callback);
+  }
+}
+bool acknowledge_windows_frame(AnalysisPresenterPort &presenter, std::uint64_t frame, bool success) {
+  auto *native = dynamic_cast<Presenter *>(&presenter);
+  if (!native) return false;
+  std::lock_guard lock(native->state_->mutex);
+  return !native->state_->stopping && native->state_->feedback.accept(frame, success);
+}
 void invalidate_windows_analysis_display(AnalysisPresenterPort &presenter) {
   if (auto *native = dynamic_cast<Presenter *>(&presenter)) {
     std::lock_guard lock(native->state_->mutex);
     ++native->state_->status.display_generation;
+    native->state_->feedback.invalidate();
   }
 }
 void set_windows_analysis_display_target(AnalysisPresenterPort &presenter,
@@ -736,6 +793,7 @@ void set_windows_analysis_display_target(AnalysisPresenterPort &presenter,
     state.binding_generation = binding_generation;
     state.display = std::move(display);
     ++state.status.display_generation;
+    state.feedback.invalidate();
     if (state.pending) { state.pending.reset(); ++state.status.dropped; }
     state.status.pending = false;
   }

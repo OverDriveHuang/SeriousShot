@@ -22,6 +22,7 @@ struct Candidate {
   std::uint64_t asset_size{}, release_id{}, asset_id{};
   bool draft{}, prerelease{};
   int installer_protocol{1};
+  std::string sparkle_ed_signature{}, sparkle_feed_signature{};
   bool operator==(const Candidate &) const = default;
   std::string key() const;
 };
@@ -69,6 +70,7 @@ struct View {
   DetailKind detail_kind{DetailKind::literal};
   std::optional<Error> detail_error;
   std::size_t manual_open_count{};
+  bool installation_pending{};
 };
 class Schedule {
 public:

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <variant>
 
 namespace hdrshot {
 
@@ -16,12 +17,22 @@ enum class FocusContext : std::uint8_t {
   modal_control,
 };
 
-enum class Key : std::uint8_t { escape, enter, s, z, y, unknown };
+enum class Key : std::uint8_t {
+  unknown, escape, enter, a = 'A', r = 'R', s = 'S', y = 'Y', z = 'Z',
+  digit_1 = '1', digit_2, digit_3, digit_4, digit_5, digit_6
+};
+
+enum class EditorTool : std::uint8_t {
+  select, rectangle, ellipse, line, arrow, text, brush
+};
+enum class HistoryDirection : std::uint8_t { older, back };
+using EditorShortcut = std::variant<EditorTool, HistoryDirection>;
 
 struct KeyModifiers {
   bool primary{};
   bool alternate{};
   bool shift{};
+  bool other{};
 
   friend bool operator==(const KeyModifiers&, const KeyModifiers&) = default;
 };
@@ -30,6 +41,7 @@ struct KeyEvent {
   FocusContext focus{FocusContext::overlay};
   Key key{Key::unknown};
   KeyModifiers modifiers{};
+  bool auto_repeat{};
 };
 
 enum class PointerTarget : std::uint8_t { image_region, text_editor, button, menu, other };
@@ -55,6 +67,9 @@ enum class UiCommand : std::uint8_t {
 
 class InputMapper {
  public:
+  [[nodiscard]] static std::optional<EditorShortcut> editor_shortcut(
+      const KeyEvent& event);
+  [[nodiscard]] static Key tool_key(EditorTool tool);
   [[nodiscard]] static std::optional<UiCommand> map(
       const KeyEvent& event,
       CompletionBindings bindings = {});

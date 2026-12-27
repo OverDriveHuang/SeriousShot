@@ -11,7 +11,7 @@ namespace hdrshot::update {
 // One application-owned native window. Closing presentation never owns/cancels work.
 class UpdateWindow final : public QWidget {
 public:
-  explicit UpdateWindow(QWidget *parent = nullptr);
+  explicit UpdateWindow(QWidget *parent = nullptr, bool restart_after_install = false);
   void set_view(const View &);
   void present(QtWindowActivationPort *activation = nullptr);
   void set_release_page_opener(std::function<bool(const QUrl &)> opener);
@@ -24,6 +24,7 @@ protected:
 private:
   void adjust_text_heights();
   View view_;
+  bool restart_after_install_{};
   QLabel *heading_{};
   QLabel *status_{};
   QLabel *detail_{};

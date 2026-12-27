@@ -1,7 +1,20 @@
 #include "application/input_mapper.hpp"
 
+#include <array>
+#include <utility>
+
 namespace hdrshot {
 namespace {
+
+constexpr std::array tool_bindings{
+    std::pair{EditorTool::select, Key::a},
+    std::pair{EditorTool::rectangle, Key::digit_1},
+    std::pair{EditorTool::ellipse, Key::digit_2},
+    std::pair{EditorTool::line, Key::digit_3},
+    std::pair{EditorTool::arrow, Key::digit_4},
+    std::pair{EditorTool::text, Key::digit_5},
+    std::pair{EditorTool::brush, Key::digit_6},
+};
 
 [[nodiscard]] bool blocks_fixed_overlay_input(const FocusContext focus) {
   switch (focus) {
@@ -18,7 +31,7 @@ namespace {
 }
 
 [[nodiscard]] bool no_modifiers(const KeyModifiers modifiers) {
-  return !modifiers.primary && !modifiers.alternate && !modifiers.shift;
+  return modifiers == KeyModifiers{};
 }
 
 [[nodiscard]] UiCommand completion_command(const CompletionAction action) {
@@ -34,6 +47,23 @@ namespace {
 }
 
 }  // namespace
+
+Key InputMapper::tool_key(const EditorTool tool) {
+  for (const auto& [candidate, key] : tool_bindings)
+    if (candidate == tool) return key;
+  return Key::unknown;
+}
+
+std::optional<EditorShortcut> InputMapper::editor_shortcut(const KeyEvent& event) {
+  if (event.auto_repeat || blocks_fixed_overlay_input(event.focus)) return std::nullopt;
+  if (event.key == Key::r && event.modifiers == KeyModifiers{false, false, true})
+    return HistoryDirection::back;
+  if (!no_modifiers(event.modifiers)) return std::nullopt;
+  if (event.key == Key::r) return HistoryDirection::older;
+  for (const auto& [tool, key] : tool_bindings)
+    if (event.key == key) return tool;
+  return std::nullopt;
+}
 
 std::optional<UiCommand> InputMapper::map(
     const KeyEvent& event,

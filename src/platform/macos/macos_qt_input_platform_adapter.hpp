@@ -13,6 +13,7 @@ class MacQtInputPlatformAdapter final : public QtInputPlatformAdapter {
   [[nodiscard]] std::optional<QKeySequence> normalize_global_hotkey_event(
       const QKeyEvent&) const override;
   [[nodiscard]] QString fixed_shortcut_label(UiCommand command) const override;
+  [[nodiscard]] QString enter_label() const override { return QStringLiteral("Return"); }
   [[nodiscard]] std::optional<UiCommand> fixed_overlay_command(
       const QKeyEvent& event,
       FocusContext focus,

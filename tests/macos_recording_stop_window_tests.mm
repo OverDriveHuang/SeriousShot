@@ -67,8 +67,18 @@ void pointer_only_stop_is_a_nonactivating_native_panel() {
 
       // An embedded QWidget can retain the requested coordinates when the
       // AppKit carrier has a different actual screen frame.
-      [native setFrame:NSOffsetRect(native_frame, 125, 85) display:NO];
+      // Keep this particular perturbation on the same screen. Moving up from
+      // the first row can cross into the display above and synchronously
+      // update Qt's geometry, removing the stale-geometry precondition.
+      [native setFrame:NSOffsetRect(native_frame, 125, -85) display:NO];
       HDRSHOT_CHECK(stop.geometry() == frame && !NSEqualRects(native.frame, native_frame));
+      activation.set_overlay_geometry(stop, frame);
+      HDRSHOT_CHECK(!native.visible && stop.geometry() == frame && NSEqualRects(native.frame, native_frame));
+
+      // Also exercise the upward offset, even if it changes the backing
+      // display. Both coordinates must be restored in either case.
+      [native setFrame:NSOffsetRect(native_frame, 125, 85) display:NO];
+      HDRSHOT_CHECK(!NSEqualRects(native.frame, native_frame));
       activation.set_overlay_geometry(stop, frame);
       HDRSHOT_CHECK(!native.visible && stop.geometry() == frame && NSEqualRects(native.frame, native_frame));
     }

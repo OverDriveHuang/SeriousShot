@@ -1858,7 +1858,18 @@ void SettingsWindow::show_status(const QString& text, const bool error) {
 
 namespace hdrshot {
 void SettingsWindow::set_update_opener(std::function<void()> open){update_opener_=std::move(open);update_entry_->setEnabled(bool(update_opener_));}
-void SettingsWindow::set_update_view(const update::View& view,bool){
+void SettingsWindow::set_update_view(const update::View& view, bool manual) {
+  if (!manual && view.candidate && view.candidate->platform == "macos" &&
+      (view.phase == update::Phase::preparing || view.phase == update::Phase::installing)) {
+    if (view.installation_pending) {
+      update_entry_->setText(/*% "Update pending…" */ qtTrId("settings.update.pending"));
+      return;
+    }
+    update_entry_->setText(view.phase == update::Phase::preparing
+        ? /*% "Preparing update…" */ qtTrId("settings.update.preparing")
+        : /*% "Restarting…" */ qtTrId("settings.update.restarting"));
+    return;
+  }
   update_entry_->setText(view.candidate?
       //% "Update %1 available"
       qtTrId("settings.update.available").arg(QString::fromStdString(view.candidate->version.text())):

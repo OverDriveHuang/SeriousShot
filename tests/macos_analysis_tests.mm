@@ -4,6 +4,7 @@
 #include "platform/macos/macos_analysis_backend.hpp"
 #include "platform/macos/macos_gpu_source.hpp"
 #include "test_support.hpp"
+#include "tiled_analysis_contract.hpp"
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <chrono>
@@ -877,7 +878,13 @@ int main(int argc, char **argv) {
                                                         "--benchmark-detail");
                                   }}});
     return hdrshot::test::run(
-        {{"native Source/report HDR float POC", source_and_report_float_poc},
+        {{"T92 tiled statistics, native viewport and report", [] {
+            auto native = backend();
+            auto report = hdrshot::test::check_tiled_analysis(*native.port);
+            HDRSHOT_CHECK(macos_source_texture(report) != nil);
+            hdrshot::test::check_tiled_viewport(macos_analysis_render_offscreen);
+          }},
+         {"native Source/report HDR float POC", source_and_report_float_poc},
          {"report geometry and invalid requests",
           report_geometry_and_failure_boundaries},
          {"independent window source/cache release", window_resource_lifetimes},

@@ -76,6 +76,34 @@ void linear_mask_and_extended_values() {
   HDRSHOT_CHECK_NEAR(at(1,1),0.35,0.002);
   HDRSHOT_CHECK_NEAR(at(4,1),-0.125,0.001);
 }
+void signed_partial_preview_readback() {
+  auto p=presenter();
+  auto r=request();
+  auto frame=std::make_shared<FrozenDesktop>(*r.model.frozen_desktop);
+  auto& samples=frame->canonical_segments.front().rgba_half;
+  for(std::size_t x=2;x<6;++x) for(std::size_t c=0;c<3;++c)
+    samples[(8+x)*4+c]=ExtendedP3Mapper::encode_binary16(-.125F);
+  r.model.frozen_desktop=frame;
+  auto clean=std::make_shared<CleanContentSnapshot>();
+  clean->source=frame;
+  clean->display_id=DisplayId{1};
+  AnnotationOwnedSpan edge{1,2,4,{2},0,{},true};
+  edge.edge_samples.assign(4,{.25F,.25F,.25F,0.F});
+  edge.preview_unmarked_weights={.75F,.5F,.25F,0.F};
+  clean->owned.push_back(std::move(edge));
+  r.model.clean_content=clean;
+  auto result=p->render_offscreen(r);
+  HDRSHOT_CHECK(result.has_value());
+  for(std::size_t i=0;i<4;++i) for(std::size_t c=0;c<3;++c) {
+    auto channel=ExtendedP3Mapper::decode_binary16(result.value()[(10+i)*4+c]);
+    HDRSHOT_CHECK(channel.has_value());
+    HDRSHOT_CHECK_NEAR(channel.value(),.15625F+float(i)*.03125F,.001F);
+  }
+  r.model.clean_content.reset();
+  result=p->render_offscreen(r);
+  HDRSHOT_CHECK(result.has_value());
+  HDRSHOT_CHECK_NEAR(ExtendedP3Mapper::decode_binary16(result.value()[40]).value(),-.125F,.001F);
+}
 void white_and_primary_matrix() {
   auto p=presenter({true,203});auto r=request();
   auto frame=std::make_shared<FrozenDesktop>(*r.model.frozen_desktop);
@@ -532,6 +560,7 @@ int main(int argc, char **argv) {
     {"background pressure preserves card progress and stale generation cancels",background_pressure_cannot_starve_card_and_invalidation_completes},{"FP16 linear mask and extended values",linear_mask_and_extended_values},
     {"HDR white units and P3 primaries",white_and_primary_matrix},{"frame contract and cancellation",frame_contract_and_cancellation},
     {"Mac selection border geometry and white",selection_border_matches_mac_geometry},
+    {"D3D signed partial preview and restoration",signed_partial_preview_readback},
     {"first frame committed before window exposure",first_frame_commits_while_window_hidden},
     {"magnifier all pixels, modes, zoom and four corners",magnifier_all_pixels_modes_zoom_and_corners},
     {"magnifier symmetric reticle on dark, light and HDR",magnifier_reticle_cross_sections_on_flat_backgrounds},

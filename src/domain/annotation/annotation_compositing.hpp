@@ -51,6 +51,19 @@ inline std::array<float, 4> annotation_linear_sample(
   return {c[0], c[1], c[2], 0.0F};
 }
 
+// CPU reference for an already materialized clean preview, before UI and
+// display transforms. Marked positions were composed with non-negative RGB.
+inline std::array<float, 3> annotation_preview_linear_sample(
+    const AnnotationOwnedSpan& span, std::size_t offset, const std::array<float, 3>& linear_source) {
+  const auto clean = annotation_linear_sample(span, offset);
+  std::array<float, 3> rgb{clean[0], clean[1], clean[2]};
+  if (span.preview_unmarked_weights.empty() || span.preview_unmarked_weights[offset] == 0.F)
+    return rgb;
+  for (std::size_t c = 0; c < 3; ++c)
+    rgb[c] += span.preview_unmarked_weights[offset] * std::min(linear_source[c], 0.F);
+  return rgb;
+}
+
 inline Result<std::array<float, 3>, Error> resolve_annotation_pixel(
     const std::array<float, 4>& sample, const std::uint16_t* source,
     TransferFunction transfer = TransferFunction::extended_srgb) {

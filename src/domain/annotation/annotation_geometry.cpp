@@ -248,7 +248,8 @@ annotation_line_segments(const AnnotationObject &o, AnnotationScale scale) {
     if (!style)
       return {};
     double angle = std::atan2(a.y - b.y, a.x - b.x),
-           head = std::max(12., 4. * style->line_width_dip) * scale.value();
+           head = std::max(12., 4. * style->line_width_dip) *
+               (o.fixed_pixels_per_dip>0 ? o.fixed_pixels_per_dip : scale.value());
     for (double offset : {std::numbers::pi / 6, -std::numbers::pi / 6})
       segments.push_back({b,
                           {b.x + std::cos(angle + offset) * head,
@@ -272,6 +273,11 @@ bool line_hit_test(const AnnotationObject &o, StrokePoint p, double tolerance,
 }
 Result<double, Error> stroke_width_px(const AnnotationObject &o,
                                       AnnotationScale scale) {
+  if (o.fixed_pixels_per_dip>0) {
+    auto original=AnnotationScale::from(o.fixed_pixels_per_dip);
+    if (!original) return Result<double,Error>::failure(original.error());
+    scale=original.value();
+  }
   if (auto s = std::get_if<ShapeStyle>(&o.style))
     return to_capture_px(s->line_width_dip, scale);
   if (auto s = std::get_if<BrushStyle>(&o.style))

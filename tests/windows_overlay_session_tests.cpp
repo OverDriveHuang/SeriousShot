@@ -16,6 +16,7 @@
 #include <QFrame>
 #include <QImage>
 #include <QLabel>
+#include <QPointer>
 #include <QScreen>
 #include <QToolButton>
 #include <QWindow>
@@ -28,6 +29,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 #include <windows.h>
 
@@ -166,9 +169,10 @@ struct CursorRestore {
   HWND foreground{};
   bool left_down{};
   bool real_input{};
-  explicit CursorRestore(bool real)
-      : foreground(GetForegroundWindow()), real_input(real) {
-    GetCursorPos(&saved);
+  bool restore_position{};
+  explicit CursorRestore(bool real, bool moves_cursor = true)
+      : foreground(GetForegroundWindow()), real_input(real),
+        restore_position(moves_cursor && GetCursorPos(&saved)) {
   }
   ~CursorRestore() {
     if (left_down) {
@@ -181,7 +185,7 @@ struct CursorRestore {
         ReleaseCapture();
       }
     }
-    SetCursorPos(saved.x, saved.y);
+    if (restore_position) SetCursorPos(saved.x, saved.y);
     if (foreground && IsWindow(foreground))
       SetForegroundWindow(foreground);
   }
@@ -1211,6 +1215,354 @@ void native_capture_ownership_notifications() {
   HDRSHOT_CHECK(interrupted == 3 && host.presses == 5 && host.releases == 2);
 }
 
+struct ReplayWindow {
+  QPointer<QScreen> screen;
+  HMONITOR monitor{};
+  QRect pixels, logical;
+};
+
+struct DesktopReplay {
+  std::array<ReplayWindow, 2> windows;
+  bool stacked{}; // Index zero is the upper or left monitor.
+};
+
+// Keep the original single-monitor case independent of the hardware matrix.
+DesktopReplay single_monitor_replay() {
+  auto *screen = QGuiApplication::primaryScreen();
+  const auto area = screen->availableGeometry();
+  const double scale = screen->devicePixelRatio();
+  const int width = std::min(400, (area.width() - 16) / 2);
+  const int height = std::min(300, area.height() - 16);
+  HDRSHOT_CHECK(width >= 200 && height >= 160);
+  const int w = qRound(width * scale), h = qRound(height * scale);
+  DesktopReplay replay;
+  for (int i = 0; i < 2; ++i) {
+    const int x = area.left() + 8, y = area.top() + 8;
+    replay.windows[i] = {screen, nullptr, {qRound(x * scale) + i * w, qRound(y * scale), w, h},
+                         {x + i * width, y, width, height}};
+  }
+  return replay;
+}
+
+std::optional<DesktopReplay> physical_monitor_replay() {
+  struct Display {
+    QScreen *screen;
+    HMONITOR monitor;
+    QRect bounds;
+  };
+  std::vector<Display> displays;
+  for (auto *screen : QGuiApplication::screens()) {
+    const auto *native = screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!native || !GetMonitorInfoW(native->handle(), &info)) continue;
+    const auto &r = info.rcMonitor;
+    displays.push_back({screen, native->handle(),
+                        QRect(r.left, r.top, r.right - r.left, r.bottom - r.top)});
+  }
+  std::optional<DesktopReplay> best;
+  std::tuple<bool, bool, int> best_score{};
+  for (const auto &a : displays) for (const auto &b : displays) {
+    if (a.monitor == b.monitor) continue;
+    const bool stacked = a.bounds.bottom() + 1 == b.bounds.top();
+    if (!stacked && a.bounds.right() + 1 != b.bounds.left()) continue;
+    const int first = stacked ? std::max(a.bounds.left(), b.bounds.left())
+                              : std::max(a.bounds.top(), b.bounds.top());
+    const int last = stacked ? std::min(a.bounds.right(), b.bounds.right())
+                             : std::min(a.bounds.bottom(), b.bounds.bottom());
+    // The start and end must both hit a display and span at least two pixels.
+    if (last - first < 2) continue;
+    const bool negative = std::min({a.bounds.x(), a.bounds.y(), b.bounds.x(), b.bounds.y()}) < 0;
+    const auto score = std::tuple{a.screen->devicePixelRatio() != b.screen->devicePixelRatio(),
+                                  negative, last - first};
+    if (best && score <= best_score) continue;
+    const auto window = [&](const Display &d, bool before) {
+      const auto &r = d.bounds;
+      const double scale = d.screen->devicePixelRatio();
+      const int w = std::min(qRound(320 * scale), r.width());
+      const int h = std::min(qRound(180 * scale), r.height());
+      const int center = first + (last - first) / 2;
+      const int x = stacked ? std::clamp(center - w / 2, r.left(), r.right() + 1 - w)
+                            : before ? r.right() + 1 - w : r.left();
+      const int y = stacked ? (before ? r.bottom() + 1 - h : r.top())
+                            : std::clamp(center - h / 2, r.top(), r.bottom() + 1 - h);
+      // Scale only offsets within the screen. Windows screen origins are signed pixels.
+      const QPoint qt = d.screen->geometry().topLeft() +
+          QPoint(qRound((x - r.x()) / scale), qRound((y - r.y()) / scale));
+      return ReplayWindow{d.screen, d.monitor, {x, y, w, h},
+                          QRect(qt, QSize(qRound(w / scale), qRound(h / scale)))};
+    };
+    DesktopReplay pair{{window(a, true), window(b, false)}, stacked};
+    if (std::any_of(pair.windows.begin(), pair.windows.end(), [](const ReplayWindow &w) {
+          return w.pixels.width() < 110 || w.pixels.height() < 110;
+        })) continue;
+    best = pair;
+    best_score = score;
+  }
+  return best;
+}
+
+void check_replay_window(QtOverlayHost &host, const ReplayWindow &window) {
+  HDRSHOT_CHECK(window.screen && host.windowHandle()->screen() == window.screen);
+  const auto *native = window.screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+  HDRSHOT_CHECK(native && native->handle() == window.monitor);
+  const double scale = window.screen->devicePixelRatio();
+  HDRSHOT_CHECK_NEAR(host.devicePixelRatioF(), scale, 1e-6);
+  for (const auto hwnd : {reinterpret_cast<HWND>(host.winId()), static_cast<HWND>(host.native_surface())}) {
+    HDRSHOT_CHECK(IsWindowVisible(hwnd) && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
+    HDRSHOT_CHECK(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == window.monitor);
+    HDRSHOT_CHECK_NEAR(GetDpiForWindow(hwnd) / 96., scale, 1e-6);
+    RECT client{};
+    POINT origin{};
+    HDRSHOT_CHECK(GetClientRect(hwnd, &client) && ClientToScreen(hwnd, &origin));
+    HDRSHOT_CHECK(QRect(origin.x, origin.y, client.right, client.bottom) == window.pixels);
+  }
+}
+
+// All pointer messages go to the grabbing underlay, even across physical seams.
+void desktop_input_replay(bool reverse, const DesktopReplay &replay = single_monitor_replay()) {
+  struct InputPreview final : PreviewPresenterPort {
+    PixelRect last{};
+    DisplayId target{};
+    SelectionSnapshot selection{};
+    PreviewHighlight highlight{};
+    void cancel(SessionId, OperationId) override {}
+    void present(const PresentPreviewRequest &request, Completion done) override {
+      const auto &model = request.model;
+      last = preview_selection_rect(model);
+      target = request.target_display_id;
+      selection = model.selection;
+      highlight = model.initial_highlight;
+      done(Result<PresentReceipt, Error>::success({
+          model.session_id, request.operation_id, model.frozen_desktop->frame_id,
+          model.display_generation, model.selection.revision,
+          model.annotation_document.revision, model.initial_highlight.revision}));
+    }
+  };
+  CursorRestore restore(false, false);
+  const bool physical = replay.windows[0].monitor != nullptr;
+  if (physical) {
+    restore.foreground = nullptr; // Never activate another application's HWND.
+    HDRSHOT_CHECK(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),
+                                               DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+  }
+  std::array<DisplayId, 2> ids{DisplayId{71}, DisplayId{42}};
+  const std::size_t start = reverse ? 1 : 0, end = 1 - start;
+  auto frozen = std::make_shared<FrozenDesktop>();
+  frozen->frame_id = {30};
+  frozen->display_generation = 9;
+  const PresentReceipt ready{{1}, {1}, {30}, 9, 1, 0};
+  CaptureInteractionSession lifecycle;
+  HDRSHOT_CHECK(lifecycle.begin({1}) && lifecycle.ready(ready));
+  WindowsQtInputPlatformAdapter input;
+  auto recovery = std::make_shared<OverlayInputRecovery>();
+  SettingsSnapshot settings;
+  settings.analysis_defaults.magnifier_enabled = false;
+  std::vector<std::pair<UiCommand, ExportSnapshot>> exports;
+  std::array<std::shared_ptr<InputPreview>, 2> previews;
+  std::array<std::unique_ptr<QtOverlayHost>, 2> hosts;
+  for (std::size_t i = 0; i < hosts.size(); ++i) {
+    const auto &window = replay.windows[i];
+    HDRSHOT_CHECK(window.screen);
+    const auto &pixels = window.pixels;
+    const double scale = window.screen->devicePixelRatio();
+    WindowsDisplayInfo display;
+    display.monitor = reinterpret_cast<std::uintptr_t>(window.monitor);
+    if (physical) ids[i] = DisplayId{display.monitor};
+    display.physical_x = pixels.x();
+    display.physical_y = pixels.y();
+    display.snapshot.id = ids[i];
+    display.snapshot.capture_size_px = {pixels.width(), pixels.height()};
+    display.snapshot.point_pixel_scale = scale;
+    display.snapshot.desktop_origin_in_pixels = true;
+    display.snapshot.desktop_frame_points = {double(display.physical_x), double(display.physical_y),
+                                             pixels.width() / scale, pixels.height() / scale};
+    CanonicalFrameSegment segment;
+    segment.display_id = ids[i];
+    segment.display_identity = i == 0 ? "native-first" : "native-second";
+    segment.size_px = display.snapshot.capture_size_px;
+    segment.point_pixel_scale = scale;
+    segment.desktop_frame_points = display.snapshot.desktop_frame_points;
+    segment.desktop_origin_in_pixels = true;
+    // Distinct, synthetic linear gray sources. No desktop pixels are read.
+    segment.encoding = WindowsColor::linear_p3_encoding();
+    segment.rgba_half.assign(std::size_t(pixels.width()) * pixels.height() * 4, i ? 0x3400 : 0x3800);
+    for (std::size_t k = 3; k < segment.rgba_half.size(); k += 4) segment.rgba_half[k] = 0x3c00;
+    frozen->canonical_segments.push_back(std::move(segment));
+    hosts[i] = std::make_unique<QtOverlayHost>(
+        std::make_unique<WindowsQtOverlayWindow>(display), ids[i],
+        SelectionSnapshot{1, {}}, input, recovery);
+    auto &host = *hosts[i];
+    host.setGeometry(window.logical);
+    HDRSHOT_CHECK(host.prepare_hidden_native_surface().has_value());
+    if (physical) host.windowHandle()->setScreen(window.screen);
+    host.set_interaction_allowed([&](DisplayId id) { return lifecycle.allows({1}, id); });
+    host.set_initial_gesture_changed([&](DisplayId id, bool begin) {
+      return lifecycle.initial_gesture({1}, id, begin);
+    });
+    host.set_export_requested([&](UiCommand command, ExportSnapshot snapshot, auto, QWidget *) {
+      exports.emplace_back(command, std::move(snapshot));
+      return false; // Never publish to the clipboard or disk.
+    }, settings);
+  }
+  const auto layout = DesktopLayout::from(*frozen);
+  HDRSHOT_CHECK(layout.has_value());
+  const auto &bounds = frozen->canonical_segments[end].desktop_frame_points;
+  const auto prior = layout.value().select({bounds.x + 8, bounds.y + 12},
+                                           {bounds.x + 108, bounds.y + 92});
+  HDRSHOT_CHECK(prior.has_value());
+  const auto region = SelectionHistoryRegion::capture(layout.value(), prior.value());
+  HDRSHOT_CHECK(region.has_value());
+  auto navigation = std::make_shared<SelectionHistoryNavigation>(
+      std::make_shared<SelectionHistory>(SelectionHistory::Regions{*region}));
+  auto sequence = std::make_shared<std::atomic<std::uint64_t>>(2);
+  for (std::size_t i = 0; i < hosts.size(); ++i) {
+    previews[i] = std::make_shared<InputPreview>();
+    hosts[i]->set_history_navigation(navigation);
+    hosts[i]->activate_capture({frozen, ready, {}}, previews[i], sequence);
+  }
+  HDRSHOT_CHECK(DesktopOverlaySession::attach({hosts[0].get(), hosts[1].get()}));
+  auto &source = *hosts[start];
+  const auto keyboard = reinterpret_cast<HWND>(source.winId());
+  const auto underlay = static_cast<HWND>(source.native_surface());
+  SetActiveWindow(keyboard);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(IsWindow(underlay) && !recovery->pending());
+  if (physical) {
+    for (std::size_t i = 0; i < hosts.size(); ++i)
+      check_replay_window(*hosts[i], replay.windows[i]);
+  }
+  const auto &first = replay.windows[0].pixels;
+  const auto &second = replay.windows[1].pixels;
+  const auto &origin = replay.windows[start].pixels;
+  const bool stacked = replay.stacked;
+  const int seam = stacked ? second.top() : second.left();
+  const int last = stacked ? std::min(first.right(), second.right()) : std::min(first.bottom(), second.bottom());
+  const int span = std::min(100, last - (stacked ? std::max(first.left(), second.left())
+                                                 : std::max(first.top(), second.top())));
+  HDRSHOT_CHECK(span >= 2);
+  const auto point = [=](int across, int along) {
+    return stacked ? QPoint(along, seam + across) : QPoint(seam + across, along);
+  };
+  const auto mouse = [&](UINT message, QPoint desktop) {
+    if (physical) {
+      HDRSHOT_CHECK(GetWindowThreadProcessId(underlay, nullptr) == GetCurrentThreadId());
+      const auto &target = replay.windows[message == WM_LBUTTONDOWN ? start : end];
+      HDRSHOT_CHECK(target.pixels.contains(desktop));
+      HDRSHOT_CHECK(MonitorFromPoint(POINT{desktop.x(), desktop.y()}, MONITOR_DEFAULTTONULL) == target.monitor);
+    }
+    POINT client{desktop.x(), desktop.y()};
+    HDRSHOT_CHECK(ScreenToClient(underlay, &client));
+    HDRSHOT_CHECK(QPoint(client.x, client.y) == desktop - origin.topLeft());
+    SendMessageW(underlay, message, message == WM_LBUTTONUP ? 0 : MK_LBUTTON,
+                 MAKELPARAM(client.x, client.y));
+  };
+  const auto key = [&](int code, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+    auto *focused = source.focusWidget();
+    HDRSHOT_CHECK(focused && focused->window() == &source);
+    QKeyEvent press(QEvent::KeyPress, code, modifiers);
+    QApplication::sendEvent(focused, &press);
+  };
+
+  if (!physical) {
+    // The exclusive client edge must not get clamped into the editor.
+    mouse(WM_LBUTTONDOWN, point(reverse ? -1 : 0, origin.y() + 20));
+    HDRSHOT_CHECK(lifecycle.allows({1}, ids[end]));
+    mouse(WM_LBUTTONUP, point(reverse ? -80 : 80, origin.y() + 120));
+    HDRSHOT_CHECK(!source.current_desktop_plan());
+  }
+
+  // Start on the last common row (column when stacked). Leave exactly one
+  // pixel on the first display in the final crop, regardless of drag direction.
+  const auto anchor = point(reverse ? 100 : -1, last);
+  // Even a short shared edge must cross the eight-DIP drag threshold.
+  const int distance = std::max(32, qCeil(8 * std::max(hosts[0]->devicePixelRatioF(),
+                                                       hosts[1]->devicePixelRatioF())));
+  const auto moved = point(reverse ? -distance : distance, last - std::min(49, span));
+  const auto released = point(reverse ? -1 : 100, last - span);
+  const auto check_pieces = [&](QPoint tip, const SelectionPlan *plan) {
+    // Independent integer, half-open reference. Neither Qt's scaled screen
+    // geometry nor DesktopLayout::select supplies the expected rectangles.
+    const QRect box(std::min(anchor.x(), tip.x()), std::min(anchor.y(), tip.y()),
+                    std::abs(anchor.x() - tip.x()), std::abs(anchor.y() - tip.y()));
+    if (plan) {
+      HDRSHOT_CHECK(plan->pieces.size() == 2 && plan->edge_connected() && plan->scale == 1.);
+      HDRSHOT_CHECK(plan->size_px == (PixelSize{box.width(), box.height()}));
+      HDRSHOT_CHECK_NEAR(plan->bounds.x, box.x(), 1e-6);
+      HDRSHOT_CHECK_NEAR(plan->bounds.y, box.y(), 1e-6);
+      HDRSHOT_CHECK_NEAR(plan->bounds.width, box.width(), 1e-6);
+      HDRSHOT_CHECK_NEAR(plan->bounds.height, box.height(), 1e-6);
+    }
+    for (std::size_t i = 0; i < hosts.size(); ++i) {
+      const auto &surface = replay.windows[i].pixels;
+      const auto part = box.intersected(surface);
+      HDRSHOT_CHECK(!part.isEmpty());
+      const PixelRect local{part.x() - surface.x(), part.y() - surface.y(), part.width(), part.height()};
+      const auto &preview = *previews[i];
+      HDRSHOT_CHECK(preview.target == ids[i] && preview.last == local);
+      if (!plan) {
+        HDRSHOT_CHECK(preview.selection.desktop_rect.empty());
+        HDRSHOT_CHECK(preview.highlight.kind == PreviewHighlightKind::manual_drag);
+        continue;
+      }
+      HDRSHOT_CHECK(preview.highlight.kind == PreviewHighlightKind::none);
+      HDRSHOT_CHECK(preview.selection.revision == plan->revision);
+      const auto *piece = plan->find(ids[i]);
+      HDRSHOT_CHECK(piece && piece->source_px == local);
+      HDRSHOT_CHECK(piece->destination_px == (PixelRect{
+          part.x() - box.x(), part.y() - box.y(), part.width(), part.height()}));
+    }
+  };
+  HDRSHOT_CHECK(!GetCapture() && !source.current_desktop_plan());
+  mouse(WM_LBUTTONDOWN, anchor);
+  restore.left_down = true;
+  HDRSHOT_CHECK(GetCapture() == underlay && !lifecycle.allows({1}, ids[end]));
+  mouse(WM_MOUSEMOVE, moved);
+  check_pieces(moved, nullptr);
+  if (!physical) key(Qt::Key_R);
+  HDRSHOT_CHECK(!source.current_desktop_plan() && GetCapture() == underlay);
+  mouse(WM_LBUTTONUP, released);
+  HDRSHOT_CHECK(!GetCapture() && lifecycle.allows({1}, ids[end]));
+  restore.left_down = false;
+  const auto plan = source.current_desktop_plan();
+  HDRSHOT_CHECK(plan && plan == hosts[end]->current_desktop_plan());
+  check_pieces(released, plan.get());
+  for (std::size_t i = 0; i < hosts.size(); ++i) {
+    const auto bars = hosts[i]->findChildren<QFrame *>("editorToolbar");
+    HDRSHOT_CHECK(bars.size() == 1 && bars.front()->isVisible() == (i == end));
+  }
+  const auto *old_copy = source.findChild<QToolButton *>("actionCopy");
+  const auto *copy = hosts[end]->findChild<QToolButton *>("actionCopy");
+  HDRSHOT_CHECK(old_copy && !old_copy->isVisible() && copy && copy->isVisible());
+
+  // Focus remains on the origin while the release window owns the commands.
+  if (!physical) {
+    key(Qt::Key_1);
+    const auto *rectangle = hosts[end]->findChild<QToolButton *>("toolRectangle");
+    HDRSHOT_CHECK(rectangle && rectangle->isChecked());
+    key(Qt::Key_R);
+    const auto recalled = source.current_desktop_plan();
+    HDRSHOT_CHECK(recalled && recalled->pieces == prior.value().pieces);
+    key(Qt::Key_R, Qt::ShiftModifier);
+  }
+  const auto restored = source.current_desktop_plan();
+  HDRSHOT_CHECK(restored && restored->pieces == plan->pieces);
+  HDRSHOT_CHECK(!physical || restored == plan);
+  source.setFocus();
+  HDRSHOT_CHECK(source.focusWidget() == &source && exports.empty());
+  HDRSHOT_CHECK(GetWindowThreadProcessId(keyboard, nullptr) == GetCurrentThreadId());
+  HDRSHOT_CHECK(PostMessageW(keyboard, WM_KEYDOWN, VK_RETURN, 0));
+  HDRSHOT_CHECK(PostMessageW(keyboard, WM_KEYUP, VK_RETURN, 0));
+  HDRSHOT_CHECK(wait_until([&] { return !exports.empty(); }));
+  QApplication::processEvents();
+  HDRSHOT_CHECK(exports.size() == 1 && exports.front().first == UiCommand::copy_and_close);
+  HDRSHOT_CHECK(exports.front().second.target_display_id == ids[end]);
+  HDRSHOT_CHECK(exports.front().second.selection_plan == restored);
+  HDRSHOT_CHECK(exports.front().second.frozen_desktop == frozen);
+  HDRSHOT_CHECK(exports.front().second.selection.desktop_rect == restored->canvas());
+  HDRSHOT_CHECK(exports.front().second.selection.revision == restored->revision);
+}
+
 } // namespace
 
 bool interactive_input_desktop() {
@@ -1237,6 +1589,10 @@ bool interactive_input_desktop() {
 }
 
 int main(int argc, char **argv) {
+  const bool physical_replay = std::any_of(argv + 1, argv + argc, [](const char *arg) {
+    return std::string_view(arg) == "--physical-desktop-replay";
+  });
+  if (physical_replay) SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   QApplication app(argc, argv);
   hdrshot::QtUiLanguageRuntime language_runtime;
   const bool english = app.arguments().contains("--english-language-regression");
@@ -1244,8 +1600,9 @@ int main(int argc, char **argv) {
   const auto initialization = language_runtime.initialize(app, language, [=] { return language; });
   HDRSHOT_CHECK(initialization && initialization.value().active_language == language &&
                 !initialization.value().catalog_error);
+  const bool desktop_replay = argc > 1 && std::string(argv[1]) == "--desktop-input-replay";
   const bool message_replay =
-      argc > 1 && std::string(argv[1]) == "--message-replay";
+      physical_replay || desktop_replay || (argc > 1 && std::string(argv[1]) == "--message-replay");
   const bool native_control =
       argc > 1 && (std::string(argv[1]) == "--visual-readings-native-control" ||
                    std::string(argv[1]) == "--visual-gamut-readings-native-control");
@@ -1260,6 +1617,25 @@ int main(int argc, char **argv) {
       !GetSystemMetrics(SM_CXSCREEN) || !GetSystemMetrics(SM_CYSCREEN)) {
     std::cerr << "SKIP: no interactive Windows desktop/input queue\n";
     return 77;
+  }
+  if (physical_replay) {
+    const auto replay = physical_monitor_replay();
+    if (!replay) {
+      std::cerr << "SKIP: no two Windows monitors with a usable shared physical edge\n";
+      return 77;
+    }
+    std::cout << "Physical replay " << (replay->stacked ? "top/bottom" : "left/right");
+    for (const auto &window : replay->windows)
+      std::cout << " client=" << window.pixels.x() << ',' << window.pixels.y()
+                << ' ' << window.pixels.width() << 'x' << window.pixels.height()
+                << " DPR=" << window.screen->devicePixelRatio();
+    std::cout << '\n';
+    return hdrshot::test::run({
+        {"adjacent monitor HWNDs: captured forward drag and Enter",
+         [&] { desktop_input_replay(false, *replay); }},
+        {"adjacent monitor HWNDs: captured reverse drag and Enter",
+         [&] { desktop_input_replay(true, *replay); }},
+    });
   }
   if (!message_replay) {
     const POINT center{GetSystemMetrics(SM_CXSCREEN) / 2,
@@ -1300,6 +1676,13 @@ int main(int argc, char **argv) {
                        [=] { actual_screen_magnifier_readings(native_control, true); });
     return hdrshot::test::run(cases);
   }
+  const std::vector<hdrshot::test::TestCase> desktop_cases{
+      {"desktop HWND: last pixel, captured drag, history and keys",
+       [] { desktop_input_replay(false); }},
+      {"desktop HWND: negative captured coordinates and keys",
+       [] { desktop_input_replay(true); }},
+  };
+  if (desktop_replay) return hdrshot::test::run(desktop_cases);
   std::vector<hdrshot::test::TestCase> cases{
       {"native capture: self ownership, transfer, release and cancellation",
        native_capture_ownership_notifications},
@@ -1309,6 +1692,7 @@ int main(int argc, char **argv) {
        [=] { two_top_level_native_overlay_session(true, message_replay); }},
   };
   if (message_replay) {
+    cases.insert(cases.end(), desktop_cases.begin(), desktop_cases.end());
     cases.emplace_back("message replay: click inactive sibling overlay", [] {
       two_top_level_native_overlay_session(false, true, true);
     });

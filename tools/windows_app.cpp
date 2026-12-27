@@ -23,6 +23,7 @@
 #include "platform/windows/windows_d3d_export.hpp"
 #include "platform/windows/windows_d3d_presenter.hpp"
 #include "platform/windows/windows_qt_ports.hpp"
+#include "platform/windows/windows_qt_save_feedback.hpp"
 #include "platform/windows/windows_exit_coordinator.hpp"
 #include "platform/windows/windows_window_catalog.hpp"
 #include "platform/windows/windows_qt_analyzer_controller.hpp"
@@ -40,6 +41,8 @@
 #include "core/build_metadata.hpp"
 #include "platform/qt/qt_settings_store_port.hpp"
 #include "ui/qt/qt_overlay_host.hpp"
+#include "platform/qt/qt_selection_history.hpp"
+#include "ui/qt/overlay_hotkey_pause.hpp"
 #include "ui/qt/settings_window.hpp"
 #include "ui/qt/save_success_feedback.hpp"
 #include <windows.h>
@@ -199,6 +202,8 @@ class WindowsApplicationShell {
     const auto log_started=session_log->start(std::string(build_timestamp()),"Windows");
     if(!log_started) print_error(log_started.error());
     diagnostics_=std::move(session_log);
+    save_feedback_.set_diagnostics(diagnostics_.get());
+    selection_history_ = open_selection_history(paths.data, diagnostics_);
     capture_runtime_=std::make_unique<QtCaptureRuntime>();
     preparation_=std::make_unique<WindowsCapturePreparationOwner>(diagnostics_);
     capture_=std::make_shared<WindowsCapturePort>(nullptr,WindowsCaptureOptions{},diagnostics_);
@@ -616,6 +621,7 @@ class WindowsApplicationShell {
     }
     const SessionId session{next_session_++};
     if(!lifecycle_.begin(session)) return;
+    history_navigation_ = std::make_shared<SelectionHistoryNavigation>(selection_history_);
     save_feedback_.set_capture_active(true);
     const auto runtime=capture_runtime_->handle();
     preparation_->prepare(session,[delivery=capture_delivery_,runtime,session](Result<WindowsPreparedCapture,Error> result) mutable {
@@ -651,6 +657,7 @@ class WindowsApplicationShell {
       host->set_background_clean_composition(executor_,windows_clean_composition());
       host->set_annotation_preview_optimization(true);
       host->set_diagnostics(diagnostics_);
+      host->set_history_navigation(history_navigation_);
       host->set_finished([this,session] {finish_capture(session);});
       host->set_interaction_allowed([this,session](DisplayId id){return accepts_new_work() && lifecycle_.allows(session,id);});
       host->set_initial_gesture_changed([this,session](DisplayId id,bool begin) {
@@ -705,8 +712,16 @@ class WindowsApplicationShell {
         if(!lifecycle_.accepts(session)) return;
         if(!result) {report(result.error(),false,true);finish_capture(session);return;}
         if(!lifecycle_.ready(result.value().present_receipt)) {finish_capture(session);return;}
+        capture_hotkey_pause_.suspend(hotkey_, input_, hotkey_.active_hotkey(), diagnostics_.get());
+        recording_hotkey_pause_.suspend(recording_hotkey_, input_, recording_hotkey_.active_hotkey(), diagnostics_.get());
         auto sequence=std::make_shared<std::atomic_uint64_t>(result.value().present_receipt.operation_id.value+1U);
-        for(auto& overlay:overlays_) if(overlay.host) overlay.host->activate_capture(result.value(),overlay.presenter,sequence);
+        std::vector<QtOverlayHost*> desktop_hosts;
+        for(auto& overlay:overlays_) if(overlay.host) {
+          overlay.host->activate_capture(result.value(),overlay.presenter,sequence);
+          desktop_hosts.push_back(overlay.host.data());
+        }
+        DesktopOverlaySession::attach(desktop_hosts,diagnostics_.get(),session,
+                                      result.value().present_receipt.operation_id);
         std::cout<<"captureReady=1 displays="<<overlays_.size()<<'\n';
         if(!smoke_folder_.isEmpty()) QTimer::singleShot(150,&dispatch_context_,[this]{smoke_check_magnifier();});
       });
@@ -834,6 +849,15 @@ class WindowsApplicationShell {
     if(session_) session_->cancel(expected,OperationId{1});
     for(auto& overlay:overlays_) if(overlay.host) {overlay.host->hide();overlay.host->deleteLater();}
     session_.reset();preview_.reset();overlays_.clear();catalog_.reset();
+    history_navigation_.reset();
+    if (exit_.accepting_work()) {
+      if (!capture_hotkey_pause_.restore(hotkey_, settings_.global_capture_hotkey, diagnostics_.get()))
+        tray_->showMessage(qtTrId("tray.windows.shortcut_unavailable"), qtTrId("tray.windows.change_shortcut"));
+      if (!recording_hotkey_pause_.restore(recording_hotkey_, active_recording_hotkey_, diagnostics_.get())) {
+        active_recording_hotkey_.clear();
+        tray_->showMessage(QStringLiteral("SeriousShot"), recording_shortcut_failure_message());
+      }
+    }
     save_feedback_.set_capture_active(false);
     std::cout<<"captureSessionReturnedToResident=1\n";
   }
@@ -865,6 +889,7 @@ class WindowsApplicationShell {
   WindowsQtWindowActivation activation_;
   WindowsQtInputPlatformAdapter input_;
   WindowsGlobalHotkeyPort hotkey_;
+  OverlayHotkeyPause capture_hotkey_pause_, recording_hotkey_pause_;
   std::optional<std::uint64_t> capture_released_at_;
   WindowsFileStorePort files_;
   WindowsClipboardPort clipboard_;
@@ -884,7 +909,9 @@ class WindowsApplicationShell {
   LibUltraHdrEncoder encoder_;
   QtExportTaskExecutor executor_;
   std::unique_ptr<ExportCompletionCoordinator> completion_;
-  SaveSuccessFeedback save_feedback_;
+  SaveSuccessFeedback save_feedback_{nullptr, {}, reveal_windows_saved_file};
+  std::shared_ptr<SelectionHistory> selection_history_;
+  std::shared_ptr<SelectionHistoryNavigation> history_navigation_;
   std::unique_ptr<WindowsQtAnalyzerController> analyzer_;
   std::unique_ptr<QtPinnedScreenshotController> pinned_;
   std::unique_ptr<QtCaptureRuntime> capture_runtime_;

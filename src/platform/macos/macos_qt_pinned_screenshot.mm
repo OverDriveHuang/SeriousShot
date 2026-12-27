@@ -1,10 +1,12 @@
 #include "platform/macos/macos_qt_pinned_screenshot.hpp"
 #include "platform/macos/macos_analysis_backend.hpp"
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
+#include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/pinned_window_style.hpp"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dispatch/dispatch.h>
+#include <QAbstractNativeEventFilter>
 #include <QApplication>
 #include <QEnterEvent>
 #include <QMouseEvent>
@@ -204,7 +206,69 @@ __weak HDRShotPinnedHover *current_pinned_hover;
 }
 @end
 
+// Qt Cocoa 6.11.2 turns the first momentum event into ScrollBegin or
+// ScrollUpdate, depending on the AppKit queue. Present that sample as a
+// momentum update to the same responder. Qt still converts the actual
+// coordinates, device, deltas and timestamp and preserves input ordering.
+@interface HDRShotPinnedMomentumUpdate : NSProxy {
+@public
+  NSEvent *original;
+}
+@end
+@implementation HDRShotPinnedMomentumUpdate
+- (NSEventPhase)momentumPhase { return NSEventPhaseChanged; }
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+  return [original methodSignatureForSelector:selector];
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+  [invocation invokeWithTarget:original];
+}
+@end
+
 namespace {
+class MacPinnedGestures final : public QObject, public QAbstractNativeEventFilter {
+public:
+  explicit MacPinnedGestures(hdrshot::PinnedScreenshotWindow &pin)
+      : QObject(&pin), surface_(pin.source_view()->presentation_widget()) {
+    setObjectName("macPinnedGestures");
+    // Read the current system setting at release, even for long-lived pins.
+    pin.reduced_motion=[] {
+      return bool(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion);
+    };
+    qApp->installNativeEventFilter(this);
+  }
+  ~MacPinnedGestures() override {
+    if (qApp) qApp->removeNativeEventFilter(this);
+  }
+  bool nativeEventFilter(const QByteArray &type,void *message,qintptr *) override {
+    if (type!="mac_generic_NSEvent") return false;
+    NSEvent *event=(__bridge NSEvent *)message;
+    const bool momentum=event.type==NSEventTypeScrollWheel &&
+        event.phase==NSEventPhaseNone && event.momentumPhase==NSEventPhaseBegan;
+    const bool magnify=event.type==NSEventTypeMagnify &&
+        (event.phase & (NSEventPhaseMayBegin | NSEventPhaseCancelled));
+    if (!momentum && !magnify) return false;
+    if (!surface_ || !surface_->internalWinId()) return false;
+    NSView *view=(__bridge NSView *)(void *)surface_->internalWinId();
+    if (!view.window || event.window!=view.window) return false;
+    if (momentum) {
+      NSView *root=view.window.contentView;
+      NSView *hit=[root hitTest:[root.superview convertPoint:event.locationInWindow fromView:nil]];
+      if (hit!=view) return false;
+      auto *update=[HDRShotPinnedMomentumUpdate alloc];
+      update->original=event;
+      [view scrollWheel:(NSEvent *)(id)update];
+      return true;
+    }
+    // Qt Cocoa 6.11.2 would deliver both phases as Zoom. Queue the end
+    // through the same QNSView as the preceding deltas to preserve order.
+    if (event.phase & NSEventPhaseCancelled) [view endGestureWithEvent:event];
+    return true;
+  }
+private:
+  QPointer<QWidget> surface_;
+};
+
 class MacPinnedDecoration final : public QObject {
 public:
   explicit MacPinnedDecoration(QWidget &widget) : QObject(&widget), widget_(&widget) {
@@ -297,6 +361,8 @@ public:
     NSWindow *native=window(widget);
     if (!widget.findChild<QObject *>("macPinnedDecoration")) new MacPinnedDecoration(widget);
     if (!widget.findChild<QObject *>("macPinnedHover")) new MacPinnedHover(widget);
+    if (auto *pin=dynamic_cast<PinnedScreenshotWindow *>(&widget);
+        pin && !widget.findChild<QObject *>("macPinnedGestures")) new MacPinnedGestures(*pin);
     // Once a persistent tool (save feedback, recording) has been created,
     // Qt Cocoa rewrites normal and floating window levels during activation.
     // Keep pins just above that pair and below modal panels, without raising

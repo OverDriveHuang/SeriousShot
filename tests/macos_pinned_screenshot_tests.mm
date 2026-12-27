@@ -2,6 +2,7 @@
 #include "platform/macos/macos_analysis_backend.hpp"
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
 #include "application/clean_content_cache.hpp"
+#include "pinned_composite_contract.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/pinned_screenshot_preview.hpp"
 #include "test_support.hpp"
@@ -9,19 +10,56 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <QApplication>
+#include <QCursor>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QThread>
 #include <QToolButton>
 #include <QProcess>
+#include <QScreen>
 #include <QImage>
+#include <QLineF>
 #include <QDir>
 #include <QPointer>
 #include <QPalette>
+#include <QNativeGestureEvent>
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 #include <iostream>
+
+// Process-local AppKit inputs. The window and QNSView are genuine, the
+// touchpad and the accessibility drag are simulated.
+@interface PinGestureEvent : NSEvent
+@property(nonatomic,weak) NSWindow *target;
+@property(nonatomic) NSPoint point;
+@property(nonatomic) NSEventPhase inputPhase;
+@property(nonatomic) NSEventPhase momentum;
+@property(nonatomic) NSEventType kind;
+@property(nonatomic) CGFloat amount;
+@property(nonatomic) BOOL precise;
+@end
+@implementation PinGestureEvent
+- (NSEventType)type { return self.kind; }
+- (NSEventSubtype)subtype { return static_cast<NSEventSubtype>(0); }
+- (NSWindow *)window { return self.target; }
+- (NSInteger)windowNumber { return self.target.windowNumber; }
+- (NSPoint)locationInWindow { return self.point; }
+- (NSUInteger)deviceID { return 0; }
+- (NSTimeInterval)timestamp { return NSProcessInfo.processInfo.systemUptime; }
+- (NSEventModifierFlags)modifierFlags { return 0; }
+- (NSEventPhase)phase { return self.inputPhase; }
+- (NSEventPhase)momentumPhase { return self.momentum; }
+- (CGFloat)magnification { return self.amount; }
+- (BOOL)hasPreciseScrollingDeltas { return self.precise; }
+- (BOOL)isDirectionInvertedFromDevice { return NO; }
+- (CGFloat)scrollingDeltaX { return self.amount; }
+- (CGFloat)scrollingDeltaY { return self.amount*2; }
+- (CGFloat)deltaX { return self.amount*.1; }
+- (CGFloat)deltaY { return self.amount*.2; }
+@end
+
 using namespace hdrshot;
 namespace {
 bool spin(std::function<bool()> predicate,int timeout=6000) {
@@ -70,6 +108,222 @@ ExportSnapshot fixture(bool hdr = true) {
   return snapshot;
 }
 
+void gesture_roundtrip() {
+  auto prepared=prepare_macos_pinned_screenshot(fixture());
+  HDRSHOT_CHECK(prepared.has_value());
+  PinnedScreenshotWindow window(prepared.value().image.input,{});
+  auto port=make_macos_pinned_window_port();
+  window.setGeometry(100,100,500,500);window.show();
+  port->set_always_on_top(window,true);
+  port->set_always_on_top(window,false);
+  auto *source=window.source_view();
+  auto *target=source->presentation_surface();
+  auto *view=(__bridge NSView *)(void *)target->winId();
+  QApplication::processEvents();
+  HDRSHOT_CHECK(view.window && view!=view.window.contentView);
+  struct NativeTrace final : QObject {
+    std::vector<Qt::NativeGestureType> phases;
+    bool eventFilter(QObject *,QEvent *event) override {
+      if(event->type()==QEvent::NativeGesture)
+        phases.push_back(static_cast<QNativeGestureEvent *>(event)->gestureType());
+      return false;
+    }
+  } trace;
+  target->installEventFilter(&trace);
+  NSPoint point=[view convertPoint:NSMakePoint(250,250) toView:nil];
+  auto send=[&](NSEventPhase stage,CGFloat amount,NSEventType kind=NSEventTypeMagnify,
+                bool precise=true,NSEventPhase momentum=NSEventPhaseNone) {
+    auto *event=[PinGestureEvent new];
+    event.target=view.window;event.point=point;event.inputPhase=stage;
+    event.kind=kind;event.amount=amount;event.precise=precise;event.momentum=momentum;
+    // Exercise the app's native filter, then dispatch unhandled mocks to
+    // their actual hit view before AppKit tries to read hardware data.
+    __block bool intercepted=true;
+    id fallback=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify|NSEventMaskScrollWheel
+        handler:^NSEvent *(NSEvent *e) {
+          if(e!=event) return e;
+          intercepted=false;
+          NSView *root=e.window.contentView;
+          NSView *hit=[root hitTest:[root.superview convertPoint:e.locationInWindow fromView:nil]];
+          if(kind==NSEventTypeScrollWheel) [hit scrollWheel:e];
+          else [hit magnifyWithEvent:e];
+          return nil;
+        }];
+    [NSApp sendEvent:event];
+    [NSEvent removeMonitor:fallback];
+    return intercepted;
+  };
+  const auto scale=source->effective_scale();
+  send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,.10);
+  send(NSEventPhaseCancelled,.12);
+  send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,.01);send(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  HDRSHOT_CHECK_NEAR(source->effective_scale()/scale,1.1,1e-7);
+  const std::vector<Qt::NativeGestureType> pinch{
+      Qt::BeginNativeGesture,Qt::ZoomNativeGesture,Qt::EndNativeGesture};
+  auto expected=pinch;
+  expected.insert(expected.end(),pinch.begin(),pinch.end());
+  HDRSHOT_CHECK(trace.phases==expected);
+  trace.phases.clear();
+  send(NSEventPhaseMayBegin,.2);
+  send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,-.08);send(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  HDRSHOT_CHECK_NEAR(source->effective_scale()/scale,1.1*.92,1e-7);
+  HDRSHOT_CHECK(trace.phases==pinch);
+  source->fit();
+  send(NSEventPhaseBegan,0,NSEventTypeScrollWheel);
+  send(NSEventPhaseChanged,8,NSEventTypeScrollWheel);
+  send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,.008);send(NSEventPhaseEnded,0);
+  send(NSEventPhaseEnded,0,NSEventTypeScrollWheel);
+  QApplication::processEvents();
+  HDRSHOT_CHECK_NEAR(source->effective_scale(),scale,1e-9);
+  HDRSHOT_CHECK(source->transform().pan==QPointF(8,16));
+  send(NSEventPhaseNone,.5,NSEventTypeScrollWheel,false);
+  QApplication::processEvents();
+  HDRSHOT_CHECK_NEAR(source->effective_scale()/scale,std::exp(120*.0018),1e-7);
+  auto mouse=[&](NSEventType kind,CGFloat dx,bool pump=true) {
+    NSEvent *e=[NSEvent mouseEventWithType:kind location:NSMakePoint(point.x+dx,point.y)
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:view.window.windowNumber context:nil eventNumber:1 clickCount:1
+        pressure:kind==NSEventTypeLeftMouseUp ? 0 : 1];
+    if (kind==NSEventTypeLeftMouseDown) [view mouseDown:e];
+    else if (kind==NSEventTypeLeftMouseDragged) [view mouseDragged:e];
+    else [view mouseUp:e];
+    if(pump) QApplication::processEvents();
+  };
+  for (bool image:{false,true}) {
+    source->fit();
+    if (image) source->zoom_at({250,250},2.);
+    const auto geometry=window.geometry();
+    mouse(NSEventTypeLeftMouseDown,0);mouse(NSEventTypeLeftMouseDragged,12);
+    send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,.12);
+    send(NSEventPhaseChanged,6,NSEventTypeScrollWheel);
+    QApplication::processEvents();
+    HDRSHOT_CHECK(source->dragging()==image);
+    if (image) mouse(NSEventTypeLeftMouseDragged,25);
+    mouse(NSEventTypeLeftMouseUp,image ? 25 : 0);
+    send(NSEventPhaseChanged,.1);send(NSEventPhaseEnded,0);
+    send(NSEventPhaseEnded,0,NSEventTypeScrollWheel);
+    QApplication::processEvents();
+    HDRSHOT_CHECK_NEAR(source->effective_scale()/scale,image ? 2. : 1.,1e-7);
+    HDRSHOT_CHECK(source->transform().pan==QPointF(image ? 25 : 0,0));
+    HDRSHOT_CHECK(window.geometry()==(image ? geometry : geometry.translated(12,0)));
+  }
+  auto scroll=[&] {
+    send(NSEventPhaseBegan,0,NSEventTypeScrollWheel);
+    send(NSEventPhaseChanged,7,NSEventTypeScrollWheel);
+    send(NSEventPhaseEnded,0,NSEventTypeScrollWheel);
+  };
+  auto momentum=[&](NSEventPhase phase,CGFloat amount) {
+    return send(NSEventPhaseNone,amount,NSEventTypeScrollWheel,true,phase);
+  };
+  // No queued momentum when Qt sees the finger lift. A late first frame
+  // must not look like a new finger scroll after the mouse is released.
+  for(bool pump:{true,false}) {
+    source->fit();source->zoom_at({250,250},2.);
+    mouse(NSEventTypeLeftMouseDown,0);mouse(NSEventTypeLeftMouseDragged,12);
+    HDRSHOT_CHECK(source->dragging() && QApplication::mouseButtons().testFlag(Qt::LeftButton));
+    scroll();
+    if(pump) QApplication::processEvents();
+    mouse(NSEventTypeLeftMouseUp,12,pump);
+    momentum(NSEventPhaseBegan,4);momentum(NSEventPhaseChanged,2);momentum(NSEventPhaseEnded,0);
+    QApplication::processEvents();
+    HDRSHOT_CHECK(!source->dragging() && source->transform().pan==QPointF(12,0));
+    send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,.1);send(NSEventPhaseEnded,0);
+    QApplication::processEvents();
+    HDRSHOT_CHECK_NEAR(source->effective_scale()/scale,2.2,1e-7);
+  }
+  source->fit();scroll();
+  momentum(NSEventPhaseBegan,4);momentum(NSEventPhaseChanged,2);momentum(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(source->transform().pan==QPointF(13,26));
+  // A real pinch can start immediately after the first momentum delta.
+  source->fit();scroll();
+  momentum(NSEventPhaseBegan,4);
+  send(NSEventPhaseBegan,0);send(NSEventPhaseChanged,.1);
+  momentum(NSEventPhaseChanged,2);momentum(NSEventPhaseEnded,0);
+  send(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  HDRSHOT_CHECK_NEAR(source->effective_scale()/scale,1.1,1e-7);
+  HDRSHOT_CHECK_NEAR(source->transform().pan.x(),11*1.1,1e-6);
+  HDRSHOT_CHECK_NEAR(source->transform().pan.y(),22*1.1,1e-6);
+
+  // Real QNSView wheel delivery, including AppKit's transition from
+  // finger motion to momentum. The mock supplies (amount, 2 * amount).
+  HDRSHOT_CHECK(window.reduced_motion && window.reduced_motion()==
+                bool(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion));
+  const auto frame=window.geometry();
+  auto finger=[&](NSEventPhase phase,CGFloat amount=0) {
+    send(phase,amount,NSEventTypeScrollWheel);
+    QApplication::processEvents();
+  };
+  auto settled=[&](QPointF at) {
+    return spin([&]{return QLineF(source->transform().pan,at).length()<1e-6;},1200);
+  };
+  source->fit();
+  finger(NSEventPhaseBegan);
+  finger(NSEventPhaseChanged,2048);
+  HDRSHOT_CHECK(source->image_rect().intersects(QRectF(source->rect())));
+  HDRSHOT_CHECK(source->transform().pan.x()>250 && source->transform().pan.y()>250);
+  finger(NSEventPhaseCancelled);
+  HDRSHOT_CHECK(settled({250,250}));
+  HDRSHOT_CHECK_NEAR(source->effective_scale(),scale,1e-9);
+  HDRSHOT_CHECK(window.geometry()==frame);
+
+  // Only Y is out of bounds. X must still slide, even if the first
+  // momentum sample arrives after the return animation has finished.
+  source->fit();
+  finger(NSEventPhaseBegan);
+  finger(NSEventPhaseChanged,180);
+  HDRSHOT_CHECK_NEAR(source->transform().pan.x(),180.,1e-9);
+  HDRSHOT_CHECK(source->transform().pan.y()>250);
+  finger(NSEventPhaseEnded);
+  HDRSHOT_CHECK(settled({180,250}));
+  momentum(NSEventPhaseBegan,4);
+  momentum(NSEventPhaseChanged,2);
+  momentum(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  HDRSHOT_CHECK_NEAR(source->transform().pan.x(),186.,1e-9);
+  HDRSHOT_CHECK_NEAR(source->transform().pan.y(),250.,1e-9);
+  HDRSHOT_CHECK_NEAR(source->effective_scale(),scale,1e-9);
+  HDRSHOT_CHECK(window.geometry()==frame);
+
+  // Change only the fixture's preference, never the machine setting.
+  window.reduced_motion=[] {return true;};
+  source->fit();
+  finger(NSEventPhaseBegan);
+  finger(NSEventPhaseChanged,-2048);
+  finger(NSEventPhaseEnded);
+  HDRSHOT_CHECK_NEAR(source->transform().pan.x(),-250.,1e-9);
+  HDRSHOT_CHECK_NEAR(source->transform().pan.y(),-250.,1e-9);
+  HDRSHOT_CHECK_NEAR(source->effective_scale(),scale,1e-9);
+
+  // A physical mouse wheel takes over from the fingers. Neither the
+  // trailing finger delta nor the delayed flick may move the zoomed view.
+  source->fit();
+  finger(NSEventPhaseBegan);
+  finger(NSEventPhaseChanged,1024);
+  HDRSHOT_CHECK(source->transform().pan.x()>250 && source->transform().pan.y()>250);
+  send(NSEventPhaseNone,.5,NSEventTypeScrollWheel,false);
+  QApplication::processEvents();
+  const auto zoomed=source->transform();
+  HDRSHOT_CHECK_NEAR(zoomed.scale/scale,std::exp(120*.0018),1e-7);
+  finger(NSEventPhaseEnded,3);
+  momentum(NSEventPhaseBegan,4);
+  momentum(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(source->transform().pan==zoomed.pan);
+  HDRSHOT_CHECK_NEAR(source->effective_scale(),zoomed.scale,1e-9);
+  auto *toolbar=window.findChild<QWidget *>("pinnedToolbar");
+  HDRSHOT_CHECK(toolbar && toolbar->isVisible());
+  auto *bar=(__bridge NSView *)(void *)toolbar->winId();
+  point=[bar convertPoint:NSMakePoint(20,15) toView:nil];
+  HDRSHOT_CHECK(!momentum(NSEventPhaseBegan,4));
+  momentum(NSEventPhaseEnded,0);
+  QApplication::processEvents();
+  std::cout<<"Cocoa pin gesture routing passed\n";
+}
+
 // Inject at the registered AppKit tracking-area boundary, including Qt's own
 // owner. No QWidget event injection, WA_UnderMouse mutation or real pointer warp
 // is used: this exercises inactive native callback routing, not OS mouse input.
@@ -110,6 +364,26 @@ void track(NSView *root, QPoint local, NSEventType type) {
   for(NSTrackingArea *area in [root.trackingAreas copy]) tracking_callback(area.owner,event);
   QApplication::processEvents();
 }
+// Like the controller, position the window before showEvent checks the
+// pointer. Cocoa may otherwise center it only after the first show.
+void show_away_from_pointer(QWidget &window, QSize expanded = {}) {
+  const auto extent = window.size().expandedTo(expanded);
+  const auto pointer = QCursor::pos();
+  for (auto *screen : QGuiApplication::screens()) {
+    const auto area = screen->availableGeometry().adjusted(8, 8, -8, -8);
+    if (extent.width() > area.width() || extent.height() > area.height()) continue;
+    const int x = pointer.x() <= area.center().x()
+        ? area.right() - extent.width() + 1 : area.left();
+    const int y = pointer.y() <= area.center().y()
+        ? area.bottom() - extent.height() + 1 : area.top();
+    if (QRect(QPoint(x, y), extent).contains(pointer)) continue;
+    window.move(x, y);
+    window.show();
+    HDRSHOT_CHECK(!window.rect().contains(window.mapFromGlobal(QCursor::pos())));
+    return;
+  }
+  throw std::runtime_error("No space for the inactive hover test away from the pointer");
+}
 void inactive_hover() {
   auto prepared=prepare_macos_pinned_screenshot(fixture());
   HDRSHOT_CHECK(prepared.has_value());
@@ -124,7 +398,7 @@ void inactive_hover() {
   window->present_requested=[&](auto view,auto surface) {
     HDRSHOT_CHECK(data.presenter->present(data.image.input,view,surface).has_value());
   };
-  window->show();
+  show_away_from_pointer(*window, {600, 450});
   auto *root=(__bridge NSView *)(void *)window->winId();
   HDRSHOT_CHECK(spin([&]{return macos_analysis_presentation_status(*data.presenter).completed>0;}));
   auto *surface=window->source_view()->presentation_surface();
@@ -257,7 +531,8 @@ void inactive_hover() {
 
   // A second real native surface must keep its own hover/toolbar state.
   PinnedScreenshotWindow other(data.image.input,{});
-  other.resize(400,400);other.show();
+  other.resize(400,400);
+  show_away_from_pointer(other);
   (void)other.source_view()->presentation_surface()->winId();
   native->set_always_on_top(other,true);
   auto *other_root=(__bridge NSView *)(void *)other.winId();
@@ -560,6 +835,16 @@ void collapse_native_roundtrip() {
   std::cout<<"native collapse surface hidden, no submissions, fit/manual restore and closed lifecycle passed\n";
 }
 
+void pinned_desktop_analysis() {
+  auto backend = make_macos_analysis_backend();
+  auto range = MacMetalExportPixelProcessor::create();
+  HDRSHOT_CHECK(backend && range);
+  test::check_pinned_composite([](const ExportSnapshot& shot) {
+    auto pin = prepare_macos_pinned_screenshot(shot);
+    HDRSHOT_CHECK(pin.has_value());
+    return std::move(pin.value().image);
+  }, *backend.value().port, range.value().get());
+}
 void native() {
   for(bool hdr:{false,true}) {
     auto snapshot=fixture(hdr);
@@ -857,6 +1142,7 @@ int main(int argc,char **argv) {
   QApplication app(argc,argv);app.setQuitOnLastWindowClosed(false);
   if(!MTLCreateSystemDefaultDevice() || !NSScreen.screens.count) return 77;
   try {
+    if(app.arguments().contains("--gestures-only")) {gesture_roundtrip();return 0;}
     if(app.arguments().contains("--activation-only")) {activation_roundtrip();return 0;}
     if(app.arguments().contains("--expansion-probe")) {preview_expansion_probe();return 0;}
     if(app.arguments().contains("--thumbnail-click-only")) {thumbnail_native_clicks();return 0;}
@@ -869,11 +1155,11 @@ int main(int argc,char **argv) {
       std::cout<<"native collapse tests passed\n";return 0;
     }
     const bool inactive_only=app.arguments().contains("--inactive-hover-only");
-    if(!inactive_only) { native(); collapse_native_roundtrip(); }
+    if(!inactive_only) { pinned_desktop_analysis(); native(); collapse_native_roundtrip(); }
     inactive_hover();
     // Native flag recreation can affect activation; keep it after the existing
     // inactive-hover scenario so the latter retains its original preconditions.
-    if(!inactive_only) { boundary_native_roundtrip();thumbnail_native();activation_roundtrip(); }
+    if(!inactive_only) { boundary_native_roundtrip();thumbnail_native();activation_roundtrip();gesture_roundtrip(); }
     std::cout<<"native pin tests passed\n";return 0;
   }
   catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}

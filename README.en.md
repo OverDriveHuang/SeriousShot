@@ -1,6 +1,6 @@
 # SeriousShot
 
-Last updated: 2026-12-23 20:05:04 CST
+Last updated: 2026-12-26 16:41:38 CST
 
 [简体中文](README.md) · English
 
@@ -31,6 +31,16 @@ Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colo
 <img src="docs/images/annotation-toolbar-20261223-195931.png" alt="Brush selected with a seven-color palette and stroke width above the annotation, undo, redo, analysis, save, copy and pin controls" width="700">
 
 Click the green chart icon to **Analyze** or the pushpin to **Pin screenshot**. You can also save, choose Save As, or copy. By default, pressing `Enter` or double-clicking the selection copies it to the clipboard.
+
+### Multi-display capture and shortcuts in the development build
+
+Drag one rectangle across displays to capture a single image with the desktop layout intact. When pixel densities differ, SeriousShot enlarges the less dense areas to preserve detail on the denser displays. JPEG and Ultra HDR JPEG support up to 24,576 pixels on either axis. After opening the recording panel, move to any display. Pressing the mouse button to draw a rectangle or select a window chooses that display. The area stops at its edges, even if you drag onto another display.
+
+Press `R` to select the last capture region. Press again to cycle through the five most recent regions across all displays. History stores region boundaries and the display information needed to restore them. It does not save screen content or annotations. Use `Shift+R` to retrace your steps. If a display is disconnected, SeriousShot restores the connected part of a region and skips layouts that break into separate pieces or meet only at a corner. Annotations that extend beyond a recalled region disappear until they fit again. Check any redactions before copying or saving.
+
+Press `A` for the selection pointer. Keys `1` through `6` select rectangle, ellipse, line, arrow, text, and brush in that order. Hover over a toolbar button to see its current shortcut.
+
+After saving an image or video, hover over the notification to keep it visible. Moving away restarts the 1.5-second timer. Click **Open Folder** to select the saved file in Finder or File Explorer.
 
 ### Capture magnifier
 
@@ -68,6 +78,10 @@ To record HDR, first enable HDR for the selected display in Windows and show HDR
 ## Pin a screenshot and recover from a capture failure
 
 Pin multiple screenshots to the desktop. New windows stay above ordinary windows by default, even when you switch apps. Pan or zoom each image, fit it to the window, or view it at 1:1. You can copy, save, or open it in the Analyzer. The arrow next to Save offers Save As. Collapse a window to a thumbnail and hover over it to preview the screenshot.
+
+In the development build, use a Mac trackpad or a Windows Precision Touchpad to pan with two fingers or pinch to zoom around the pointer. Lift your fingers to switch gestures. If you pan too far, the image springs back along the affected axis. With system animations disabled, it returns immediately.
+
+Use the mouse wheel to zoom. Drag with the left mouse button to move the window when the whole image fits, or to pan when part of the image extends beyond the window.
 
 If no new valid screen frame arrives for two seconds, SeriousShot reports a capture timeout. Retry with the capture shortcut or menu. When the system is still finishing the previous capture, the app asks you to wait. Detailed logs show the capture stage and the underlying error.
 
@@ -150,7 +164,9 @@ Download the [macOS arm64 DMG for 0.2.8](https://github.com/OverDriveHuang/Serio
 3. Press the capture shortcut. When prompted, allow SeriousShot in **System Settings → Privacy & Security → Screen & System Audio Recording**. Some macOS versions call this **Screen Recording**. Follow any system prompt to quit and reopen the app.
 4. Press the shortcut again, select an area, and add any annotations. Copy or save the result, or open the Analyzer.
 
-SeriousShot 0.1.5 and later can check for updates and download and verify the installer. Open the downloaded DMG, quit SeriousShot, then drag the new app into Applications and choose **Replace**. To upgrade from 0.1.4 or earlier, download the current installer manually. If you installed an old copy elsewhere, remove it before launching the replacement.
+**Updating from 0.2.8 or earlier?** Replace the app manually once to get a version with Sparkle. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
+
+Once you have a version with Sparkle, SeriousShot downloads and verifies the full installer in the background. Choose **Install and Restart** to quit, update the app in place and reopen it. Choose **Later** or close the prompt to keep this version, even when you quit. Finish any recording or other active work first. macOS may ask for permission. If installation fails, check for updates again or download the full DMG from the releases page.
 
 The macOS app and DMG are signed with Apple Developer ID and notarized. If screen capture stops working after replacing the app and macOS still lists SeriousShot as allowed, follow these steps to renew the permission.
 

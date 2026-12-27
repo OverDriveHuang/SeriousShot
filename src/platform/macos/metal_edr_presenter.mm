@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <bit>
 #include <cmath>
 #include "platform/macos/macos_shared_source_buffer.hpp"
 #include "platform/macos/macos_gpu_source.hpp"
@@ -184,6 +185,13 @@ float3 extended_srgb_to_linear(float3 encoded) {
   return select(linear, -linear, encoded < 0.0f);
 }
 
+float3 linear_source_color(texture2d<float, access::read> source,
+    constant ShaderParameters& params, device const float4* float_source, uint2 gid) {
+  const float3 value = params.source_is_float32 != 0u ?
+      float_source[gid.y * params.width + gid.x].rgb : source.read(gid).rgb;
+  return params.source_is_linear != 0u ? value : extended_srgb_to_linear(value);
+}
+
 float3 clean_color(texture2d<float, access::read> source,
     constant ShaderParameters& params, device const uint4* spans,
     device const float4* samples, device const uint2* rows, device const float4* float_source, device const float4* palette, uint2 gid) {
@@ -195,10 +203,15 @@ float3 clean_color(texture2d<float, access::read> source,
     const uint4 span = spans[mid];
     if (pixel < span.x) hi = mid;
     else if (pixel >= span.x + span.y) lo = mid + 1;
-    else return span.w == 2u ? palette[span.z].rgb : samples[span.z + pixel - span.x].rgb;
+    else {
+      if (span.w == 0xffffffffu) return palette[span.z].rgb;
+      const float3 clean = samples[span.z + pixel - span.x].rgb;
+      if (span.w == 0u) return clean;
+      const float3 linear = linear_source_color(source, params, float_source, gid);
+      return clean + as_type<float>(span.w) * min(linear, float3(0.0f));
+    }
   }
-  const float3 value = params.source_is_float32 != 0u ? float_source[pixel].rgb : source.read(gid).rgb;
-  return params.source_is_linear != 0u ? value : extended_srgb_to_linear(value);
+  return linear_source_color(source, params, float_source, gid);
 }
 float3 apply_ui(float3 color, constant ShaderParameters& params, uint2 gid);
 float3 overlay_color(texture2d<float, access::read> source, constant ShaderParameters& params,
@@ -453,10 +466,11 @@ struct MacMetalEdrPresenter::Impl {
            (span.y==previous_y&&span.x<previous_end)||spans.size()>=UINT32_MAX)
           return invalid("clean_span_out_of_bounds");
         previous_y=span.y;previous_end=span.x+span.length;
+        if (!span.valid_preview_weights()) return invalid("invalid_preview_weights");
         auto& row=rows[std::size_t(span.y)];
         if(!row[1]) row[0]=std::uint32_t(spans.size());
-        ++row[1];
-        std::size_t offset=0;std::uint32_t kind=0;
+        std::size_t offset=0;
+        bool constant=false;
         if(span.native_samples) {
           if((native_samples&&native_samples!=span.native_samples)||!samples.empty()||
              !span.clean_composited||!span.edge_samples.empty()||
@@ -464,11 +478,11 @@ struct MacMetalEdrPresenter::Impl {
              std::size_t(span.length)>span.native_samples->sample_count()-span.native_sample_offset||
              span.native_sample_offset>UINT32_MAX-std::size_t(span.length))
             return invalid("invalid_native_samples");
-          native_samples=span.native_samples;offset=span.native_sample_offset;kind=1;
+          native_samples=span.native_samples;offset=span.native_sample_offset;
         } else if(span.edge_samples.empty()) {
           if(span.clean_composited||span.native_sample_offset) return invalid("invalid_constant_span");
           auto [it,inserted]=colors.try_emplace(span.color_srgb_rgb,std::uint32_t(palette.size()));
-          offset=it->second;kind=2;
+          offset=it->second;constant=true;
           if(inserted) palette.push_back(annotation_linear_sample(span,0));
         } else {
           if(native_samples||!span.clean_composited||span.edge_samples.size()!=std::size_t(span.length)||
@@ -480,8 +494,25 @@ struct MacMetalEdrPresenter::Impl {
           }
           offset=samples.size();samples.insert(samples.end(),span.edge_samples.begin(),span.edge_samples.end());
         }
-        spans.push_back({std::uint32_t(std::size_t(span.y)*request.width_px+span.x),
-                         std::uint32_t(span.length),std::uint32_t(offset),kind});
+        // Split only upload descriptors, leaving the native float4 buffer
+        // untouched. UINT32_MAX cannot encode a finite unmarked fraction.
+        const auto start=std::size_t(span.y)*request.width_px+std::size_t(span.x);
+        const auto length=std::size_t(span.length);
+        const auto& weights=span.preview_unmarked_weights;
+        for (std::size_t first=0; first<length;) {
+          std::size_t end=length;
+          std::uint32_t bits=constant ? UINT32_MAX : 0u;
+          if (!weights.empty()) {
+            bits=std::bit_cast<std::uint32_t>(weights[first]);
+            end=first+1;
+            while (end<length && weights[end]==weights[first]) ++end;
+          }
+          if (spans.size()>=UINT32_MAX) return invalid("clean_buffer_size_overflow");
+          spans.push_back({std::uint32_t(start+first),std::uint32_t(end-first),
+                           std::uint32_t(offset+first),bits});
+          ++row[1];
+          first=end;
+        }
       }
       const auto next_span_count=std::uint32_t(spans.size());
       if(spans.empty()) spans.push_back({0,0,0,0});

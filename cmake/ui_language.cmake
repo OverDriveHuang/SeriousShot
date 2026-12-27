@@ -15,6 +15,7 @@ foreach(_target IN ITEMS
     hdrshot_overlay_editor_widget_tests
     hdrshot_qt_overlay_host_tests
     hdrshot_pinned_screenshot_tests
+    hdrshot_recording_overlay_tests
     hdrshot_save_success_feedback_tests
     hdrshot_macos_pinned_screenshot_tests
     hdrshot_macos_analyzer_integration_tests
@@ -22,6 +23,7 @@ foreach(_target IN ITEMS
     hdrshot_macos_qt_overlay_window_tests
     hdrshot_macos_qt_input_platform_adapter_tests
     hdrshot_windows_capture_acceptance_tests
+    hdrshot_windows_analyzer_hwnd_smoke_tests
     hdrshot_windows_pinned_screenshot_tests
     hdrshot_windows_overlay_session_tests
     hdrshot_windows_qt_ports_tests)

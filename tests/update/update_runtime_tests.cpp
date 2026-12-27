@@ -1,5 +1,9 @@
 #include "ui/qt/ui_language_runtime.hpp"
 #include "platform/qt/update/qt_update_runtime.hpp"
+#ifdef Q_OS_MACOS
+#include "platform/qt/update/update_catalog_format.hpp"
+#include "ui/qt/settings_window.hpp"
+#endif
 #include "test_support.hpp"
 #include "ui/qt/update_window.hpp"
 #include <QApplication>
@@ -174,7 +178,6 @@ public:
   }
   static void configure(Runtime &r, const Trust &trust, const QString &root, Wire &wire) {
     r.state_path_ = root + "/state.json";
-    r.cache_path_ = root + "/cache.json";
     // A new instance must load the actual isolated persisted state, like the
     // production constructor, rather than retaining its default-path state.
     const auto state = read_json(r.state_path_);
@@ -182,6 +185,7 @@ public:
     QMetaObject::invokeMethod(
         r.worker_,
         [&] {
+          r.cache_path_ = root + "/cache.json";
           const auto cache = read_json(r.cache_path_);
           r.cache_ = cache ? cache.value() : QJsonObject{};
           r.envelope_ = QByteArray::fromBase64(r.cache_["envelope"].toString().toLatin1());
@@ -357,6 +361,260 @@ QByteArray catalog_revision(const Fixture &f, int revision, bool altered = false
   result["signature_base64"] = QString::fromLatin1(signature.toBase64());
   return QJsonDocument(result).toJson();
 }
+void invalid_catalog_signature_ui(bool english) {
+  for (const bool windows : {false, true}) {
+    for (const bool missing : {false, true}) {
+      Fixture f;
+      if (windows) {
+        f.identity.platform = "windows";
+        f.identity.architecture = "x64";
+        f.runtime = std::make_unique<Runtime>(
+            f.identity, std::make_unique<Installer>(), [] { return false; }, [] { return false; });
+        RuntimeTestAccess::configure(*f.runtime, f.trust, f.dir.path(), f.wire);
+      }
+      f.wire.catalog = catalog_revision(f, 2, false, [missing](auto &payload) {
+        auto t = payload["targets"].toArray().first().toObject();
+        const auto signature = QString::fromLatin1(QByteArray(64, 'x').toBase64());
+        t["sparkle_ed_signature"] = signature;
+        if (!missing)
+          t["sparkle_feed_signature"] = signature;
+        payload["targets"] = QJsonArray{t};
+      });
+      f.start();
+      const auto &view = f.runtime->coordinator().view();
+      f.await([&] { return view.phase == Phase::check_failed; });
+      HDRSHOT_CHECK(view.detail == (missing ? "sparkle_signature_fields" : "sparkle_feed_signature"));
+      HDRSHOT_CHECK(f.wire.checks == 1 && !f.wire.downloads);
+      auto &window = f.runtime->update_window();
+      const auto *status = window.findChild<QLabel *>("updateWindowStatus");
+      const QString detail = english ? "Could not verify this update. Check again or download it manually."
+                                     : "无法验证此更新，请重新检查更新或手动下载。";
+      HDRSHOT_CHECK(status->text() == (english ? "Update check failed: " : "检查更新失败：") + detail);
+      auto download = view;
+      download.phase = Phase::download_failed;
+      window.set_view(download);
+      HDRSHOT_CHECK(status->text() == (english ? "Download failed: " : "下载失败：") + detail);
+    }
+  }
+}
+#ifdef Q_OS_MACOS
+namespace {
+// Keep networking, signatures, slot persistence, event dispatch and the UI real.
+// The signed bytes here are not a DMG. Only mounting and Sparkle are substituted.
+struct SparkleFixture {
+  using Outcome = Result<bool, Error>;
+  struct Native final : Installer {
+    SparkleFixture &test;
+    explicit Native(SparkleFixture &t) : test(t) {}
+    QString install_identity() const override {
+      return test.moved ? QStringLiteral("moved") : QString::fromStdString(test.f.identity.install);
+    }
+    Outcome verify_host(const Identity &identity) const override {
+      ++test.host_checks;
+      if (identity.install != install_identity().toStdString() || identity.version != test.disk_version)
+        return Outcome::failure(failure("mac_host_changed"));
+      return Outcome::success(true);
+    }
+    Outcome preflight(Slot &slot, const Candidate &candidate) override {
+      ++test.preflights;
+      if (!slot.lock || candidate != test.f.c || QThread::currentThread() == qApp->thread())
+        return Outcome::failure(failure("invalid_preflight"));
+      if (test.refuse)
+        return Outcome::failure(failure("mac_bundle_signature"));
+      return Outcome::success(true);
+    }
+    Outcome install(Slot &, const Candidate &, const QByteArray &, std::function<bool()>) override {
+      ++test.manual_calls;
+      return Outcome::failure(failure("unexpected_manual_install"));
+    }
+  };
+  struct Driver final : MacSparkleDriver {
+    SparkleFixture &test;
+    explicit Driver(SparkleFixture &t) : test(t) {}
+    void start(const Candidate &c, const QString &archive, const QByteArray &feed,
+               MacSparkleCallbacks callbacks) override {
+      ++test.starts;
+      test.inputs_ok = QThread::currentThread() == qApp->thread() && c == test.f.c &&
+                       archive == test.path("payload.dmg") && !feed.isEmpty() &&
+                       feed == signed_sparkle_feed(c, test.f.trust.public_key);
+      test.callbacks = std::move(callbacks);
+    }
+  };
+  int starts{}, quits{};
+  std::atomic<int> preflights{}, manual_calls{}, host_checks{};
+  Version disk_version{0, 1, 4};
+  bool busy{}, inputs_ok{};
+  std::atomic_bool refuse{}, moved{}, gate{};
+  MacSparkleCallbacks callbacks;
+  std::optional<Outcome> reply;
+  Fixture f;
+
+  explicit SparkleFixture(bool valid_archive = true, bool legacy = false) {
+    if (!legacy) {
+      f.wire.archive = "isolated signed archive";
+      f.c.asset_size = static_cast<std::uint64_t>(f.wire.archive.size());
+      f.c.sha256 = QCryptographicHash::hash(f.wire.archive, QCryptographicHash::Sha256)
+                       .toHex().toStdString();
+      const auto sign = [this](const QByteArray &bytes) {
+        HDRSHOT_CHECK(!bytes.isEmpty());
+        QByteArray sig(crypto_sign_BYTES, 0);
+        HDRSHOT_CHECK(crypto_sign_detached(reinterpret_cast<unsigned char *>(sig.data()), nullptr,
+            reinterpret_cast<const unsigned char *>(bytes.constData()),
+            static_cast<unsigned long long>(bytes.size()),
+            reinterpret_cast<const unsigned char *>(f.secret_key.constData())) == 0);
+        return sig.toBase64().toStdString();
+      };
+      f.c.sparkle_ed_signature = sign(valid_archive ? f.wire.archive : QByteArray("other"));
+      f.c.sparkle_feed_signature = sign(catalog_format::sparkle_body(f.c));
+      f.wire.catalog = catalog_revision(f, 2, false, [this](auto &payload) {
+        auto t = payload["targets"].toArray().first().toObject();
+        t["sha256"] = QString::fromStdString(f.c.sha256);
+        t["asset_size"] = double(f.c.asset_size);
+        t["sparkle_ed_signature"] = QString::fromStdString(f.c.sparkle_ed_signature);
+        t["sparkle_feed_signature"] = QString::fromStdString(f.c.sparkle_feed_signature);
+        payload["targets"] = QJsonArray{t};
+      });
+    }
+    create_runtime();
+  }
+  void create_runtime() {
+    f.runtime.reset();
+    f.runtime = std::make_unique<Runtime>(
+        f.identity, std::make_unique<Native>(*this), [this] { return busy; },
+        [this] { ++quits; return true; }, nullptr, std::make_unique<Driver>(*this));
+    RuntimeTestAccess::configure(*f.runtime, f.trust, f.dir.path(), f.wire);
+  }
+  QString path(const QString &name) const { return f.dir.filePath(name); }
+  QJsonObject slot() const { return read_json(path("slot.json")).value(); }
+  const View &view() const { return f.runtime->coordinator().view(); }
+  QPushButton *primary() { return f.runtime->update_window().findChild<QPushButton *>("updateWindowPrimary"); }
+  void await_phase(Phase p) { f.await([&] { return view().phase == p; }); }
+  void ready() {
+    f.start();
+    await_phase(Phase::ready);
+    HDRSHOT_CHECK(!f.runtime->manual_install() && !f.runtime->quit_blocked());
+    HDRSHOT_CHECK(!f.runtime->barrier_active() && f.wire.downloads == 1);
+  }
+  void begin() {
+    const auto before = starts;
+    primary()->click();
+    HDRSHOT_CHECK(f.runtime->quit_blocked() && f.runtime->barrier_active());
+    f.await([&] { return starts == before + 1; });
+    HDRSHOT_CHECK(view().phase == Phase::preparing && inputs_ok && !quits && !manual_calls);
+  }
+  void recheck() {
+    reply.reset();
+    callbacks.recheck([this](Outcome result) { reply = std::move(result); });
+    f.await([&] { return reply.has_value(); });
+    HDRSHOT_CHECK(f.runtime->quit_blocked() && f.runtime->update_operation_active());
+  }
+  void approve() {
+    recheck();
+    HDRSHOT_CHECK(*reply && reply->value());
+    const auto record = slot();
+    HDRSHOT_CHECK(record["phase"] == "ready");
+    for (const auto *name : {"owner", "channel", "generation", "key", "version"})
+      HDRSHOT_CHECK(record["sparkle_handoff"].toObject()[name] == record[name]);
+    callbacks.will_install();
+    HDRSHOT_CHECK(view().phase == Phase::installing && !f.runtime->quit_blocked() && host_checks >= 2);
+    HDRSHOT_CHECK(f.runtime->barrier_active() && !quits && !manual_calls);
+  }
+  void fail(Error error) {
+    callbacks.failed(std::move(error));
+    f.await([&] { return !f.runtime->barrier_active(); });
+    HDRSHOT_CHECK(!f.runtime->quit_blocked() && view().error.has_value());
+    HDRSHOT_CHECK(!slot().contains("sparkle_handoff") && !QFileInfo::exists(path("operation.lock")));
+  }
+};
+
+void sparkle_ui(bool english) {
+  SparkleFixture t;
+  t.ready();
+  auto &window = t.f.runtime->update_window();
+  const auto label = [&](const char *name) { return window.findChild<QLabel *>(name)->text(); };
+  HDRSHOT_CHECK(t.primary()->text() == (english ? "Install and Restart" : "安装并重启"));
+  HDRSHOT_CHECK(window.findChild<QPushButton *>("updateWindowSecondary")->text() ==
+                (english ? "Later" : "稍后"));
+  t.begin();
+  HDRSHOT_CHECK(label("updateWindowDetail") ==
+                (english ? "Closing this window won’t cancel the update." : "关闭此窗口不会取消更新。"));
+  t.fail(failure("mac_sparkle_permission", ErrorCode::permission_denied));
+  HDRSHOT_CHECK(label("updateWindowDetail").contains(english ? "permissions" : "权限"));
+  HDRSHOT_CHECK(t.primary()->isEnabled());
+  HDRSHOT_CHECK(window.findChild<QPushButton *>("openReleasesButton")->text() ==
+                (english ? "Download Manually ↗" : "前往官网下载 ↗"));
+  t.begin();
+  t.approve();
+  HDRSHOT_CHECK(label("updateWindowStatus") ==
+                (english ? "Installing and restarting…" : "正在安装并重启…"));
+  HDRSHOT_CHECK(t.f.wire.downloads == 1);
+}
+
+void sparkle_pending_ui(bool english) {
+  SparkleFixture t;
+  t.ready();
+  t.begin();
+  auto &runtime = *t.f.runtime;
+  auto &window = runtime.update_window();
+  auto *close = window.findChild<QPushButton *>("updateWindowSecondary");
+  const auto *status = window.findChild<QLabel *>("updateWindowStatus");
+  const auto *detail = window.findChild<QLabel *>("updateWindowDetail");
+  const auto pending = [&](bool installing) {
+    const auto generation = t.view().generation;
+    const auto checks = t.f.wire.checks.load();
+    const auto starts = t.starts;
+    close->click();
+    HDRSHOT_CHECK(!window.isVisible() && t.callbacks.pending);
+    t.callbacks.pending();
+    t.callbacks.pending();
+    HDRSHOT_CHECK(!window.isVisible() && !t.view().error && t.view().installation_pending);
+    runtime.coordinator().cancel();
+    runtime.coordinator().install();
+    runtime.coordinator().tick(QDateTime::currentSecsSinceEpoch());
+    runtime.show_details();
+    HDRSHOT_CHECK(t.view().phase == (installing ? Phase::installing : Phase::preparing));
+    HDRSHOT_CHECK(t.view().generation == generation && runtime.barrier_active());
+    HDRSHOT_CHECK(runtime.quit_blocked() == !installing && !RuntimeTestAccess::has_confirmation(runtime));
+    HDRSHOT_CHECK(window.isVisible() && close->isEnabled() && !t.primary()->isVisible());
+    HDRSHOT_CHECK(!t.primary()->isEnabled() && t.starts == starts && t.f.wire.checks == checks);
+    HDRSHOT_CHECK(!t.quits && !t.manual_calls && t.f.wire.downloads == 1);
+    HDRSHOT_CHECK(detail->isVisible() && detail->text().contains(english ? "Don’t force quit" : "请勿强制退出"));
+    if (installing) {
+      HDRSHOT_CHECK(status->text() == (english ? "Waiting for SeriousShot to quit…" : "正在等待 SeriousShot 退出…"));
+      HDRSHOT_CHECK(detail->text().contains(english ? "Quit SeriousShot" : "退出 SeriousShot"));
+    } else {
+      HDRSHOT_CHECK(status->text() == (english ? "Waiting for the installer…" : "正在等待安装结果…"));
+      HDRSHOT_CHECK(detail->text().contains("macOS"));
+      HDRSHOT_CHECK(detail->text().contains(english ? "wait for confirmation" : "等待确认"));
+    }
+  };
+  pending(false);
+  t.callbacks.will_install(); // No approval yet.
+  HDRSHOT_CHECK(runtime.quit_blocked() && t.view().installation_pending);
+  const auto first = t.callbacks;
+  t.fail(failure("mac_sparkle_cancelled", ErrorCode::operation_cancelled));
+  first.pending();
+  HDRSHOT_CHECK(!t.view().installation_pending && t.view().phase == Phase::deferred);
+  HDRSHOT_CHECK(status->text() == (english ? "Installation canceled" : "安装已取消"));
+  t.begin();
+  first.pending();
+  HDRSHOT_CHECK(!t.view().installation_pending && runtime.quit_blocked());
+  t.recheck();
+  HDRSHOT_CHECK(*t.reply && t.reply->value());
+  pending(false);
+  t.callbacks.will_install();
+  HDRSHOT_CHECK(!t.view().installation_pending && t.view().phase == Phase::installing);
+  HDRSHOT_CHECK(!runtime.quit_blocked() && runtime.barrier_active());
+  pending(true);
+  t.fail(failure("mac_sparkle_failed"));
+  HDRSHOT_CHECK(!t.view().installation_pending && t.primary()->isEnabled());
+  HDRSHOT_CHECK(t.view().phase == Phase::deferred && !runtime.barrier_active());
+  t.begin();
+  t.approve();
+  HDRSHOT_CHECK(t.starts == 3 && t.f.wire.downloads == 1);
+}
+} // namespace
+#endif
 int main(int argc, char **argv) {
   if (!qEnvironmentVariableIsSet("HDRSHOT_UPDATE_NATIVE"))
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -400,6 +658,11 @@ int main(int argc, char **argv) {
   };
   if (app.arguments().contains("--english"))
     return hdrshot::test::run({
+        {"English invalid signatures stay diagnostic on both platforms", [] { invalid_catalog_signature_ui(true); }},
+#ifdef Q_OS_MACOS
+        {"English Sparkle actions, permission error and explicit retry", [] { sparkle_ui(true); }},
+        {"English pending installation, late callbacks and explicit retry", [] { sparkle_pending_ui(true); }},
+#endif
         {"English rollback keeps version, distinct reason and native error", rollback_details},
         {"English check shows rate limit separately from denied access", [] {
           for (const bool limited : {false, true}) {
@@ -487,6 +750,257 @@ int main(int argc, char **argv) {
     return app.exec();
   }
   return hdrshot::test::run({
+      {"Chinese invalid signatures stay diagnostic on both platforms", [] { invalid_catalog_signature_ui(false); }},
+#ifdef Q_OS_MACOS
+      {"Chinese Sparkle actions, permission error and explicit retry", [] { sparkle_ui(false); }},
+      {"Chinese pending installation, late callbacks and explicit retry", [] { sparkle_pending_ui(false); }},
+      {"Language restart remains blocked until installation failure or cancellation is confirmed", [] {
+         SparkleFixture t;
+         auto &runtime = *t.f.runtime;
+         int restarts{};
+         const auto restart = [&] { ++restarts; return true; };
+         t.busy = true;
+         HDRSHOT_CHECK(runtime.request_language_restart(restart) == UiRestartOutcome::busy);
+         t.busy = false;
+         HDRSHOT_CHECK(runtime.request_language_restart([] { return false; }) == UiRestartOutcome::cancelled);
+         t.ready();
+         t.begin();
+         HDRSHOT_CHECK(runtime.request_language_restart(restart) == UiRestartOutcome::busy);
+         t.callbacks.pending();
+         HDRSHOT_CHECK(runtime.request_language_restart(restart) == UiRestartOutcome::busy);
+         t.approve();
+         HDRSHOT_CHECK(!runtime.quit_blocked() && runtime.request_language_restart(restart) == UiRestartOutcome::busy);
+         t.callbacks.pending();
+         HDRSHOT_CHECK(runtime.request_language_restart(restart) == UiRestartOutcome::busy && !restarts);
+         t.fail(failure("mac_sparkle_cancelled", ErrorCode::operation_cancelled));
+         HDRSHOT_CHECK(runtime.request_language_restart(restart) == UiRestartOutcome::accepted && restarts == 1);
+       }},
+      {"Sparkle starts only after explicit consent and never redownloads a deferred package", [] {
+         SparkleFixture t;
+         t.f.wire.reply_delay_ms = 50;
+         t.f.runtime->show_details();
+         t.f.await([&] { return t.f.wire.downloads == 1; });
+         t.f.runtime->update_window().close();
+         t.await_phase(Phase::ready);
+         HDRSHOT_CHECK(!t.starts && !t.preflights && !t.f.runtime->quit_blocked());
+         t.f.runtime->update_window().close();
+         t.await_phase(Phase::deferred);
+         t.create_runtime();
+         t.ready();
+         t.f.runtime->update_window().findChild<QPushButton *>("updateWindowSecondary")->click();
+         HDRSHOT_CHECK(!t.starts && !t.preflights && t.view().phase == Phase::deferred);
+         t.create_runtime();
+         t.ready();
+         t.busy = true;
+         t.f.runtime->coordinator().tick(QDateTime::currentSecsSinceEpoch());
+         HDRSHOT_CHECK(!t.primary()->isEnabled());
+         t.f.runtime->coordinator().install();
+         HDRSHOT_CHECK(!t.starts && !t.preflights && !t.f.runtime->barrier_active());
+         t.busy = false;
+         t.f.runtime->coordinator().tick(QDateTime::currentSecsSinceEpoch());
+         t.f.wire.catalog_status = 304;
+         t.begin();
+         t.f.runtime->update_window().close();
+         t.f.runtime->coordinator().cancel();
+         t.f.runtime->coordinator().install();
+         t.f.runtime->show_details();
+         HDRSHOT_CHECK(t.f.runtime->quit_blocked() && t.f.wire.checks == 4 && t.starts == 1);
+         t.callbacks.will_install(); // Out of order: the last check is still mandatory.
+         HDRSHOT_CHECK(t.f.runtime->quit_blocked());
+         t.approve();
+         HDRSHOT_CHECK(t.f.wire.checks == 5 && t.f.wire.downloads == 1 && t.preflights == 1);
+       }},
+      {"Sparkle rejects unsigned targets, invalid archives, failed preflight and late busy", [] {
+         for (int mode = 0; mode != 6; ++mode) {
+           SparkleFixture t(mode != 1, mode == 0);
+           if (mode == 0) {
+             t.f.start();
+             t.await_phase(Phase::download_failed);
+             HDRSHOT_CHECK(!t.starts && !t.preflights && !t.f.wire.downloads);
+             continue;
+           }
+           t.ready();
+           if (mode == 2) t.refuse = true;
+           if (mode == 3) t.moved = true;
+           if (mode == 4) {
+             auto record = t.slot();
+             record["generation"] = "42";
+             HDRSHOT_CHECK(save_json(t.path("slot.json"), record));
+           }
+           t.primary()->click();
+           if (mode == 5) t.busy = true;
+           t.f.await([&] { return t.view().error.has_value(); });
+           HDRSHOT_CHECK(!t.starts && !t.manual_calls && !t.quits && !t.f.runtime->quit_blocked());
+           HDRSHOT_CHECK(!t.f.runtime->barrier_active() && !QFileInfo::exists(t.path("operation.lock")));
+           HDRSHOT_CHECK(t.preflights == ((mode == 2 || mode == 5) ? 1 : 0));
+           HDRSHOT_CHECK(t.view().error->safe_context.contains("update_ui_id"));
+         }
+       }},
+      {"Final Sparkle decision rejects withdrawal, changed signature, network, busy or stale receipt", [] {
+         for (int mode = 0; mode != 9; ++mode) {
+           SparkleFixture t;
+           t.ready();
+           t.begin();
+           if (mode == 0 || mode == 1)
+             t.f.wire.catalog = catalog_revision(t.f, 3, false, [mode](auto &payload) {
+               auto target = payload["targets"].toArray().first().toObject();
+               target["sparkle_feed_signature"] = QString::fromLatin1(QByteArray(64, 'x').toBase64());
+               payload["targets"] = mode ? QJsonArray{target} : QJsonArray{};
+             });
+           if (mode == 2) t.f.wire.catalog = "unverified";
+           if (mode == 3) {
+             RuntimeTestAccess::metadata_budget(*t.f.runtime, 50);
+             t.f.wire.catalog_gate = &t.gate;
+           }
+           if (mode == 4) t.busy = true;
+           if (mode == 5) t.moved = true;
+           if (mode == 6) {
+             auto record = t.slot();
+             record["generation"] = "99";
+             HDRSHOT_CHECK(save_json(t.path("slot.json"), record));
+           }
+           if (mode == 7) {
+             QFile payload(t.path("payload.dmg"));
+             HDRSHOT_CHECK(payload.open(QIODevice::WriteOnly) && payload.write("bad") == 3);
+           }
+           if (mode == 8) t.disk_version = {0, 1, 6};
+           t.recheck();
+           HDRSHOT_CHECK(!*t.reply);
+           t.callbacks.will_install();
+           HDRSHOT_CHECK(t.f.runtime->quit_blocked() && t.view().phase == Phase::preparing);
+           t.fail(t.reply->error());
+           HDRSHOT_CHECK(t.view().phase == (mode == 4 ? Phase::deferred : Phase::check_failed));
+           HDRSHOT_CHECK(t.starts == 1 && t.f.wire.checks == 3 && !t.quits);
+           if (mode == 6) HDRSHOT_CHECK(t.slot()["generation"] == "99");
+           if (mode == 0) {
+             t.primary()->click();
+             t.await_phase(Phase::idle);
+             HDRSHOT_CHECK(!t.view().candidate && t.starts == 1);
+           }
+         }
+       }},
+      {"A Sparkle handoff cannot proceed without saving its pending receipt", [] {
+         SparkleFixture t;
+         t.ready();
+         t.begin();
+         const auto path = t.path("slot.json");
+         QFile record(path);
+         const auto permissions = record.permissions();
+         HDRSHOT_CHECK(record.setPermissions(QFileDevice::ReadOwner));
+         t.recheck();
+         HDRSHOT_CHECK(record.setPermissions(permissions));
+         HDRSHOT_CHECK(!*t.reply && t.reply->error().safe_context.at("update_ui_id") ==
+                                      "update.detail.mac.save_failed");
+         t.fail(t.reply->error());
+         HDRSHOT_CHECK(t.view().phase == Phase::deferred && t.primary()->isEnabled());
+         t.begin();
+         t.approve();
+       }},
+      {"A stale install click must not clear a different installation's pending receipt", [] {
+         SparkleFixture t;
+         t.ready();
+         auto foreign = t.slot();
+         foreign["owner"] = "another-installation";
+         foreign["generation"] = "17";
+         QJsonObject marker;
+         for (const auto *name : {"owner", "channel", "key", "generation", "version"})
+           marker[name] = foreign.value(name);
+         foreign["sparkle_handoff"] = marker;
+         HDRSHOT_CHECK(save_json(t.path("slot.json"), foreign));
+         t.primary()->click();
+         t.await_phase(Phase::check_failed);
+         HDRSHOT_CHECK(!t.starts && !t.preflights && !t.f.runtime->quit_blocked());
+         HDRSHOT_CHECK(t.slot() == foreign);
+       }},
+      {"Sparkle failure while a catalog reply is queued cannot approve a retry", [] {
+         SparkleFixture t;
+         t.ready();
+         t.begin();
+         t.f.wire.catalog_gate = &t.gate;
+         bool approved{};
+         t.callbacks.recheck([&](auto result) { approved = result && result.value(); });
+         t.f.await([&] { return t.f.wire.checks == 3; });
+         t.fail(failure("mac_sparkle_timeout"));
+         t.gate = true;
+         t.begin();
+         HDRSHOT_CHECK(!approved && t.f.runtime->quit_blocked() && !t.slot().contains("sparkle_handoff"));
+         t.approve();
+         HDRSHOT_CHECK(!approved && t.starts == 2);
+       }},
+      {"Canceled, failed and late Sparkle callbacks cannot authorize another session", [] {
+         SparkleFixture t;
+         t.ready();
+         t.begin();
+         auto first = t.callbacks;
+         t.fail(failure("mac_sparkle_cancelled", ErrorCode::operation_cancelled));
+         HDRSHOT_CHECK(t.view().phase == Phase::deferred && t.primary()->isEnabled());
+         t.begin();
+         first.failed(failure("mac_sparkle_failed"));
+         first.will_install();
+         int declined{};
+         first.recheck([&](auto result) { if (!result) ++declined; });
+         HDRSHOT_CHECK(declined == 1 && t.f.runtime->quit_blocked() && t.starts == 2);
+         t.approve();
+         t.callbacks.will_install();
+         t.fail(failure("mac_sparkle_failed"));
+         HDRSHOT_CHECK(t.view().phase == Phase::deferred && t.primary()->isEnabled());
+         t.begin();
+         t.approve();
+         HDRSHOT_CHECK(t.f.wire.downloads == 1 && t.starts == 3);
+       }},
+      {"Sparkle destructor declines a pending check, releases lock and ignores late callbacks", [] {
+         SparkleFixture t;
+         t.ready();
+         t.begin();
+         t.f.wire.catalog_gate = &t.gate;
+         int declined{};
+         t.callbacks.recheck([&](auto result) { if (!result) ++declined; });
+         t.f.await([&] { return t.f.wire.checks == 3; });
+         QElapsedTimer elapsed;
+         elapsed.start();
+         t.f.runtime.reset();
+         HDRSHOT_CHECK(elapsed.elapsed() < 2000 && declined == 1);
+         t.callbacks.pending();
+         t.callbacks.will_install();
+         t.callbacks.failed(failure("mac_sparkle_failed"));
+         t.callbacks.recheck([&](auto result) { if (!result) ++declined; });
+         HDRSHOT_CHECK(declined == 2 && !t.quits && !QFileInfo::exists(t.path("operation.lock")));
+         HDRSHOT_CHECK(!t.slot().contains("sparkle_handoff"));
+       }},
+      {"Sparkle startup confirms only a matching ready installation; old versions ask again", [] {
+         for (int mode = 0; mode != 6; ++mode) {
+           SparkleFixture t;
+           t.ready();
+           t.begin();
+           t.approve();
+           t.f.runtime.reset();
+           if (mode != 1) t.disk_version = t.f.identity.version = t.f.c.version;
+           if (mode == 2) t.f.identity.install = "another-installation";
+           if (mode >= 3) {
+             auto record = t.slot();
+             if (mode == 3) record["channel"] = "stable";
+             if (mode == 4) record["generation"] = "22";
+             if (mode == 5) record["key"] = "different";
+             HDRSHOT_CHECK(save_json(t.path("slot.json"), record));
+           }
+           t.create_runtime(); // Constructing an app alone is not readiness.
+           HDRSHOT_CHECK(t.slot().contains("sparkle_handoff") && QFileInfo::exists(t.path("payload.dmg")));
+           t.f.start();
+           if (mode == 1) {
+             t.await_phase(Phase::ready);
+             HDRSHOT_CHECK(t.view().error.has_value() && t.starts == 1 && !t.f.runtime->quit_blocked());
+             HDRSHOT_CHECK(t.f.wire.downloads == 1 && !t.slot().contains("sparkle_handoff"));
+             t.begin();
+             t.approve();
+             continue;
+           }
+           t.f.await([&] { return t.view().phase == Phase::idle && t.view().last_success > 0; });
+           HDRSHOT_CHECK(t.slot().contains("sparkle_handoff") == (mode != 0));
+           HDRSHOT_CHECK(QFileInfo::exists(t.path("payload.dmg")) == (mode != 0));
+           HDRSHOT_CHECK(t.slot()["phase"] == (mode ? "ready" : "empty"));
+         }
+       }},
+#endif
       {"Chinese rollback keeps version, distinct reason and native error", rollback_details},
       {"one settings details click immediately checks and repeated click shares task", [] {
          Fixture f; f.wire.catalog_delay_ms = 50;

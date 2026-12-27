@@ -1,4 +1,5 @@
 #include "ui/qt/recording_overlay.hpp"
+#include "ui/qt/ui_language_runtime.hpp"
 #include "application/capture_interaction_session.hpp"
 #include "platform/qt/qt_capture_recording_exclusion.hpp"
 #include "platform/qt/qt_export_task_executor.hpp"
@@ -9,6 +10,7 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QCursor>
 #include <QAbstractItemView>
 #include <QElapsedTimer>
 #include <QEnterEvent>
@@ -265,6 +267,111 @@ void check_recording_roi(const Fixture& f, PixelRect expected) {
   HDRSHOT_CHECK(f.backend.pending.size() == 1);
   const auto& selection = f.backend.pending.front().first.selection;
   HDRSHOT_CHECK(selection.display.id == DisplayId{1} && selection.local_pixels == expected);
+}
+
+QWidget* recording_surface_on(const RecordingScreen& screen) {
+  for (auto* widget : QApplication::topLevelWidgets())
+    if (widget->isVisible() && widget->objectName() == "recordingSelectionSurface" &&
+        widget->geometry() == screen.screen->geometry()) return widget;
+  return nullptr;
+}
+
+void open_dual_recording(Fixture& f, RecordingCatalog& catalog, int trigger) {
+  HDRSHOT_CHECK(QGuiApplication::platformName() == "offscreen");
+  const auto screens = QGuiApplication::screens();
+  HDRSHOT_CHECK(screens.size() == 2 && screens.front() == QApplication::primaryScreen());
+  escape(f.surface);
+  f.backend.defer_queries = true;
+  auto right = primary_recording_screen();
+  right.screen = screens.at(1);
+  const auto bounds = right.screen->geometry();
+  HDRSHOT_CHECK(screens.front()->geometry().right() + 1 == bounds.left());
+  right.display.id = {2};
+  right.display.desktop_frame_points = {double(bounds.x()), double(bounds.y()),
+                                         double(bounds.width()), double(bounds.height())};
+  right.display.capture_size_px = {bounds.width() * 2, bounds.height() * 2};
+  f.screens.push_back(right);
+
+  // Cursor movement is confined to the offscreen plugin's two virtual displays.
+  QCursor::setPos(screens.at(trigger)->geometry().center());
+  HDRSHOT_CHECK(QGuiApplication::screenAt(QCursor::pos()) == screens.at(trigger));
+  const auto open = [&] { f.overlay.open(f.screens, f.prefs, {SessionId{505}, &catalog}); };
+  auto request = trigger == 0 ? f.overlay.prepare_panel_request(open, [] {})
+                              : f.overlay.prepare_hotkey(RecordingClock::now(), open, [] {});
+  HDRSHOT_CHECK(bool(request));
+  request();
+  qApp->processEvents();
+  HDRSHOT_CHECK(catalog.requests.size() == 1);
+  const auto& displays = catalog.requests.front().displays.displays;
+  HDRSHOT_CHECK(displays.size() == 2);
+  for (const auto& screen : f.screens) {
+    HDRSHOT_CHECK(recording_surface_on(screen));
+    HDRSHOT_CHECK(std::ranges::find(displays, screen.display) != displays.end());
+  }
+}
+
+void first_press_picks_the_display_for_drag_or_window_click() {
+  enum class Gesture { manual_drag, drag_from_window, click_window };
+  for (const auto target : {1, 0}) {
+    for (const auto gesture : {Gesture::manual_drag, Gesture::drag_from_window, Gesture::click_window}) {
+      RecordingCatalog catalog;
+      Fixture f;
+      open_dual_recording(f, catalog, 1 - target);
+      if (gesture != Gesture::manual_drag) {
+        catalog.complete(0, {front_candidate, {2, DisplayId{2}, back_window, 1}});
+        qApp->processEvents();
+      }
+      const auto& screen = f.screens.at(target);
+      auto* surface = recording_surface_on(screen);
+      HDRSHOT_CHECK(surface);
+      QCursor::setPos(surface->mapToGlobal(window_point));
+      hover_recording_surface(surface, window_point);
+      HDRSHOT_CHECK(f.backend.pending.empty());
+      press_recording_surface(surface, window_point);
+      HDRSHOT_CHECK(!f.toolbar->isVisible() && f.backend.pending.empty());
+
+      PixelRect expected = target == 1 ? back_window : front_window;
+      QPoint end = window_point;
+      if (gesture != Gesture::click_window) {
+        // Qt keeps the grab on the originating surface across the seam.
+        end = {target == 1 ? -50 : surface->width() + 50, 192};
+        QCursor::setPos(surface->mapToGlobal(end));
+        HDRSHOT_CHECK(QGuiApplication::screenAt(QCursor::pos()) == f.screens.at(1 - target).screen.data());
+        mouse(surface, QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+        expected = target == 1 ? PixelRect{0, 180, 200, 204}
+                               : PixelRect{200, 180, screen.display.capture_size_px.width - 200, 204};
+      }
+      release_recording_surface(surface, end);
+      HDRSHOT_CHECK(f.toolbar->isVisible() && f.backend.pending.size() == 1);
+      const auto& selection = f.backend.pending.front().first.selection;
+      HDRSHOT_CHECK(selection.display == screen.display && selection.local_pixels == expected);
+      escape(surface);
+    }
+  }
+}
+
+void abandoned_first_press_allows_a_different_display() {
+  for (const bool cancelled : {false, true}) {
+    RecordingCatalog catalog;
+    Fixture f;
+    open_dual_recording(f, catalog, 0);
+    auto* right = recording_surface_on(f.screens.back());
+    HDRSHOT_CHECK(right);
+    press_recording_surface(right, window_point);
+    if (cancelled) {
+      QEvent ungrab(QEvent::UngrabMouse);
+      QApplication::sendEvent(right, &ungrab);
+      release_recording_surface(right, {286, 192});
+    } else {
+      release_recording_surface(right, window_point);
+    }
+    HDRSHOT_CHECK(f.backend.pending.empty());
+    auto* left = recording_surface_on(f.screens.front());
+    HDRSHOT_CHECK(left);
+    drag(left, {31, 41}, {286, 192});
+    check_recording_roi(f, {62, 82, 510, 302});
+    escape(left);
+  }
 }
 
 // Fixture geometry is in logical points. Sample the centre of each point in
@@ -1275,6 +1382,52 @@ void recording_blocks_screenshots_until_result_and_release() {
   HDRSHOT_CHECK(exclusion.blocks_capture());
   f.backend.update(attempt, RecordingReleased{});
   HDRSHOT_CHECK(!exclusion.blocks_capture());
+}
+
+void recording_hides_previous_save_until_cancel_failure_or_release() {
+  QtUiLanguageRuntime language;
+  HDRSHOT_CHECK(language.initialize(*qApp, UiLanguage::english, [] { return UiLanguage::english; }).has_value());
+  Fixture f;
+  escape(f.surface);
+  f.feedback.completed_video("/tmp/previous.mp4", SaveSuccessFeedback::capture(nullptr));
+  qApp->processEvents();
+  auto *host = top_level("saveSuccessFeedbackHost");
+  HDRSHOT_CHECK(host && host->isVisible());
+  auto *text = host->findChild<QLabel *>("saveSuccessFeedback");
+  HDRSHOT_CHECK(text && text->text().contains("previous.mp4"));
+  const auto open = [&] { f.overlay.open(f.screens, f.prefs); f.find_surface(); };
+  const auto hotkey = [&] {
+    auto action = f.overlay.prepare_hotkey(RecordingClock::now(), open, [] {});
+    HDRSHOT_CHECK(static_cast<bool>(action));
+    action();
+    qApp->processEvents();
+  };
+  hotkey();
+  HDRSHOT_CHECK(f.overlay.selecting() && !host->isVisible());
+  escape(f.surface);
+  HDRSHOT_CHECK(!f.overlay.busy() && host->isVisible());
+  hotkey();
+  f.select();
+  f.backend.on_start = [&] { HDRSHOT_CHECK(!host->isVisible()); };
+  hotkey();
+  const auto failed = f.backend.request->attempt;
+  f.backend.update(failed, RecordingFailure{{ErrorCode::capture_failed, "test",
+      Retryability::after_user_action, {{"reason", "recording_first_sync"}}}, {}});
+  f.backend.update(failed, RecordingReleased{});
+  qApp->processEvents();
+  HDRSHOT_CHECK(f.overlay.selecting() && host->isVisible());
+  hotkey();
+  const auto retry = *f.backend.request;
+  HDRSHOT_CHECK(retry.attempt != failed);
+  f.backend.update(retry.attempt, RecordingFirstFrame{retry.resolved, {}, RecordingClock::now()});
+  HDRSHOT_CHECK(f.overlay.recording() && !host->isVisible());
+  hotkey();
+  f.backend.update(retry.attempt, RecordingReceipt{retry.resolved, {}, "/tmp/new.mp4"});
+  qApp->processEvents();
+  HDRSHOT_CHECK(!host->isVisible());
+  f.backend.update(retry.attempt, RecordingReleased{});
+  qApp->processEvents();
+  HDRSHOT_CHECK(host->isVisible() && text->text().contains("previous.mp4"));
 }
 
 void deferred_recording_input_keeps_its_original_intent() {
@@ -2884,6 +3037,10 @@ void recording_controls_remain_available_without_a_protection_generation() {
 
 int main(int argc, char** argv) {
   QApplication app(argc, argv);
+  if (app.arguments().contains("--trigger-display"))
+    return hdrshot::test::run({
+        {"first press chooses the recording display for seam drags and window clicks", first_press_picks_the_display_for_drag_or_window_click},
+        {"cancelled or empty first selections allow another display", abandoned_first_press_allows_a_different_display}});
 #ifdef Q_OS_WIN
   if (app.arguments().contains("--windows-hover-hit-test"))
     return hdrshot::test::run({{"Windows recording hover retains mouse input", windows_hover_hit_test}});
@@ -2917,6 +3074,7 @@ int main(int argc, char** argv) {
                             {"default window adapter keeps a visible full-screen border", no_exclusion_support_keeps_the_legacy_border_visible},
                             {"quit forwards confirmation boundary and waits for release", quit_preserves_confirmation_cutoff_and_waits_for_release},
                             {"recording blocks screenshots through result and release", recording_blocks_screenshots_until_result_and_release},
+                            {"re-recording suspends save feedback", recording_hides_previous_save_until_cancel_failure_or_release},
                             {"deferred hotkeys and menu retain their original intent", deferred_recording_input_keeps_its_original_intent},
                             {"native callback after release ignores a press during Saving", hotkey_callback_after_release_keeps_saving_press_ignored},
                             {"native stop preserves the attempt timeline across sleep", native_stop_uses_attempt_anchor_across_sleep},

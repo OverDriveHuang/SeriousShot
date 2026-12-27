@@ -52,11 +52,19 @@ public:
   // Inspect the existing child without creating a native surface or hiding the
   // fixture overlay. Used only to observe presentation lifecycle events.
   [[nodiscard]] QWidget *presentation_widget() const { return surface_; }
-  [[nodiscard]] bool dragging() const { return pressed_; }
+  [[nodiscard]] bool dragging() const { return pressed_.has_value(); }
+  [[nodiscard]] bool physical_drag() const {
+    return pressed_ == Qt::MouseEventNotSynthesized;
+  }
   [[nodiscard]] bool transient_visible() const;
 
   void fit();
+  void pan_by(QPointF delta);
   void zoom_at(QPointF local, double factor);
+  static QPointF wheel_pan_delta(QPoint pixels, QPoint angle) {
+    return pixels.isNull() ? QPointF(angle) / 8. : QPointF(pixels);
+  }
+  void apply_wheel_delta(const QWheelEvent &, bool use_angle_only = false);
   bool cancel_gesture();
   void set_report_mode(bool active);
   [[nodiscard]] QImage retained_overlay(double pixel_ratio);
@@ -131,7 +139,7 @@ private:
   bool ellipse_{};
   int sample_size_{1};
   bool report_mode_{};
-  bool pressed_{};
+  std::optional<Qt::MouseEventSource> pressed_;
   bool moved_{};
   bool multi_gesture_{};
   bool multi_touch_active_{};

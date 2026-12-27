@@ -15,19 +15,33 @@ class Binding final : public QObject, public QAbstractNativeEventFilter {
       std::shared_ptr<AnalysisPresenterPort> presenter,
       std::shared_ptr<WindowsDisplayStateService> displays,
       std::function<void()> redraw, std::function<void(Error)> error,
-      std::function<void()> recovered)
+      std::function<void()> recovered, WindowsFrameObserver frames)
       : QObject(&owner), owner_(&owner), surface_(&surface),
         presenter_(std::move(presenter)), displays_(std::move(displays)),
-        redraw_(std::move(redraw)), error_(std::move(error)), recovered_(std::move(recovered)) {
+        redraw_(std::move(redraw)), error_(std::move(error)), recovered_(std::move(recovered)),
+        frames_(std::move(frames)) {
     setObjectName("windowsSourceDisplayBinding");
     target_timer_.setSingleShot(true);
     connect(&target_timer_, &QTimer::timeout, this, [this] { bind_target(); });
     owner.installEventFilter(this);
     surface.installEventFilter(this);
     qApp->installNativeEventFilter(this);
+    if (frames_.failed || frames_.recovered) {
+      // The worker only queues. Revocation in ~Binding synchronizes with the
+      // enqueue, and QObject removes undelivered events on destruction.
+      set_windows_frame_callback(*presenter_, [this](std::uint64_t id, std::optional<Error> error) {
+        QMetaObject::invokeMethod(this, [this,id,error=std::move(error)] {
+          if (!current_target() || !acknowledge_windows_frame(*presenter_, id, !error)) return;
+          if (error) {
+            if (frames_.failed) frames_.failed(*error);
+          } else if (frames_.recovered) frames_.recovered();
+        }, Qt::QueuedConnection);
+      });
+    }
     bind_target();
   }
   ~Binding() override {
+    if (frames_.failed || frames_.recovered) set_windows_frame_callback(*presenter_, {});
     target_timer_.stop();
     if (qApp) qApp->removeNativeEventFilter(this);
     if (token_) displays_->unsubscribe(token_);
@@ -69,6 +83,22 @@ class Binding final : public QObject, public QAbstractNativeEventFilter {
   void schedule_target() {
     if (!target_timer_.isActive()) target_timer_.start(0);
   }
+  // A Move/WinIdChange can arrive before its coalesced rebind timer.
+  // Neither a queued display notification nor a completed frame belongs
+  // to the new monitor during that interval. Rebind outside the callback.
+  bool current_target() {
+    if (!owner_ || !surface_) return false;
+    const auto hwnd = std::uintptr_t(surface_->internalWinId());
+    const auto native = reinterpret_cast<HWND>(hwnd);
+    if (!hwnd || !IsWindow(native)) return false;
+    if (hwnd == hwnd_ && reinterpret_cast<std::uintptr_t>(
+            MonitorFromWindow(native, MONITOR_DEFAULTTONEAREST)) == monitor_) return true;
+    // The window can return to the old monitor before the timer fires.
+    // A dropped service result still needs a new subscription in that case.
+    refresh_binding_ = true;
+    schedule_target();
+    return false;
+  }
   void bind_target() {
     if (!owner_ || !surface_) return;
     if (surface_window_ != surface_->windowHandle()) {
@@ -80,7 +110,8 @@ class Binding final : public QObject, public QAbstractNativeEventFilter {
     if (!hwnd || !IsWindow(reinterpret_cast<HWND>(hwnd))) return;
     const auto monitor = reinterpret_cast<std::uintptr_t>(
         MonitorFromWindow(reinterpret_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST));
-    if (hwnd == hwnd_ && monitor == monitor_ && token_) return;
+    if (hwnd == hwnd_ && monitor == monitor_ && token_ && !refresh_binding_) return;
+    refresh_binding_ = false;
     hwnd_ = hwnd; monitor_ = monitor;
     set_windows_analysis_display_target(*presenter_, hwnd_, monitor_, ++binding_, {});
     // Keep the old subscription until the new one receives the cached monitor
@@ -89,7 +120,7 @@ class Binding final : public QObject, public QAbstractNativeEventFilter {
     const auto expected = binding_;
     const QPointer<Binding> guard(this);
     token_ = displays_->subscribe(monitor_, [guard, expected](auto result) {
-      if (!guard || expected != guard->binding_) return;
+      if (!guard || expected != guard->binding_ || !guard->current_target()) return;
       if (!result) {
         // Keep the last successful swapchain image, but suspend new frames
         // until a later notification recovers a valid target state.
@@ -113,10 +144,12 @@ class Binding final : public QObject, public QAbstractNativeEventFilter {
   std::function<void()> redraw_;
   std::function<void(Error)> error_;
   std::function<void()> recovered_;
+  WindowsFrameObserver frames_;
   QTimer target_timer_;
   WindowsDisplayStateService::Token token_{};
   std::uintptr_t hwnd_{}, monitor_{};
   std::uint64_t binding_{};
+  bool refresh_binding_{};
 };
 } // namespace
 
@@ -124,13 +157,14 @@ Result<bool, Error> bind_windows_source_display(QWidget &owner, QWidget &surface
     std::shared_ptr<AnalysisPresenterPort> presenter,
     std::shared_ptr<WindowsDisplayStateService> displays,
     std::function<void()> request_present, std::function<void(Error)> report_error,
-    std::function<void()> clear_display_error) {
+    std::function<void()> clear_display_error, WindowsFrameObserver frames) {
   if (!presenter || !displays || !IsWindow(reinterpret_cast<HWND>(surface.winId())))
     return Result<bool, Error>::failure({ErrorCode::presenter_failed,
         "WindowsSourceDisplayBinding", Retryability::after_recreate,
         {{"reason", "invalid_surface_or_service"}}});
   new Binding(owner, surface, std::move(presenter), std::move(displays),
-      std::move(request_present), std::move(report_error), std::move(clear_display_error));
+      std::move(request_present), std::move(report_error), std::move(clear_display_error),
+      std::move(frames));
   return Result<bool, Error>::success(true);
 }
 } // namespace hdrshot

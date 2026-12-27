@@ -7,6 +7,7 @@
 
 #include "domain/annotation/annotation_style_policy.hpp"
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -92,6 +93,16 @@ struct ShapeTransform {
   friend bool operator==(const ShapeTransform&, const ShapeTransform&) = default;
 };
 
+// Geometry remains in the pixel grid where it was last edited. A different
+// selection is a projection of that geometry, never a destructive conversion.
+struct AnnotationGrid {
+  double x{}, y{}, scale{1};
+  PixelRect clip{};
+  // Equal outer rectangles can still include different displays after a move.
+  std::vector<PixelRect> allowed{};
+  friend bool operator==(const AnnotationGrid&,const AnnotationGrid&) = default;
+};
+
 struct AnnotationObject {
   ObjectId id{};
   AnnotationKind kind{AnnotationKind::rectangle};
@@ -101,6 +112,8 @@ struct AnnotationObject {
   std::optional<ArrowGeometry> arrow_geometry;
   ShapeTransform transform{};
   std::optional<BrushGeometry> brush_geometry;
+  AnnotationGrid grid{};
+  double fixed_pixels_per_dip{}; // Windows stroke origin. Zero follows the output grid.
 
   friend bool operator==(const AnnotationObject&, const AnnotationObject&) = default;
 };
@@ -187,18 +200,27 @@ class AnnotationDocument {
  public:
   [[nodiscard]] static AnnotationDocument empty();
 
-  [[nodiscard]] const AnnotationDocumentSnapshot& snapshot() const noexcept { return current_; }
+  [[nodiscard]] const AnnotationDocumentSnapshot& snapshot() const noexcept {
+    return projection_ ? visible_ : current_;
+  }
+
+  [[nodiscard]] AnnotationGrid grid() const { return grid_; }
+  using Projection = std::function<Result<bool,Error>(AnnotationObject&)>;
+  [[nodiscard]] Result<bool,Error> set_grid(AnnotationGrid grid, Projection projection);
 
   [[nodiscard]] static Result<AnnotationDocument, Error> apply(
       const AnnotationDocument& document,
       const AnnotationCommand& command);
 
  private:
+  AnnotationGrid grid_{};
+  Projection projection_;
+  AnnotationDocumentSnapshot visible_;
   AnnotationDocumentSnapshot current_;
   std::vector<AnnotationDocumentSnapshot> undo_stack_;
   std::vector<AnnotationDocumentSnapshot> redo_stack_;
 
-  void refresh_history_flags();
+  Result<bool,Error> refresh_history_flags();
 };
 
 }  // namespace hdrshot

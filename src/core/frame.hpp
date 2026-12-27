@@ -44,6 +44,9 @@ struct DisplaySnapshot {
   PixelSize capture_size_px{};
   DisplayDynamicRange dynamic_range{DisplayDynamicRange::sdr};
 
+  bool desktop_origin_in_pixels{};
+  std::string display_identity{};
+
   friend bool operator==(const DisplaySnapshot&, const DisplaySnapshot&) = default;
 };
 
@@ -94,6 +97,8 @@ struct CanonicalFrameSegment {
   // Explicit capture provenance; generated/non-opted-in linear sources stay strict.
   bool capture_sdr_tolerance{};
   bool capture_frozen_sdr{};
+  bool desktop_origin_in_pixels{};
+  std::string display_identity{};
 };
 
 struct FrozenDesktop {

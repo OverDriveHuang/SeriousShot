@@ -4,6 +4,7 @@
 #include "platform/windows/windows_d3d.hpp"
 #include "platform/windows/windows_source_display_binding.hpp"
 #include "platform/windows/windows_pinned_decoration.hpp"
+#include "platform/windows/windows_pinned_gestures.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/pinned_screenshot_preview.hpp"
 #include <QApplication>
@@ -61,7 +62,7 @@ private:
 Result<bool,Error> attach(PinnedScreenshotWindow &window,
     std::shared_ptr<AnalysisPresenterPort> presenter,
     std::shared_ptr<DiagnosticsPort> diagnostics,
-    std::shared_ptr<WindowsDisplayStateService> displays) {
+    std::shared_ptr<WindowsDisplayStateService> displays, WindowsFrameObserver frames) {
   const auto hwnd=reinterpret_cast<HWND>(window.source_view()->presentation_surface()->winId());
   if (!IsWindow(hwnd))
     return Result<bool,Error>::failure({ErrorCode::presenter_failed,
@@ -80,14 +81,16 @@ Result<bool,Error> attach(PinnedScreenshotWindow &window,
     return QSize(int(client.right - client.left), int(client.bottom - client.top));
   };
   const QPointer<PinnedScreenshotWindow> guard(&window);
-  return bind_windows_source_display(window,*window.source_view()->presentation_surface(),
+  auto binding = bind_windows_source_display(window,*window.source_view()->presentation_surface(),
       std::move(presenter),std::move(displays),
       [guard] { if (guard && !guard->is_closed()) guard->refresh_presentation(); },
       [guard,diagnostics](Error error) {
         record_diagnostic_failure(diagnostics.get(),"pin.display_state",error);
         //% "Could not update the display color state."
-        if (guard && !guard->is_closed()) guard->show_display_error(qtTrId("pinned.error.display_color_failed"));
-      }, [guard] { if (guard) guard->clear_display_error(); });
+        if (guard && !guard->is_closed()) guard->set_display_binding_error(qtTrId("pinned.error.display_color_failed"));
+      }, [guard] { if (guard) guard->set_display_binding_error({}); }, std::move(frames));
+  if (binding) new WindowsPinnedGestures(window, std::move(diagnostics));
+  return binding;
 }
 } // namespace
 
@@ -103,14 +106,16 @@ Result<PreparedPinnedScreenshot,Error> prepare_windows_pinned_screenshot(
   WindowsLinearP3RangeProbe range;
   auto prepared=AnalysisWorkflow::prepare(snapshot,*backend.value().port,&range);
   if (!prepared) return Result<PreparedPinnedScreenshot,Error>::failure(prepared.error());
-  auto captured=snapshot.target_display_id.value==0
-      ? FrameCropper::view(*snapshot.frozen_desktop,snapshot.selection)
-      : FrameCropper::view_display(*snapshot.frozen_desktop,snapshot.target_display_id,snapshot.selection);
-  if (!captured) return Result<PreparedPinnedScreenshot,Error>::failure(captured.error());
-  auto original=windows_snapshot_with_capture_range(prepared.value().original,
-                                                   captured.value().display_dynamic_range);
-  if (!original) return Result<PreparedPinnedScreenshot,Error>::failure(original.error());
-  prepared.value().original=std::move(original.value());
+  if (!prepared.value().original.composed_hdr.has_value()) {
+    auto captured=snapshot.target_display_id.value==0
+        ? FrameCropper::view(*snapshot.frozen_desktop,snapshot.selection)
+        : FrameCropper::view_display(*snapshot.frozen_desktop,snapshot.target_display_id,snapshot.selection);
+    if (!captured) return Result<PreparedPinnedScreenshot,Error>::failure(captured.error());
+    auto original=windows_snapshot_with_capture_range(prepared.value().original,
+                                                     captured.value().display_dynamic_range);
+    if (!original) return Result<PreparedPinnedScreenshot,Error>::failure(original.error());
+    prepared.value().original=std::move(original.value());
+  }
   const auto shared_displays=std::make_shared<std::shared_ptr<WindowsDisplayStateService>>(displays);
   PreparedPinnedScreenshot result;
   for(auto &aux:result.auxiliary) {
@@ -134,17 +139,16 @@ Result<PreparedPinnedScreenshot,Error> prepare_windows_pinned_screenshot(
   result.image=std::move(prepared.value());
   result.presenter=std::move(backend.value().presenter);
   const auto presenter=result.presenter;
-  result.observe_errors=[presenter](std::function<void(Error)> callback) {
-    const QPointer<QObject> dispatch(qApp);
-    set_windows_analysis_presenter_error_callback(*presenter,
-        [dispatch,callback=std::move(callback)](Error error) {
-          if (dispatch) QMetaObject::invokeMethod(dispatch,
-              [callback,error=std::move(error)] { callback(error); },Qt::QueuedConnection);
-        });
+  auto frames=std::make_shared<WindowsFrameObserver>();
+  result.observe_errors=[frames](std::function<void(Error)> callback) {
+    frames->failed=std::move(callback);
   };
-  result.attach_window=[presenter,diagnostics,shared_displays](PinnedScreenshotWindow &window) {
+  result.observe_recovered=[frames](std::function<void()> callback) {
+    frames->recovered=std::move(callback);
+  };
+  result.attach_window=[presenter,diagnostics,shared_displays,frames](PinnedScreenshotWindow &window) {
     if(!*shared_displays)*shared_displays=std::make_shared<WindowsDisplayStateService>(nullptr,diagnostics);
-    return attach(window,presenter,diagnostics,*shared_displays);
+    return attach(window,presenter,diagnostics,*shared_displays,*frames);
   };
   return Result<PreparedPinnedScreenshot,Error>::success(std::move(result));
 }

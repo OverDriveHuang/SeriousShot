@@ -42,7 +42,10 @@ std::optional<PixelRect> window_at(
   const WindowCandidate* front = nullptr;
   for (const auto& window : snapshot.candidates) {
     const auto r = window.bounds_px;
-    if (window.token == 0 || window.display_id != display || !usable(r) || r.x < 0 || r.y < 0)
+    // The minimum selection size is not a minimum occlusion width. Even
+    // one column of an overlapping tool window must block the window below.
+    const bool valid = window.role == WindowHitRole::blocker ? !r.empty() : usable(r);
+    if (window.token == 0 || window.display_id != display || !valid || r.x < 0 || r.y < 0)
       continue;
     // Wider arithmetic also makes malformed adapter records harmless here.
     if (point.x < r.x || point.y < r.y ||

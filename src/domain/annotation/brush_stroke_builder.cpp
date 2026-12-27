@@ -10,7 +10,8 @@ Error invalid(ErrorCode code = ErrorCode::invalid_input) {
 } // namespace
 Result<bool, Error> BrushStrokeBuilder::begin(ObjectId id, BrushStyle style,
                                               StrokePoint p, PixelRect clip,
-                                              AnnotationScale scale) {
+                                              AnnotationScale scale, AnnotationGrid grid,
+                                              double fixed_scale) {
   if (!valid_style(AnnotationKind::brush, style) ||
       !valid_annotation_clip(clip) || !std::isfinite(p.x) ||
       !std::isfinite(p.y) || std::abs(p.x) > 1e9 || std::abs(p.y) > 1e9 ||
@@ -18,6 +19,8 @@ Result<bool, Error> BrushStrokeBuilder::begin(ObjectId id, BrushStyle style,
     return Result<bool, Error>::failure(invalid());
   try {
     BrushStrokeBuilder candidate;
+    candidate.grid_ = grid;
+    candidate.fixed_scale_ = fixed_scale;
     candidate.metadata_ = BrushPreview{{}, id, style, clip, scale, 1};
     annotation_allocation_checkpoint(AnnotationAllocationStage::point_growth);
     candidate.points_.push_back(p);
@@ -135,6 +138,8 @@ BrushStrokeBuilder::finish(StrokePoint final) {
         std::make_shared<const BrushPath>(std::vector<StrokePoint>(points_));
     AnnotationObject object;
     object.id = metadata_->id;
+    object.grid = grid_;
+    object.fixed_pixels_per_dip = fixed_scale_;
     object.kind = AnnotationKind::brush;
     object.style = metadata_->style;
     object.brush_geometry = BrushGeometry{path};

@@ -9,7 +9,9 @@
 #include "domain/color/capture_edr_boundary.hpp"
 #include "application/export_workflow.hpp"
 #include "application/overlay_input_recovery.hpp"
+#include "application/selection_history.hpp"
 #include "ui/qt/overlay_editor_widget.hpp"
+#include "ui/qt/desktop_overlay_session.hpp"
 #include "ui/qt/qt_overlay_window_port.hpp"
 #include <QKeyEvent>
 #include <QApplication>
@@ -32,7 +34,12 @@ inline void print_overlay_error(const Error& error) {
 // Shared editor/model/preview/completion wiring. The native port never owns
 // selection policy, annotation geometry, output format or export snapshots.
 class QtOverlayHost final : public QWidget {
+  friend class DesktopOverlaySession;
+  std::shared_ptr<DesktopOverlaySession> desktop_;
  public:
+  [[nodiscard]] std::shared_ptr<const SelectionPlan> current_desktop_plan() const {
+    return desktop_ ? desktop_->current() : nullptr;
+  }
   MagnifierSampler::Counters magnifier_counters() const{return magnifier_sampler_.counters();}
   MagnifierPreview magnifier_preview() const{return magnifier_;}
   void set_diagnostics(std::shared_ptr<hdrshot::DiagnosticsPort> diagnostics) {
@@ -114,6 +121,12 @@ class QtOverlayHost final : public QWidget {
       hdrshot::SettingsSnapshot export_settings) {
     export_requested_ = std::move(callback);
     export_settings_ = std::move(export_settings);
+    if (editor_) editor_->set_completion_bindings({
+        export_settings_.enter_completion_action, export_settings_.double_click_completion_action});
+  }
+
+  void set_history_navigation(std::shared_ptr<SelectionHistoryNavigation> navigation) {
+    history_navigation_ = std::move(navigation);
   }
 
   void set_finished(Finished callback) {
@@ -185,6 +198,7 @@ class QtOverlayHost final : public QWidget {
       std::shared_ptr<hdrshot::PreviewPresenterPort> presenter,
       std::shared_ptr<std::atomic<std::uint64_t>> operation_sequence) {
     hide_magnifier();
+    magnified_preview_.reset();
     frozen_desktop_ = payload.frozen_desktop;
     presenter_ = std::move(presenter);
     operation_sequence_ = std::move(operation_sequence);
@@ -212,6 +226,9 @@ class QtOverlayHost final : public QWidget {
     editor_->setGeometry(rect());
     editor_->setObjectName(QStringLiteral("overlayEditor"));
     editor_->set_window_candidates(payload.window_snapshot, target_display_id_);
+    editor_->set_history_requested([this](bool back) {
+      if (desktop_) desktop_->navigate(*this,back);
+    });
     editor_->set_initial_gesture_changed([this](bool begin) {
       return !initial_gesture_changed_ || initial_gesture_changed_(target_display_id_, begin);
     });
@@ -221,7 +238,8 @@ class QtOverlayHost final : public QWidget {
     });
     annotation_render_plan_ = editor_->annotation_render_plan();
     editor_->set_interaction_started([this] {
-      return !interaction_allowed_ || interaction_allowed_(target_display_id_);
+      return !system_dialog_active_ && !exporting_ &&
+          (!interaction_allowed_ || interaction_allowed_(target_display_id_));
     });
     editor_->set_preview_changed(
         [this](
@@ -242,7 +260,7 @@ class QtOverlayHost final : public QWidget {
                         ? 0U
                         : annotation_render_plan_->ordered_layers.size())
                 << '\n';
-      if (establishes_selection && selection_established_) {
+      if (!desktop_ && establishes_selection && selection_established_) {
         selection_established_(target_display_id_);
       }
       present();
@@ -283,6 +301,15 @@ class QtOverlayHost final : public QWidget {
           target_display_id_, export_settings_.save_format, export_settings_.pq_diffuse_white,
           export_settings_.hdr_pq_precision, export_settings_.ultra_hdr_jpeg_quality,
           clean_content_, annotation_document_.revision};
+      if (desktop_ && desktop_->virtual_canvas()) {
+        snapshot.selection_plan = desktop_->current();
+        snapshot.clean_content.reset();
+      }
+      if (!DesktopOverlaySession::preflight(*this,snapshot,command)) return;
+      if (snapshot.selection_plan) {
+        dispatch_completion(command,std::move(snapshot));
+        return;
+      }
       if (async_clean_cache_ && annotation_render_plan_) {
         exporting_ = true; hide_magnifier(); editor_->setEnabled(false);
         //% "Preparing image…"
@@ -346,6 +373,9 @@ class QtOverlayHost final : public QWidget {
     if (!target || (target != this && !isAncestorOf(target))) return false;
     RecoveryPointerEvent kind;
     switch (event->type()) {
+      case QEvent::UngrabMouse:
+        if (desktop_) desktop_->ungrab(*this,target);
+        return false;
       case QEvent::MouseButtonPress: kind = RecoveryPointerEvent::press; break;
       case QEvent::MouseButtonDblClick: kind = RecoveryPointerEvent::double_click; break;
       case QEvent::MouseMove: kind = RecoveryPointerEvent::move; break;
@@ -357,6 +387,12 @@ class QtOverlayHost final : public QWidget {
     const auto action = recovery_->pointer(kind);
     if (action == RecoveryPointerAction::forward) {
       if (!editor_) return false;
+      // Child controls may consume a press without passing it to the canvas.
+      // A held Copy button must keep its original target until release.
+      if (desktop_ && desktop_->filter_left_button(*this,target,*mouse)) {
+        event->accept();
+        return true;
+      }
       // The window position survives propagation from a grabbed child.
       // Qt can round the parent's local position, and a global round trip
       // can also lose the fractional part of the window origin.
@@ -408,7 +444,7 @@ class QtOverlayHost final : public QWidget {
   }
 
   void keyPressEvent(QKeyEvent* event) override {
-    if (exporting_) {
+    if (exporting_ || system_dialog_active_) {
       event->accept();
       return;
     }
@@ -420,6 +456,18 @@ class QtOverlayHost final : public QWidget {
     if (interaction_locked_) {
       event->accept();
       return;
+    }
+    // A platform window may have focus before its editor does. Avoid
+    // redispatching ignored keys that bubbled up from input controls.
+    if (capture_active_ && editor_ && editor_->isEnabled() && focusWidget() == this &&
+        !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
+      const auto key = QtInputPlatformAdapter::overlay_key(*event, FocusContext::overlay);
+      if (InputMapper::editor_shortcut(key) || InputMapper::map(key)) {
+        if (!recovery_->pending() && !recovery_->swallowing())
+          QApplication::sendEvent(editor_, event);
+        event->accept();
+        return;
+      }
     }
     QWidget::keyPressEvent(event);
   }
@@ -441,6 +489,9 @@ class QtOverlayHost final : public QWidget {
   void dispatch_completion(UiCommand command, ExportSnapshot snapshot) {
       exporting_ = true;
       const QPointer<QtOverlayHost> guard(this);
+      const auto publication = history_navigation_ ? history_navigation_->publication(
+          command, snapshot, snapshot.selection_plan ? snapshot.selection_plan.get() :
+              current_desktop_plan().get()) : nullptr;
       if (command == hdrshot::UiCommand::analyze || command == hdrshot::UiCommand::pin_screenshot) {
         const bool pin = command == hdrshot::UiCommand::pin_screenshot;
         editor_->setEnabled(false);
@@ -450,7 +501,8 @@ class QtOverlayHost final : public QWidget {
             //% "Preparing analysis…"
             qtTrId("capture.export.preparing_analysis"), false);
         (pin ? pin_requested_ : analysis_requested_)(std::move(snapshot),
-            [guard, pin](Result<bool, Error> result) {
+            [guard, pin, publication](Result<bool, Error> result) {
+              if (publication) publication->opened(result);
               if (!guard) return;
               guard->exporting_ = false;
               if (result && result.value()) { guard->finish_capture(); return; }
@@ -467,7 +519,8 @@ class QtOverlayHost final : public QWidget {
       const bool dispatched = export_requested_(
           command,
           std::move(snapshot),
-          [guard](ExportResult result) mutable {
+          [guard, publication](ExportResult result) mutable {
+        if (publication) publication->published(result);
         if (guard != nullptr) {
           guard->handle_export_completed(std::move(result));
         }
@@ -518,7 +571,7 @@ class QtOverlayHost final : public QWidget {
   }
   void request_magnifier(QPointF position) {
     if(!editor_ || !capture_active_ || interaction_locked_ || system_dialog_active_ || exporting_ || recovery_->pending() || recovery_->swallowing() ||
-       !export_settings_.analysis_defaults.magnifier_enabled || !editor_->magnifier_applicable()) {hide_magnifier();return;}
+       !export_settings_.analysis_defaults.magnifier_enabled || (!editor_->magnifier_applicable() && !(desktop_ && desktop_->selecting()))) {hide_magnifier();return;}
     const auto* segment=target_segment();if(!segment)return;
     // The full-screen editor has integral DIP dimensions. Its rounded
     // right/bottom edges need not coincide with the frozen pixel grid.
@@ -660,6 +713,7 @@ class QtOverlayHost final : public QWidget {
     if (!capture_active_ || !isVisible() || system_dialog_active_) return;
     hide_magnifier();
     recovery_->interrupt();
+    if (desktop_) desktop_->interrupt();
     if (editor_) editor_->interrupt_pointer_gesture();
   }
   void handle_export_completed(ExportResult exported) {
@@ -727,6 +781,7 @@ class QtOverlayHost final : public QWidget {
       return false;
     }
     clean_content_ = std::move(result.value());
+    if (editor_) editor_->set_preview_fallback(false);
     const auto counts = clean_cache_->counters();
     record_diagnostic_stage(diagnostics_.get(), session_id_, OperationId{}, "overlay", "clean_content", "success", {
         {"contentBuilds", std::to_string(counts.content_builds)},
@@ -736,14 +791,23 @@ class QtOverlayHost final : public QWidget {
     return true;
   }
 
-  void present() {
+  void present(bool retry_clean = true) {
     if (!capture_active_ || presenter_ == nullptr || frozen_desktop_ == nullptr ||
         operation_sequence_ == nullptr) {
       return;
     }
+    if (desktop_ && desktop_->present(*this)) return;
     if (async_clean_cache_ && annotation_render_plan_) {
       const auto plan = annotation_render_plan_;
       if (clean_ready_plan_ != plan) {
+        // Inline magnifiers are part of the underlay. Remove the lens from
+        // the last submitted frame without waiting for the next composition
+        // or mixing its new geometry with the previous annotation pixels.
+        if (!magnifier_.visible && magnified_preview_) {
+          auto previous = std::move(*magnified_preview_);
+          previous.magnifier = {};
+          publish_preview(std::move(previous));
+        }
         const auto epoch = editor_->annotation_preview_epoch();
         if (clean_pending_plan_ == plan && clean_pending_epoch_ == epoch)
           return;
@@ -752,23 +816,21 @@ class QtOverlayHost final : public QWidget {
         const auto ticket = ++clean_requested_;
         const auto saved_selection = selection_;
         const auto saved_document = annotation_document_;
-        const auto saved_magnifier =
-            magnifier_card_ ? MagnifierPreview{} : magnifier_;
         const QPointer<QtOverlayHost> guard(this);
         const auto source=frozen_desktop_;
         async_clean_cache_->preview(
             source, target_display_id_, plan,
-            [guard, plan, source, epoch, ticket, saved_selection,
-             saved_document, saved_magnifier](auto result) {
+            [guard, plan, source, epoch, ticket, retry_clean, saved_selection,
+             saved_document](auto result) {
               if (!guard || !guard->capture_active_ ||
-                  guard->frozen_desktop_ != source || !guard->editor_)
+                  guard->frozen_desktop_ != source || !guard->editor_ ||
+                  ticket <= guard->clean_publication_floor_)
                 return;
               if (guard->annotation_preview_optimization_) {
                 if (guard->editor_->annotation_preview_epoch() != epoch ||
                     guard->annotation_document_.revision !=
                         saved_document.revision ||
-                    guard->selection_ != saved_selection ||
-                    ticket <= guard->clean_published_)
+                    guard->selection_ != saved_selection)
                   return;
               } else if (guard->annotation_render_plan_ != plan)
                 return;
@@ -783,23 +845,35 @@ class QtOverlayHost final : public QWidget {
                   record_diagnostic_failure(guard->diagnostics_.get(),
                                             "overlay.clean_content",
                                             result.error());
+                  if (guard->desktop_ && guard->desktop_->current() &&
+                      ticket == guard->clean_requested_ && guard->annotation_render_plan_ == plan) {
+                    guard->desktop_->present_without_clean_content(*guard);
+                    // A transient failure while resizing must not leave the
+                    // previous crop on screen. Retry this exact preview once.
+                    if (retry_clean) guard->present(false);
+                  }
                 }
                 return;
               }
               guard->clean_content_ = std::move(result.value());
+              guard->editor_->set_preview_fallback(false);
               guard->clean_ready_plan_ = plan;
               if (guard->annotation_preview_optimization_) {
-                guard->clean_published_ = ticket;
+                guard->clean_publication_floor_ = ticket;
                 guard->publish_preview(hdrshot::PreviewModel{
                     guard->session_id_, source, saved_selection, saved_document,
                     hdrshot::OverlayStyle{}, source->display_generation,
-                    guard->initial_highlight_, guard->clean_content_, saved_magnifier});
+                    guard->initial_highlight_, guard->clean_content_,
+                    guard->magnifier_card_ ? MagnifierPreview{} : guard->magnifier_});
               } else
                 guard->present();
             });
         return;
       }
-    } else if (!refresh_clean_content()) return;
+    } else if (!refresh_clean_content()) {
+      if (desktop_) desktop_->present_without_clean_content(*this);
+      return;
+    }
     publish_preview(hdrshot::PreviewModel{
         session_id_,
         frozen_desktop_,
@@ -815,12 +889,8 @@ class QtOverlayHost final : public QWidget {
 
   void publish_preview(hdrshot::PreviewModel model) {
     const auto operation_id = next_operation_id();
-    presenter_->present(
-        hdrshot::PresentPreviewRequest{
-            operation_id,
-            std::move(model),
-            target_display_id_,
-        },
+    hdrshot::PresentPreviewRequest request{operation_id, std::move(model), target_display_id_};
+    presenter_->present(request,
         [operation_id, session = session_id_, log = diagnostics_](
             hdrshot::Result<hdrshot::PresentReceipt, hdrshot::Error> result) {
           if (!result) {
@@ -836,6 +906,10 @@ class QtOverlayHost final : public QWidget {
             print_overlay_error(result.error());
           }
         });
+    if (async_clean_cache_ && desktop_ && request.model.magnifier.visible)
+      magnified_preview_ = std::move(request.model);
+    else
+      magnified_preview_.reset();
   }
 
   [[nodiscard]] hdrshot::OperationId next_operation_id() const {
@@ -854,12 +928,13 @@ class QtOverlayHost final : public QWidget {
   hdrshot::SessionId session_id_{};
   hdrshot::SelectionSnapshot selection_{};
   std::shared_ptr<OverlayInputRecovery> recovery_;
+  std::shared_ptr<SelectionHistoryNavigation> history_navigation_;
   hdrshot::AnnotationDocumentSnapshot annotation_document_{};
   std::shared_ptr<const hdrshot::AnnotationRenderPlan> annotation_render_plan_;
   std::unique_ptr<CleanContentCache> clean_cache_;
   CleanContentRef clean_content_;
   bool annotation_preview_optimization_{false};
-  std::uint64_t clean_requested_{}, clean_published_{}, clean_pending_epoch_{};
+  std::uint64_t clean_requested_{}, clean_publication_floor_{}, clean_pending_epoch_{};
   std::unique_ptr<AsyncCleanContentCache> async_clean_cache_;
   std::shared_ptr<const AnnotationRenderPlan> clean_ready_plan_, clean_pending_plan_;
   hdrshot::PreviewHighlight initial_highlight_{};
@@ -883,6 +958,7 @@ class QtOverlayHost final : public QWidget {
   std::uint64_t card_generation_{};
   PixelSize card_size_{};
   MagnifierPreview magnifier_{};
+  std::optional<PreviewModel> magnified_preview_;
   std::uint64_t magnifier_input_sequence_{}, magnifier_revision_{};
   MagnifierReadout magnifier_readout_{};
   QTimer magnifier_readout_timer_;

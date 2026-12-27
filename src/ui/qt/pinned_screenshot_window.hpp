@@ -2,9 +2,12 @@
 #include "application/input_mapper.hpp"
 #include "domain/analysis/types.hpp"
 #include "domain/pinned_screenshot_defaults.hpp"
+#include "ui/qt/export_status.hpp"
+#include "ui/qt/pinned_pan_axis.hpp"
 #include <QTimer>
 #include <QWidget>
 #include <functional>
+#include <optional>
 
 class QLabel;
 class QToolButton;
@@ -33,6 +36,11 @@ public:
   AnalyzerSourceView *source_view() const { return source_; }
   analysis::SourceView presentation_view() const;
   void set_busy(bool);
+  void finish_export(bool delivered);
+  void finish_analysis(const QString &error);
+  void show_delivery_error(const QString &);
+  void set_preflight_error(QString);
+  void set_display_binding_error(const QString &message);
   void show_error(QString);
   void show_display_error(QString);
   void clear_display_error();
@@ -44,6 +52,7 @@ public:
   std::function<void(UiCommand)> action_requested;
   std::function<void(bool)> topmost_changed;
   std::function<void()> front_requested;
+  std::function<bool()> reduced_motion;
 protected:
   bool eventFilter(QObject *, QEvent *) override;
   void resizeEvent(QResizeEvent *) override;
@@ -55,14 +64,44 @@ private:
   void reveal_toolbar();
   void set_collapsed(bool);
   void layout_status(bool ensure_height = false);
+  void update_error(bool reveal = true);
   void update_theme();
   void restore_cursors();
   bool image_fully_visible() const;
   void cancel_interaction();
+  void gesture_changed(bool active);
+  bool handle_gesture(QEvent *);
+  void pan(QPointF delta, bool momentum = false);
+  void release_pan();
+  void stop_pan(bool settle = false);
+  void update_pan(QPointF delta);
+  PinnedPanAxis horizontal_, vertical_;
+  QTimer return_timer_, unphased_timer_;
+  struct Trackpad {
+    enum class Intent { pending, pan, pinch };
+    enum class Stream { idle, active, suppressed };
+    Stream native{}, scroll{};
+    Intent intent{};
+    double magnification{1.};
+    std::optional<quint64> scroll_begin_timestamp;
+    quint64 scroll_timestamp{}, native_timestamp{};
+    enum class Momentum { none, ready, coasting };
+    Momentum momentum{};
+
+    bool active() const;
+    void interrupt();
+    void begin(Stream &);
+    void end(Stream &);
+    bool lock(Intent);
+    bool pinch(double factor);
+  } trackpad_;
   analysis::Input input_;
   AnalyzerSourceView *source_{};
   QWidget *toolbar_{}, *grip_{};
   QLabel *status_{};
+  ExportStatus export_status_;
+  QString action_error_;
+  QString analysis_error_;
   QToolButton *topmost_{};
   ToolbarSymbolButton *collapse_{};
   QTimer hide_timer_;

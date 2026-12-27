@@ -12,6 +12,7 @@
 #include "ui/qt/qt_input_platform_adapter.hpp"
 
 #include <QImage>
+#include <QPointer>
 #include <QWidget>
 
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 class QComboBox;
 class QFrame;
@@ -31,21 +33,17 @@ class QToolButton;
 
 namespace hdrshot {
 
-enum class EditorTool : std::uint8_t {
-  select,
-  rectangle,
-  ellipse,
-  line,
-  arrow,
-  text,
-  brush
-};
-
 class OverlayEditorWidget final : public QWidget {
+  friend class DesktopOverlaySession;
  public:
   void set_magnifier_exclusion(QRect region) {if(magnifier_exclusion_!=region){magnifier_exclusion_=region;update();}}
   [[nodiscard]] bool magnifier_applicable() const {return !interaction_locked_ && (selection_.desktop_rect.empty() || dragging_selection_ || selection_adjustment_.has_value());}
   void set_clean_content_presented(bool enabled) { clean_content_presented_ = enabled; update(); }
+  void set_preview_fallback(bool enabled) {
+    if (preview_fallback_ == enabled) return;
+    preview_fallback_ = enabled;
+    update();
+  }
 
   // Enabled by the shell after its native presentation path is validated.
   void set_annotation_preview_coalescing(bool enabled) {
@@ -61,6 +59,7 @@ class OverlayEditorWidget final : public QWidget {
           const AnnotationDocumentSnapshot&,
           std::shared_ptr<const AnnotationRenderPlan>)>;
   using ActionRequested = std::function<void(UiCommand)>;
+  using HistoryRequested = std::function<void(bool back)>;
   using InteractionStarted = std::function<bool()>;
   using InitialGestureChanged = std::function<bool(bool)>;
 
@@ -75,6 +74,7 @@ class OverlayEditorWidget final : public QWidget {
 
   void set_preview_changed(PreviewChanged callback);
   void set_action_requested(ActionRequested callback);
+  void set_history_requested(HistoryRequested callback);
   void set_analysis_available(bool available);
   void set_pin_available(bool available);
   void set_interaction_started(InteractionStarted callback);
@@ -140,12 +140,14 @@ class OverlayEditorWidget final : public QWidget {
    AnnotationCoverageCache annotation_coverage_cache_;
    QRect magnifier_exclusion_{};
    bool clean_content_presented_{};
+   bool preview_fallback_{};
    QImage painted_coverage_;
    std::shared_ptr<const AnnotationRenderPlan> painted_plan_;
    std::optional<AnnotationObject> draft_annotation_;
    void update_new_annotation_preview(PixelPoint current);
 
    void build_controls();
+   void refresh_shortcut_labels();
    void apply_theme();
    void choose_tool(EditorTool tool);
    void choose_color(std::uint32_t color_srgb_rgb);
@@ -168,6 +170,7 @@ class OverlayEditorWidget final : public QWidget {
                          std::optional<TextStyle> style = std::nullopt) const;
    [[nodiscard]] int
    text_editor_font_pixel_size(std::uint16_t font_size_dip) const;
+   double text_pixel_scale() const;
    void begin_text_edit(PixelRect bounds);
    void begin_existing_text_edit(const AnnotationObject &object);
    bool commit_text_edit();
@@ -185,9 +188,12 @@ class OverlayEditorWidget final : public QWidget {
    void update_pointer_cursor(QPointF point);
    void layout_annotation_controls();
    [[nodiscard]] PixelPoint to_capture_point(QPointF point) const;
+   [[nodiscard]] static ShapePoint native_window_pixels(QPointF dip, double scale);
+   [[nodiscard]] ShapePoint unbounded_shape_point(QPointF point) const;
    [[nodiscard]] ShapePoint to_shape_point(QPointF point) const;
    [[nodiscard]] QPointF shape_widget_point(ShapePoint point) const;
    [[nodiscard]] SelectionPointer selection_pointer(QPointF point) const;
+   void position_text_editor();
    void finish_initial_gesture();
    [[nodiscard]] PixelPoint to_drawing_point(QPointF point) const;
    [[nodiscard]] PixelPoint output_to_capture_point(PixelPoint point) const;
@@ -199,6 +205,24 @@ class OverlayEditorWidget final : public QWidget {
    [[nodiscard]] std::optional<SelectionAdjustment>
    selection_adjustment_at(QPointF point) const;
 
+   QRectF canvas_view() const {
+     if (!viewport_.isEmpty()) return viewport_;
+     if (native_pixel_desktop_)
+       return {0., 0., capture_size_px_.width / point_pixel_scale_,
+                       capture_size_px_.height / point_pixel_scale_};
+     return QRectF(rect());
+   }
+   // A logical full-canvas viewport may start on a neighbouring display.
+   QRectF viewport_;
+   bool native_pixel_desktop_{};
+   bool passive_view_{};
+   // Other participating displays project decoration and hit tests directly
+   // from the editor that owns the document. Never duplicate its undo stack.
+   QPointer<OverlayEditorWidget> decoration_owner_;
+   [[nodiscard]] const OverlayEditorWidget& decoration_source() const;
+   std::optional<QRectF> desktop_outline_;
+   std::optional<PixelRect> canvas_clip_;
+   double fixed_stroke_scale_{};
    PixelSize capture_size_px_{};
    double point_pixel_scale_{1.0};
    TextRasterizerPort *text_rasterizer_{};
@@ -229,6 +253,7 @@ class OverlayEditorWidget final : public QWidget {
    bool suppress_parent_text_key_{};
    PreviewChanged preview_changed_;
    ActionRequested action_requested_;
+   HistoryRequested history_requested_;
    InteractionStarted interaction_started_;
    InitialGestureChanged initial_gesture_changed_;
    std::unique_ptr<WindowSelectionGesture> window_selection_;
@@ -236,6 +261,12 @@ class OverlayEditorWidget final : public QWidget {
    bool interaction_locked_{};
 
    QFrame *toolbar_{};
+   struct ToolbarHint {
+     QToolButton* button;
+     const char* label_id;
+     std::variant<EditorTool, UiCommand> action;
+   };
+   std::vector<ToolbarHint> toolbar_hints_;
    QFrame *property_bar_{};
    QLabel *status_label_{};
    QHBoxLayout *toolbar_layout_{};

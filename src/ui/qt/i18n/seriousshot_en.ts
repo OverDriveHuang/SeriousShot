@@ -3,6 +3,14 @@
 <TS version="2.1" language="en" sourcelanguage="zh_CN">
     <context>
         <name></name>
+        <message id="capture.export.jpeg_limit">
+            <source>Image %1 × %2 exceeds the JPEG limit of %3 px per side. Reduce the selection or use PNG.</source>
+            <translation>Image %1 × %2 exceeds the JPEG limit of %3 px per side. Reduce the selection or use PNG.</translation>
+        </message>
+        <message id="capture.export.memory_limit">
+            <source>Insufficient memory for %1 × %2. Wait for other saves to finish or reduce the selection.</source>
+            <translation>Insufficient memory for %1 × %2. Wait for other saves to finish or reduce the selection.</translation>
+        </message>
         <message id="settings.tab.screenshot">
             <source>Screenshot</source>
             <translation>Screenshot</translation>
@@ -131,6 +139,74 @@
         <message id="settings.fixed_shortcuts.copy_macos">
             <source>Return / double-click selection</source>
             <translation>Return / double-click selection</translation>
+        </message>
+        <message id="update.detail.mac.host_identity">
+            <source>Could not verify this app’s location, version or signature. Relaunch and try again or download manually.</source>
+            <translation>Could not verify this app’s location, version or signature. Relaunch and try again or download manually.</translation>
+        </message>
+        <message id="update.detail.mac.eject_first">
+            <source>The installer is already open. Eject its disk image and try again.</source>
+            <translation>The installer is already open. Eject its disk image and try again.</translation>
+        </message>
+        <message id="update.detail.mac.busy">
+            <source>Another update is in progress. Try again later.</source>
+            <translation>Another update is in progress. Try again later.</translation>
+        </message>
+        <message id="update.detail.mac.bridge">
+            <source>Could not send the update to the local installer. Try again or download it manually.</source>
+            <translation>Could not send the update to the local installer. Try again or download it manually.</translation>
+        </message>
+        <message id="update.detail.mac.proxy">
+            <source>A proxy blocked the local installer. Allow direct connections to localhost or download manually.</source>
+            <translation>A proxy blocked the local installer. Allow direct connections to localhost or download manually.</translation>
+        </message>
+        <message id="update.detail.mac.cancelled">
+            <source>SeriousShot is still running. Choose Install and Restart to try again.</source>
+            <translation>SeriousShot is still running. Choose Install and Restart to try again.</translation>
+        </message>
+        <message id="update.detail.mac.permission">
+            <source>Check the app’s location, permissions and free disk space, then try again.</source>
+            <translation>Check the app’s location, permissions and free disk space, then try again.</translation>
+        </message>
+        <message id="update.detail.mac.timeout">
+            <source>The installer timed out. Try again or download the update manually.</source>
+            <translation>The installer timed out. Try again or download the update manually.</translation>
+        </message>
+        <message id="update.detail.mac.resumed">
+            <source>The previous installation was canceled. Choose Install and Restart to try again.</source>
+            <translation>The previous installation was canceled. Choose Install and Restart to try again.</translation>
+        </message>
+        <message id="update.detail.mac.failed">
+            <source>The installer could not finish. Try again or download the update manually.</source>
+            <translation>The installer could not finish. Try again or download the update manually.</translation>
+        </message>
+        <message id="update.detail.mac.recheck">
+            <source>Could not confirm that this update is still available. Check for updates again.</source>
+            <translation>Could not confirm that this update is still available. Check for updates again.</translation>
+        </message>
+        <message id="update.detail.mac.invalid">
+            <source>Could not verify this update. Check again or download it manually.</source>
+            <translation>Could not verify this update. Check again or download it manually.</translation>
+        </message>
+        <message id="update.detail.mac.finish_work">
+            <source>Finish your current task before installing the update.</source>
+            <translation>Finish your current task before installing the update.</translation>
+        </message>
+        <message id="update.detail.mac.unconfirmed">
+            <source>The previous version is still running. Choose Install and Restart again or download manually.</source>
+            <translation>The previous version is still running. Choose Install and Restart again or download manually.</translation>
+        </message>
+        <message id="update.detail.mac.save_failed">
+            <source>Could not save the installation record. Check disk space and permissions, then try again.</source>
+            <translation>Could not save the installation record. Check disk space and permissions, then try again.</translation>
+        </message>
+        <message id="update.detail.mac.install_pending">
+            <source>If macOS asks for permission, respond to the prompt. Even if you canceled, wait for confirmation. Don’t force quit SeriousShot.</source>
+            <translation>If macOS asks for permission, respond to the prompt. Even if you canceled, wait for confirmation. Don’t force quit SeriousShot.</translation>
+        </message>
+        <message id="update.detail.mac.quit_pending">
+            <source>If SeriousShot doesn’t restart automatically, choose “Quit SeriousShot” from the menu bar. Don’t force quit.</source>
+            <translation>If SeriousShot doesn’t restart automatically, choose “Quit SeriousShot” from the menu bar. Don’t force quit.</translation>
         </message>
         <message id="update.detail.mac.disk_image_failed">
             <source>macOS could not open or unmount the installer</source>
@@ -672,6 +748,14 @@
             <source>Could not capture the screen. Press %1 or choose “Capture” to retry. Error: %2</source>
             <translation>Could not capture the screen. Press %1 or choose “Capture” to retry. Error: %2</translation>
         </message>
+        <message id="capture.editor.shortcut">
+            <source>%1 (%2)</source>
+            <translation>%1 (%2)</translation>
+        </message>
+        <message id="capture.editor.double_click">
+            <source>double-click selection</source>
+            <translation>double-click selection</translation>
+        </message>
         <message id="capture.editor.tool.select">
             <source>Select</source>
             <translation>Select</translation>
@@ -873,6 +957,18 @@
         <message id="capture.saved.copy_path">
             <source>Copy full save path</source>
             <translation>Copy full save path</translation>
+        </message>
+        <message id="capture.saved.open_folder">
+            <source>Open Folder</source>
+            <translation>Open Folder</translation>
+        </message>
+        <message id="capture.saved.file_unavailable">
+            <source>File unavailable. Check the path and try again.</source>
+            <translation>File unavailable. Check the path and try again.</translation>
+        </message>
+        <message id="capture.saved.reveal_failed">
+            <source>Could not open the folder. Check access and try again.</source>
+            <translation>Could not open the folder. Check access and try again.</translation>
         </message>
         <message id="settings.login.change_disallowed">
             <source>The system did not allow this change. Check system settings, then check the box again.</source>
@@ -1364,6 +1460,18 @@ Current app: %1</translation>
             <source>Press the new capture shortcut.</source>
             <translation>Press the new capture shortcut.</translation>
         </message>
+        <message id="settings.update.preparing">
+            <source>Preparing update…</source>
+            <translation>Preparing update…</translation>
+        </message>
+        <message id="settings.update.restarting">
+            <source>Restarting…</source>
+            <translation>Restarting…</translation>
+        </message>
+        <message id="settings.update.pending">
+            <source>Update pending…</source>
+            <translation>Update pending…</translation>
+        </message>
         <message id="settings.update.available">
             <source>Update %1 available</source>
             <translation>Update %1 available</translation>
@@ -1469,6 +1577,22 @@ Current app: %1</translation>
         <message id="update.later">
             <source>Later</source>
             <translation>Later</translation>
+        </message>
+        <message id="update.install_restart">
+            <source>Install and Restart</source>
+            <translation>Install and Restart</translation>
+        </message>
+        <message id="update.install_continues">
+            <source>Closing this window won’t cancel the update.</source>
+            <translation>Closing this window won’t cancel the update.</translation>
+        </message>
+        <message id="update.install_pending">
+            <source>Waiting for the installer…</source>
+            <translation>Waiting for the installer…</translation>
+        </message>
+        <message id="update.quit_pending">
+            <source>Waiting for SeriousShot to quit…</source>
+            <translation>Waiting for SeriousShot to quit…</translation>
         </message>
         <message id="update.install">
             <source>Install</source>

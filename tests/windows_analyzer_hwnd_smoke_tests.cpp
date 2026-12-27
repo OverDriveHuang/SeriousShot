@@ -1,5 +1,6 @@
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "analyzer_native_drag.hpp"
+#include "analyzer_original_export_contract.hpp"
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "platform/windows/windows_capture.hpp"
 #include "platform/windows/windows_color.hpp"
@@ -8,6 +9,7 @@
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/analyzer_window.hpp"
 #include "ui/qt/source_presentation_controller.hpp"
+#include "ui/qt/ui_language_runtime.hpp"
 #include <cmath>
 #include <QApplication>
 #include <QCoreApplication>
@@ -17,6 +19,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QThread>
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -354,6 +357,43 @@ void native_source_child_composes_and_receives_input() {
   status = await_latest();
   HDRSHOT_CHECK(status.completed_generation == status.requested &&
                 status.failed == 0);
+  // A failed asynchronous draw and a subsequent successful commit on the
+  // same display must not need a monitor notification to retire the error.
+  struct Feedback {
+    std::atomic<std::uint64_t> failed{}, recovered{};
+  };
+  const auto feedback = std::make_shared<Feedback>();
+  set_windows_frame_callback(*presenter, [feedback](std::uint64_t frame, std::optional<Error> error) {
+    (error ? feedback->failed : feedback->recovered).store(frame);
+  });
+  auto await_notification = [](const auto &ticket) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ticket.load() && std::chrono::steady_clock::now() < until) {
+      QCoreApplication::processEvents();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return ticket.load();
+  };
+  HDRSHOT_CHECK(presenter->present(input, view, 1).has_value());
+  const auto failed = await_notification(feedback->failed);
+  HDRSHOT_CHECK(failed && acknowledge_windows_frame(*presenter, failed, false));
+  auto retry = [&] {
+    feedback->recovered = 0;
+    HDRSHOT_CHECK(presenter->present(input, view, reinterpret_cast<std::uintptr_t>(hwnd)).has_value());
+    const auto ticket = await_notification(feedback->recovered);
+    const auto latest = windows_analysis_presentation_status(*presenter);
+    HDRSHOT_CHECK(ticket && latest.completed_generation == latest.requested);
+    HDRSHOT_CHECK(latest.display_generation == status.display_generation);
+    return ticket;
+  };
+  const auto stale = retry();
+  // Reject another submission before the GUI has accepted the old result.
+  HDRSHOT_CHECK(!presenter->present(input, view, 0));
+  HDRSHOT_CHECK(!acknowledge_windows_frame(*presenter, stale, true));
+  const auto current = retry();
+  HDRSHOT_CHECK(acknowledge_windows_frame(*presenter, current, true));
+  HDRSHOT_CHECK(!acknowledge_windows_frame(*presenter, current, true));
+  set_windows_frame_callback(*presenter, {});
   // Close with work in flight. The presenter owns its retained input and must
   // never dereference this HWND after the window has gone.
   view.offset_x = 99;
@@ -369,6 +409,10 @@ void native_source_child_composes_and_receives_input() {
 } // namespace
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
+  QtUiLanguageRuntime language;
+  const auto initialized = language.initialize(app, UiLanguage::simplified_chinese, {});
+  if (!initialized || initialized.value().active_language != UiLanguage::simplified_chinese)
+    qFatal("Unable to initialize the Chinese test translations");
   if (argc == 3 && app.arguments().at(1) == "--startup-child") {
     const auto show = app.arguments().at(2).toUShort();
     return hdrshot::test::run({{"first and reopened analyzer HWND", [show] { check_analyzer_startup(show); }}});
@@ -382,6 +426,9 @@ int main(int argc, char **argv) {
     return hdrshot::test::run({
         {"hidden startup", [] { launch_analyzer_check(SW_HIDE); }},
         {"normal startup", [] { launch_analyzer_check(SW_SHOWNORMAL); }}});
+  if (app.arguments().contains("--verify-original-exports"))
+    return hdrshot::test::run({{"cross-display original and independent report export",
+        hdrshot::test::analyzer_original_export<WindowsQtAnalyzerController>}});
   if (app.arguments().contains("--empty-overlay-4k"))
     return hdrshot::test::run({{"100 empty 4K pans", [] {
       measure_empty_overlay(100, {3840, 2160});

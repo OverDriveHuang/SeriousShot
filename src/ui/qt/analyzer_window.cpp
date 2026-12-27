@@ -1296,8 +1296,10 @@ void AnalyzerWindow::accept_result(analysis::ResultRef result) {
   // If it exceeds the visible calibration, refine from cached projections.
   if (source_work_changed || vector_domain_changed)
     schedule_refinement();
-  if (!status_->property("error").toBool() ||
-      status_->property("analysisError").toBool())
+  if (!analysis_error_.isEmpty()) {
+    analysis_error_.clear();
+    update_error();
+  } else if (!status_->property("error").toBool())
     restore_sample_status();
 }
 void AnalyzerWindow::restore_sample_status() {
@@ -1309,41 +1311,75 @@ void AnalyzerWindow::restore_sample_status() {
   if (result_ && result_->invalid_count) {
     status_->setText(invalid_sample_text(result_->invalid_count));
     status_->show();
-  } else
+  } else {
+    status_->clear();
     status_->hide();
+  }
 }
 void AnalyzerWindow::show_error(const QString &message) {
-  status_->setProperty("displayError", false);
-  status_->setProperty("analysisError", false);
+  export_status_.fail_delivery(message);
+  update_error();
+}
+void AnalyzerWindow::update_error() {
+  const auto message = export_status_.message(analysis_error_);
+  status_->setProperty("displayError", export_status_.has_display_error());
+  if (message.isEmpty()) {
+    restore_sample_status();
+    return;
+  }
+  status_->setProperty("analysisError", !analysis_error_.isEmpty());
   status_->setProperty("error", true);
   status_->setStyleSheet("color:#ff7580;");
   status_->setText(message);
   status_->show();
 }
+void AnalyzerWindow::set_preflight_error(const QString &message) {
+  if (message.isEmpty() && export_status_.preflight.isEmpty()) return;
+  export_status_.preflight = message;
+  update_error();
+}
+void AnalyzerWindow::set_display_binding_error(const QString &message) {
+  if (export_status_.display_binding == message) return;
+  export_status_.display_binding = message;
+  update_error();
+}
 void AnalyzerWindow::show_display_error(const QString &message) {
-  show_error(message);
-  status_->setProperty("displayError", true);
+  export_status_.display = message;
+  update_error();
 }
 void AnalyzerWindow::clear_display_error() {
-  if (!status_->property("displayError").toBool()) return;
-  status_->setProperty("displayError", false);
-  restore_sample_status();
+  if (export_status_.display.isEmpty()) return;
+  export_status_.display.clear();
+  update_error();
 }
 void AnalyzerWindow::accept_error(std::uint64_t revision,
                                   const QString &message) {
   if (request_timer_->isActive() || revision != request_.revision)
     return;
-  show_error(message);
-  status_->setProperty("analysisError", true);
+  analysis_error_ = message;
+  update_error();
 }
 void AnalyzerWindow::set_export_busy(bool busy) {
   // Fast exports must not flash both buttons through their disabled palette.
   // Gate actions independently of their visual state, including menu actions.
-  export_busy_ = busy;
-  if (!busy && status_->property("error").toBool() &&
-      !status_->property("displayError").toBool() &&
-      !status_->property("analysisError").toBool())
-    restore_sample_status();
+  if (busy) {
+    export_busy_ = true;
+    export_status_.begin_delivery();
+  } else {
+    finish_export(true);
+  }
+}
+void AnalyzerWindow::finish_export(bool delivered) {
+  export_busy_ = false;
+  if (export_status_.finish_delivery(delivered)) update_error();
+}
+void AnalyzerWindow::export_submission_rejected() {
+  // Cancelling a save dialog or a synchronous failure already ran completion.
+  if (!export_busy_) return;
+  finish_export(false);
+  if (export_status_.has_delivery_error()) return;
+  show_error(/*% "Could not queue the export. Try again." */ qtTrId(
+      "analyzer.error.queue_export"));
 }
 analysis::SourceView AnalyzerWindow::source_view() const {
   return presentation_->view();
@@ -2038,9 +2074,9 @@ void AnalyzerWindow::export_action(analysis::ExportAction action) {
           std::abs(result_->vector_detail_y_extent - detail_extents[1]) < 1e-9));
   if (!original && (!result_ || !painted_request_ || !fixed_current || !detail_current ||
                     !analysis::same_statistics_request(*painted_request_, request_))) {
-    show_error(/*% "Analysis is updating. Try again in a moment." */ qtTrId(
-        "analyzer.updating"));
-    status_->setProperty("analysisError", true);
+    analysis_error_ = /*% "Analysis is updating. Try again in a moment." */ qtTrId(
+        "analyzer.updating");
+    update_error();
     return;
   }
   // A retry clears its previous delivery error on completion, not before

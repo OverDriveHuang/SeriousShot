@@ -29,6 +29,7 @@ void Coordinator::trigger(std::int64_t now, bool cold, bool manual) {
   round_checked_ = false;
   round_prompt_consumed_ = false;
   view_.prompted = false;
+  view_.installation_pending = false;
   receipt_.reset();
   view_.received = view_.total = 0;
   view_.error.reset();
@@ -190,6 +191,7 @@ void Coordinator::install() {
   view_.prompted = true;
   ++generation_;
   installing_ = true;
+  view_.installation_pending = false;
   view_.error.reset();
   view_.phase = Phase::preparing;
   publish();
@@ -198,21 +200,40 @@ void Coordinator::install() {
     if (!*alive || token != generation_)
       return;
     installing_ = false;
-    if (!r) {
-      view_.error = r.error();
-      const bool recheck = r.error().code == ErrorCode::object_not_found ||
-                           r.error().safe_context.contains("recheck_required");
-      view_.phase = recheck ? Phase::check_failed : Phase::deferred;
-      if (recheck) {
-        receipt_.reset();
-        round_checked_ = false;
-        view_.error->safe_context["recheck_required"] = "true";
-      }
-      set_detail(r.error());
-    } else
+    if (!r)
+      set_install_error(r.error());
+    else {
+      view_.installation_pending = false;
       view_.phase = effects_.manual_install() ? Phase::manual_pending : Phase::installing;
+    }
     publish();
   });
+}
+void Coordinator::installation_pending() {
+  if (view_.installation_pending ||
+      (view_.phase != Phase::preparing && view_.phase != Phase::installing))
+    return;
+  view_.installation_pending = true;
+  publish();
+}
+void Coordinator::set_install_error(const Error &error) {
+  view_.installation_pending = false;
+  view_.error = error;
+  const bool recheck = error.code == ErrorCode::object_not_found ||
+                       error.safe_context.contains("recheck_required");
+  view_.phase = recheck ? Phase::check_failed : Phase::deferred;
+  if (recheck) {
+    receipt_.reset();
+    round_checked_ = false;
+    view_.error->safe_context["recheck_required"] = "true";
+  }
+  set_detail(error);
+}
+void Coordinator::installation_failed(const Error &error) {
+  if (view_.phase != Phase::installing)
+    return;
+  set_install_error(error);
+  publish();
 }
 void Coordinator::manual_open_result(Result<bool,Error> result) {
   if(result) {

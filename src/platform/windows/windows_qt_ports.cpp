@@ -1,5 +1,6 @@
 #include "platform/windows/windows_qt_ports.hpp"
 #include "platform/windows/windows_hotkey_binding.hpp"
+#include "platform/windows/windows_overlay_input.hpp"
 #include <windows.h>
 #include <shlobj.h>
 #include <QApplication>
@@ -124,18 +125,7 @@ QString WindowsQtInputPlatformAdapter::fixed_shortcut_label(UiCommand command) c
   }
 }
 std::optional<UiCommand> WindowsQtInputPlatformAdapter::fixed_overlay_command(const QKeyEvent& event,FocusContext focus,CompletionBindings bindings) const {
-  Key key=Key::unknown;
-  switch(event.key()) {
-    case Qt::Key_Escape:key=Key::escape;break;
-    case Qt::Key_Enter:case Qt::Key_Return:key=Key::enter;break;
-    case Qt::Key_S:key=Key::s;break;
-    case Qt::Key_Y:key=Key::y;break;
-    case Qt::Key_Z:key=Key::z;break;
-    default:break;
-  }
-  const auto mods=event.modifiers();
-  if(mods.testFlag(Qt::MetaModifier)) return std::nullopt;
-  return InputMapper::map({focus,key,{mods.testFlag(Qt::ControlModifier),mods.testFlag(Qt::AltModifier),mods.testFlag(Qt::ShiftModifier)}},bindings);
+  return InputMapper::map(overlay_key(event, focus), bindings);
 }
 namespace {
 thread_local WindowsHotkeyIds thread_hotkey_ids;
@@ -192,17 +182,6 @@ bool WindowsGlobalHotkeyPort::nativeEventFilter(const QByteArray&,void* message,
   if (result) *result = 0;
   return true;
 }
-namespace {
-struct ForwardedMousePositions {
-  QPointF target_local, global;
-};
-ForwardedMousePositions
-forwarded_mouse_positions(QWidget &host, QWidget &target, QPointF host_local) {
-  const auto global = QPointF(host.mapToGlobal(QPoint(0, 0))) + host_local;
-  return {global - QPointF(target.mapToGlobal(QPoint(0, 0))), global};
-}
-} // namespace
-
 struct WindowsQtOverlayWindow::NativeInput {
   QPointer<QWidget> host;
   QPointer<QWidget> grabbed;
@@ -213,6 +192,18 @@ struct WindowsQtOverlayWindow::NativeInput {
   HCURSOR custom_cursor{};
   qint64 custom_key{};
   ~NativeInput() {if(custom_cursor) DestroyCursor(custom_cursor);}
+  struct MouseHit {
+    QWidget *target;
+    QPointF local;
+    bool inside;
+  };
+  MouseHit mouse_hit(HWND hwnd, POINT point) const {
+    const auto scale = host->devicePixelRatioF();
+    const QPointF local(point.x / scale, point.y / scale);
+    RECT bounds{};
+    const bool inside = GetClientRect(hwnd, &bounds) && PtInRect(&bounds, point);
+    return {windows_overlay_input_target(*host, grabbed.data(), local, inside), local, inside};
+  }
   void track_leave(HWND hwnd) {
     if (tracking_leave) return;
     TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
@@ -315,11 +306,11 @@ struct WindowsQtOverlayWindow::NativeInput {
       return 0;
     }
     if(self && self->host && message==WM_SETCURSOR && LOWORD(lparam)==HTCLIENT) {
-      POINT point{};GetCursorPos(&point);ScreenToClient(hwnd,&point);
-      const auto scale=self->host->devicePixelRatioF();
-      auto* target=self->grabbed ? self->grabbed.data() : self->host->childAt(QPoint(
-          qRound(point.x/scale),qRound(point.y/scale)));
-      self->update_cursor(target ? target:self->host.data());
+      POINT point{};
+      if (GetCursorPos(&point) && ScreenToClient(hwnd, &point))
+        self->update_cursor(self->mouse_hit(hwnd, point).target);
+      else
+        self->update_cursor(self->grabbed ? self->grabbed.data() : self->host.data());
       return TRUE;
     }
     if(self && self->host && (message==WM_MOUSEMOVE || message==WM_LBUTTONDOWN ||
@@ -328,10 +319,13 @@ struct WindowsQtOverlayWindow::NativeInput {
       // FP16 underlay receives those mouse events and routes them to the same
       // Qt child widgets; it contains no selection/editor policy.
       auto* host=self->host.data();
-      const auto scale=host->devicePixelRatioF();
-      const QPointF local(static_cast<short>(LOWORD(lparam))/scale,static_cast<short>(HIWORD(lparam))/scale);
-      auto* target=self->grabbed ? self->grabbed.data() : host->childAt(local.toPoint());
-      if(!target) target=host;
+      POINT point{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
+      POINT origin{};
+      if (self->grabbed && ClientToScreen(hwnd, &origin)) {
+        point.x = windows_overlay_client_coordinate(origin.x, point.x);
+        point.y = windows_overlay_client_coordinate(origin.y, point.y);
+      }
+      const auto [target, local, inside] = self->mouse_hit(hwnd, point);
       self->hovered = target;
       self->track_leave(hwnd);
       const bool down=message==WM_LBUTTONDOWN || message==WM_RBUTTONDOWN || message==WM_LBUTTONDBLCLK;
@@ -357,10 +351,11 @@ struct WindowsQtOverlayWindow::NativeInput {
       }
       const auto type=message==WM_LBUTTONDBLCLK ? QEvent::MouseButtonDblClick :
           (down ? QEvent::MouseButtonPress : (up ? QEvent::MouseButtonRelease:QEvent::MouseMove));
-      const auto positions = forwarded_mouse_positions(*host, *target, local);
+      const auto target_local = windows_overlay_target_position(*host, *target, local, inside);
+      const auto global = QPointF(host->mapToGlobal(QPoint{})) + local;
       // Keep the unrounded host position even when a grabbed child
       // receives a move outside its own bounds and propagates it.
-      QMouseEvent event(type, positions.target_local, local, positions.global,
+      QMouseEvent event(type, target_local, local, global,
                         button, buttons, modifiers);
       QApplication::sendEvent(target,&event);
       self->update_cursor(target);

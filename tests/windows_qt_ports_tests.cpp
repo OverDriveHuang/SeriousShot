@@ -1,5 +1,6 @@
 #include "platform/windows/windows_qt_ports.hpp"
 #include "test_support.hpp"
+#include "ui/qt/overlay_hotkey_pause.hpp"
 #include <QApplication>
 #include <QFile>
 #include <QKeyEvent>
@@ -94,6 +95,11 @@ void settings_activation_restores_native_visibility() {
 }
 void key_contract() {
   WindowsQtInputPlatformAdapter keys;
+  HDRSHOT_CHECK(keys.enter_label() == QStringLiteral("Enter"));
+  QKeyEvent win_r(QEvent::KeyPress,Qt::Key_R,Qt::MetaModifier);
+  HDRSHOT_CHECK(!InputMapper::editor_shortcut(keys.overlay_key(win_r,FocusContext::overlay)));
+  QKeyEvent altgr(QEvent::KeyPress,Qt::Key_4,Qt::ControlModifier|Qt::AltModifier);
+  HDRSHOT_CHECK(!InputMapper::editor_shortcut(keys.overlay_key(altgr,FocusContext::overlay)));
   for(const auto* text:{"Control+Shift+2","Control+Alt+S","Windows+Shift+A"}) {
     const auto sequence=keys.display_global_hotkey(text);
     HDRSHOT_CHECK(sequence.has_value());
@@ -105,6 +111,58 @@ void key_contract() {
   HDRSHOT_CHECK(keys.fixed_overlay_command(save,FocusContext::overlay)==UiCommand::save_default);
   QKeyEvent save_as(QEvent::KeyPress,Qt::Key_S,Qt::ControlModifier|Qt::AltModifier);
   HDRSHOT_CHECK(keys.fixed_overlay_command(save_as,FocusContext::overlay)==UiCommand::save_as);
+}
+void text_shortcuts_reach_the_overlay() {
+  struct Hotkeys final : GlobalHotkeyPort {
+    using Reply = Result<HotkeyReceipt, Error>;
+    int registrations{}, releases{};
+    bool fail{};
+    std::string active;
+    void set_trigger_handler(HotkeyTriggerHandler) override {}
+    Reply register_hotkey(std::string key) override {
+      ++registrations;
+      if (fail) return Reply::failure({ErrorCode::hotkey_conflict});
+      active = std::move(key);
+      return Reply::success({active});
+    }
+    Reply replace_hotkey(std::string key) override { return register_hotkey(std::move(key)); }
+    Reply unregister_hotkey() override {
+      ++releases;
+      if (fail) return Reply::failure({ErrorCode::hotkey_conflict});
+      active.clear();
+      return Reply::success({});
+    }
+  };
+  WindowsQtInputPlatformAdapter input;
+  OverlayHotkeyPause pause;
+  QKeyEvent select_all(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+  HDRSHOT_CHECK(!input.fixed_overlay_command(select_all, FocusContext::overlay));
+  for (const auto *key : {"Control+A", "Control+C", "Control+V", "Control+X", "Control+Z",
+                          "Control+Y", "Shift+A", "Shift+R", "Shift+2", "Control+Alt+S"}) {
+    Hotkeys port;
+    port.active = key;
+    pause.suspend(port, input, key, nullptr);
+    pause.suspend(port, input, key, nullptr);
+    HDRSHOT_CHECK(pause.paused() && port.releases == 1 && port.active.empty());
+    HDRSHOT_CHECK(pause.restore(port, key, nullptr) && pause.restore(port, key, nullptr));
+    HDRSHOT_CHECK(port.registrations == 1 && port.active == key);
+  }
+  Hotkeys port;
+  for (const auto *key : {"Control+Shift+2", "Windows+Shift+A", "Alt+9", "Control+Alt+4"}) {
+    pause.suspend(port, input, key, nullptr);
+    HDRSHOT_CHECK(!pause.paused() && !port.releases);
+  }
+  pause.suspend(port, input, "Control+A", nullptr);
+  HDRSHOT_CHECK(pause.paused() && pause.restore(port, "Control+Shift+2", nullptr));
+  HDRSHOT_CHECK(!pause.paused() && !port.registrations);
+  port.fail = true;
+  pause.suspend(port, input, "Control+A", nullptr);
+  HDRSHOT_CHECK(!pause.paused() && port.releases == 2);
+  port.fail = false;
+  pause.suspend(port, input, "Control+A", nullptr);
+  port.fail = true;
+  HDRSHOT_CHECK(!pause.restore(port, "Control+A", nullptr));
+  HDRSHOT_CHECK(!pause.paused() && port.registrations == 1);
 }
 void atomic_create_collision_and_abort() {
   QTemporaryDir temporary;
@@ -155,6 +213,32 @@ void native_underlay_follows_host_lifetime() {
   HDRSHOT_CHECK(GetWindowDisplayAffinity(hwnd,&affinity));
   HDRSHOT_CHECK(affinity==WDA_EXCLUDEFROMCAPTURE);
 }
+void native_underlay_preserves_wide_grabs() {
+  struct Receiver final : QWidget {
+    QPointF moved, released;
+    void mouseMoveEvent(QMouseEvent *e) override { moved = e->position(); }
+    void mouseReleaseEvent(QMouseEvent *e) override { released = e->position(); }
+  };
+  for (const int sign : {-1, 1}) {
+    WindowsDisplayInfo display;
+    display.physical_x = -18000 * sign;
+    display.physical_y = 18000 * sign;
+    display.snapshot.capture_size_px = {200, 100};
+    Receiver host;
+    WindowsQtOverlayWindow window(display);
+    window.prepare(host);
+    const auto hwnd = static_cast<HWND>(window.native_surface());
+    POINT origin{};
+    HDRSHOT_CHECK(hwnd && ClientToScreen(hwnd, &origin));
+    HDRSHOT_CHECK(origin.x == display.physical_x && origin.y == display.physical_y);
+    const auto end = MAKELPARAM(36000 * sign, -36000 * sign);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, end);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, end);
+    const auto expected = QPointF(36000 * sign, -36000 * sign) / host.devicePixelRatioF();
+    HDRSHOT_CHECK(host.moved == expected && host.released == expected);
+  }
+}
 void native_underlay_routes_to_qt_child() {
   class Receiver final:public QWidget {
    public:
@@ -198,8 +282,10 @@ int main(int argc,char** argv) {
     return hdrshot::test::run({{"original file clipboard lifetime",[&]{clipboard_file_probe(QString::fromLocal8Bit(argv[2]),QString::fromLocal8Bit(argv[3]));}}});
   return hdrshot::test::run({{"settings native visibility on first open and reopen",settings_activation_restores_native_visibility},
       {"Windows modifier contract",key_contract},
+      {"Windows editing shortcuts pause and restore a conflicting global key once",text_shortcuts_reach_the_overlay},
       {"atomic Unicode save collision and abort",atomic_create_collision_and_abort},
       {"two creators never overwrite",atomic_racing_creators},
       {"separate HDR underlay",native_underlay_follows_host_lifetime},
+      {"native captured move and release across a wide desktop",native_underlay_preserves_wide_grabs},
       {"native transparent-area input reaches Qt child",native_underlay_routes_to_qt_child}});
 }

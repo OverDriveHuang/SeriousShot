@@ -2,6 +2,7 @@
 #include "domain/analysis/engine.hpp"
 #include "domain/annotation/annotation_compositing.hpp"
 #include "platform/macos/macos_gpu_source.hpp"
+#include "platform/cpu/cpu_analysis_port.hpp"
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -601,6 +602,35 @@ void bind_operation_overlay(id<MTLComputeCommandEncoder> encoder,
   [encoder setBuffer:buffer offset:0 atIndex:1];
   [encoder setBytes:&enabled length:sizeof(enabled) atIndex:2];
 }
+// A large source stays in independent CPU bands. The presentation worker
+// uploads an already filtered viewport; the existing native pass applies
+// operation marks, EDR output and the destination surface transform once.
+Result<TiledViewport, Error> upload_viewport(Runtime &r, const Input &input,
+                                             const SourceView &view) {
+  using Out = Result<TiledViewport, Error>;
+  auto viewport = render_tiled_viewport(input, view);
+  if (!viewport) return Out::failure(viewport.error());
+  const auto size = view.target_size;
+  auto pixels = viewport.value().input.source->read_region({0, 0, size.width, size.height});
+  if (!pixels) return Out::failure(pixels.error());
+  auto output = texture(r, size);
+  auto buffer = [r.device newBufferWithBytes:pixels.value().data()
+                                     length:pixels.value().size() * sizeof(float)
+                                    options:MTLResourceStorageModeShared];
+  auto command = [r.queue commandBuffer];
+  auto encoder = [command computeCommandEncoder];
+  if (!output || !buffer || !encoder)
+    return Out::failure(native_error("viewport_upload_failed"));
+  [encoder setBuffer:buffer offset:0 atIndex:0];
+  [encoder setTexture:output atIndex:0];
+  dispatch(encoder, r.pipelines.at("upload_linear"), size);
+  [encoder endEncoding];
+  auto native = macos_wrap_linear_texture(output, command);
+  if (!native) return Out::failure(native.error());
+  viewport.value().input.source = std::move(native.value());
+  return viewport;
+}
+
 Result<LinearSourceRef, Error> render_source(Shared &state, const Input &input,
                                              const SourceView &view,
                                              bool build) {
@@ -610,6 +640,11 @@ Result<LinearSourceRef, Error> render_source(Shared &state, const Input &input,
     return Out::failure(*r.failure);
   if (!input.source || !valid_source_view(view))
     return Out::failure(analysis_error("invalid_source_view"));
+  if (needs_tiled_analysis(input.source->size_px())) {
+    auto viewport = upload_viewport(r, input, view);
+    if (!viewport) return Out::failure(viewport.error());
+    return render_source(state, viewport.value().input, viewport.value().view, build);
+  }
   auto src = macos_source_texture(input.source);
   if (!src)
     return Out::failure(analysis_error("unsupported_source_binding"));
@@ -659,6 +694,7 @@ public:
 
 private:
   std::shared_ptr<Shared> state_;
+  std::shared_ptr<AnalysisPort> tiled_{make_cpu_analysis_port()};
   std::optional<Request> last_request_;
   LinearSourceRef last_source_;
   ResultRef last_result_;
@@ -796,6 +832,22 @@ class MacAnalysisPresenter final : public AnalysisPresenterPort {
               return;
             continue;
           }
+          // The viewport replaces frame.input below. Keep the original
+          // window reservation through command completion, even on close.
+          LinearSourceRef tiled_owner;
+          if (needs_tiled_analysis(frame.input.source->size_px())) {
+            auto viewport = upload_viewport(r, frame.input, frame.view);
+            if (!viewport || !viewport.value().input.source->wait_until_ready()) {
+              failed(delivery, "viewport_upload_failed");
+              continue;
+            }
+            tiled_owner = std::move(frame.input.source);
+            frame.input = std::move(viewport.value().input);
+            frame.view = std::move(viewport.value().view);
+            frame.source = macos_source_texture(frame.input.source);
+            std::lock_guard lock(delivery->mutex);
+            if (delivery->closed || delivery->generation != frame.generation) continue;
+          }
           frame.work = frame.source;
           if (frame.view.false_color) {
             // Do not retain old W in pending frames or while nextDrawable
@@ -925,11 +977,12 @@ public:
       if (![NSThread isMainThread])
         return failure(
             native_error("analysis_surface_requires_main_thread"));
+      const bool tiled = needs_tiled_analysis(input.source->size_px());
       auto src = macos_source_texture(input.source);
-      if (!src)
+      if (!src && !tiled)
         return failure(
             analysis_error("unsupported_source_binding"));
-      if (view.false_color) {
+      if (view.false_color && !tiled) {
         std::lock_guard lock(state_->mutex);
         if (!state_->work || state_->work->source != input.source ||
             state_->work->settings != view.settings)
@@ -1012,6 +1065,8 @@ MacAnalysisPort::prepare(const SelectionRoiView &source,
         annotations.output_size_px != source.size_px ||
         !AnnotationPixelPlanValidator::valid(annotations))
       return Out::failure(analysis_error("invalid_clean_analysis_input"));
+    if (needs_tiled_analysis(source.size_px))
+      return tiled_->prepare(source, annotations);
     auto output = texture(r, source.size_px);
     auto command = [r.queue commandBuffer];
     if (!output || !command)
@@ -1161,6 +1216,13 @@ MacAnalysisPort::compose_report(const Input &input,
       return Out::failure(*r.failure);
     if (!input.source || !valid_report_plan(plan))
       return Out::failure(analysis_error("invalid_report_plan"));
+    if (needs_tiled_analysis(input.source->size_px())) {
+      auto viewport = upload_viewport(r, input, plan.source_view);
+      if (!viewport) return Out::failure(viewport.error());
+      auto bounded = plan;
+      bounded.source_view = viewport.value().view;
+      return compose_report(viewport.value().input, bounded);
+    }
     auto src = macos_source_texture(input.source);
     if (!src)
       return Out::failure(analysis_error("unsupported_source_binding"));
@@ -1218,6 +1280,8 @@ Result<ResultRef, Error> MacAnalysisPort::analyze(const Input &input,
   @autoreleasepool {
     if (!input.source || !valid_request(request))
       return Out::failure(analysis_error("invalid_analysis_request"));
+    if (needs_tiled_analysis(input.source->size_px()))
+      return tiled_->analyze(input, request);
     auto &r = *state_->gpu;
     bool work_reused = false;
     {

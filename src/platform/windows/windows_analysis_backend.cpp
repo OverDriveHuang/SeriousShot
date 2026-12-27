@@ -1,6 +1,7 @@
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "domain/analysis/engine.hpp"
 #include "domain/annotation/annotation_compositing.hpp"
+#include "platform/cpu/cpu_analysis_port.hpp"
 #include "platform/windows/windows_analysis_shader_math.hpp"
 #include "platform/windows/windows_d3d.hpp"
 #include "platform/windows/windows_color.hpp"
@@ -491,6 +492,8 @@ public:
     using Out = Result<LinearSourceRef, Error>;
     if (!source.valid_storage() || annotations.output_size_px != source.size_px)
       return Out::failure(analysis_error("invalid_clean_analysis_input"));
+    if (needs_tiled_analysis(source.size_px))
+      return tiled_->prepare(source, annotations);
     auto plan = materialize_annotation_plan(annotations);
     if (!plan)
       return Out::failure(plan.error());
@@ -584,6 +587,8 @@ private:
   Result<WorkCache, Error> ensure_projected(WorkCache work, bool wave,
                                             bool vector);
   std::shared_ptr<Runtime> runtime_;
+  // Keep the per-window statistics cache across hover and swatch requests.
+  std::shared_ptr<AnalysisPort> tiled_{make_cpu_analysis_port()};
   LinearSourceRef uploaded_source_, last_source_;
   winrt::com_ptr<ID3D11Texture2D> uploaded_texture_;
   std::optional<WorkCache> work_;
@@ -717,6 +722,8 @@ Result<ResultRef, Error> WindowsAnalysisPort::analyze(const Input &input,
   if (!input.source || !valid_request(request))
     return Out::failure(analysis_error("invalid_analysis_request"));
   try {
+    if (needs_tiled_analysis(input.source->size_px()))
+      return tiled_->analyze(input, request);
     std::lock_guard gpu_lock(runtime_->mutex);
     auto source = source_texture(input.source);
     if (!source)
@@ -1123,6 +1130,8 @@ WindowsAnalysisPort::compose_report(const Input &input,
   using Out = Result<LinearSourceRef, Error>;
   if (!input.source || !valid_report_plan(plan))
     return Out::failure(analysis_error("invalid_report_plan"));
+  if (needs_tiled_analysis(input.source->size_px()))
+    return tiled_->compose_report(input, plan);
   try {
     std::lock_guard gpu_lock(runtime_->mutex);
     auto source = source_texture(input.source);

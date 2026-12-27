@@ -1,6 +1,6 @@
 # 从源码构建 SeriousShot
 
-最后更新：2026-12-13 11:06:00 CST
+最后更新：2026-12-26 13:25:04 CST
 
 [返回产品介绍](../README.md)
 
@@ -15,6 +15,8 @@
 python3 scripts/build_update_dependencies.py
 python3 scripts/build-macos.py
 ```
+
+Mac 图形构建还会从 [Sparkle 官方发布页](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1) 获取 2.11.1，校验 SHA-256 后嵌入应用。离线配置可向 CMake 传入 `-DHDRSHOT_SPARKLE_ARCHIVE=/path/to/Sparkle-2.11.1.tar.xz`。下载器和 Qt 提示沿用原有签名目录，安装、替换和重启由 Sparkle 负责。开发构建默认没有发行公钥，无法自行安装正式更新。Windows 构建不需要 Sparkle。
 
 应用产物为 `build-qt/SeriousShot.app`。首次运行需要屏幕录制授权。使用自己的稳定开发签名；`scripts/sign_macos_development_app.sh` 接受 `HDRSHOT_CODESIGN_SHA1` 和 `HDRSHOT_CODESIGN_NAME`，默认身份仅属于原开发环境，不包含私钥，不能在其他机器直接使用。更新前正常退出旧实例：重建磁盘上的 App 不会替换正在运行的进程。
 

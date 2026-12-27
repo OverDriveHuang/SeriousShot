@@ -633,7 +633,7 @@ void missing_stale_and_unclean_inputs_fail_before_executor() {
   empty.selection.desktop_rect = {};
   check_error(AnalysisWorkflow::prepare(empty, executor), "AnalysisWorkflow",
               "missing_selection_source");
-  for (int variant = 0; variant < 3; ++variant) {
+  for (int variant = 0; variant < 4; ++variant) {
     auto stale = snapshot();
     auto plan =
         std::make_shared<AnnotationRenderPlan>(*stale.annotation_render_plan);
@@ -645,6 +645,10 @@ void missing_stale_and_unclean_inputs_fail_before_executor() {
     }
     if (variant == 2) {
       ++plan->source_selection_rect_px.x;
+      stale.annotation_render_plan = plan;
+    }
+    if (variant == 3) {
+      plan->preview_owned = std::make_shared<const std::vector<AnnotationOwnedSpan>>();
       stale.annotation_render_plan = plan;
     }
     check_error(AnalysisWorkflow::prepare(stale, executor), "AnalysisWorkflow",

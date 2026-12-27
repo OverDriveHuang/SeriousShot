@@ -1,4 +1,6 @@
 #include "application/annotation_edit_service.hpp"
+#include "application/desktop_annotations.hpp"
+#include "domain/annotation/annotation_geometry.hpp"
 #include "domain/annotation/annotation_geometry.hpp"
 #include "domain/annotation/brush_stroke_builder.hpp"
 #include "test_support.hpp"
@@ -152,10 +154,47 @@ void transaction_and_preview_contract() {
       take(prepare_selection_change(doc, empty.plan.get(), {2, {}}, context));
   HDRSHOT_CHECK(bool(cleared.selection.desktop_rect.empty()));
 }
+void same_bounds_with_a_new_hole() {
+  AnnotationDocument doc;
+  const PixelRect clip{0,0,300,100};
+  AnnotationGrid all{0,0,1,clip,{{0,0,100,100},{100,0,100,100},{200,0,100,100}}};
+  auto missing=all;
+  missing.allowed.erase(missing.allowed.begin()+1);
+  HDRSHOT_CHECK(bool(doc.set_grid(all,{})));
+  AnnotationObject object;
+  object.id={8};
+  object.bounds={30,15,175,53};
+  object.style=ShapeStyle{0xFF4D67,default_shape_size_dip};
+  doc=take(AnnotationDocument::apply(doc,CreateAnnotation{object}));
+  auto project=[&](AnnotationGrid grid,std::vector<ObjectId> preserved={}) {
+    HDRSHOT_CHECK(bool(project_desktop_annotations(doc,grid,grid.clip,grid.allowed,
+                                                    1,nullptr,std::move(preserved))));
+  };
+  project(missing);
+  HDRSHOT_CHECK(doc.snapshot().objects.empty());
+  project(all);
+  HDRSHOT_CHECK(doc.snapshot().objects.size()==1);
+  // An existing mark crossing a true empty corner does not block a manual expansion.
+  auto expanded=missing;
+  expanded.clip.width+=10;
+  project(expanded,{object.id});
+  HDRSHOT_CHECK(doc.snapshot().objects.size()==1);
+  project(expanded,{{9}});
+  HDRSHOT_CHECK(doc.snapshot().objects.empty());
+
+  AnnotationObject brush;
+  brush.kind=AnnotationKind::brush;
+  brush.style=BrushStyle{0xFF4D67,72};
+  brush.brush_geometry=BrushGeometry{std::make_shared<BrushPath>(
+      std::vector<StrokePoint>{{10,80},{110,80}})};
+  brush.fixed_pixels_per_dip=2;
+  HDRSHOT_CHECK(brush_hit_test(brush,{60,20},9,take(AnnotationScale::from(1))));
+}
 } // namespace
 int main() {
   return test::run(
-      {{"failure and clip transactions", failure_and_clip_transactions},
+      {{"reproject same bounds with a hole and preserve origin DPI",same_bounds_with_a_new_hole},
+       {"failure and clip transactions", failure_and_clip_transactions},
        {"atomic edit and path-free preview",
         transaction_and_preview_contract}});
 }

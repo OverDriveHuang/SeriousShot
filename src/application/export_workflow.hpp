@@ -6,6 +6,7 @@
 #include "domain/annotation/annotation_document.hpp"
 #include "domain/annotation/annotation_renderer.hpp"
 #include "domain/geometry/selection_model.hpp"
+#include "domain/geometry/desktop_layout.hpp"
 #include "domain/png/png_encoder.hpp"
 #include "ports/export_ports.hpp"
 #include "ports/export_pixel_processor_port.hpp"
@@ -14,10 +15,21 @@
 
 #include <string>
 #include <memory>
+#include <optional>
 #include <variant>
 #include <vector>
 
 namespace hdrshot {
+
+struct ImageMemoryReservation;
+
+// Native executors retain different surfaces. Tiled analysis uses a bounded
+// viewport and a row band instead of textures at the original image size.
+struct ImageWindowFootprint {
+  std::uint32_t native_bytes_per_pixel{};
+  std::uint64_t viewport_pixels{};
+  bool analyzer{};
+};
 
 struct ExportSnapshot {
   SessionId session_id{};
@@ -34,6 +46,11 @@ struct ExportSnapshot {
   UltraHdrJpegQuality ultra_hdr_jpeg_quality{UltraHdrJpegQuality::balanced};
   CleanContentRef clean_content;
   DocumentRevision clean_document_revision{};
+  std::shared_ptr<const SelectionPlan> selection_plan{};
+  // A compact cross-display original already has a frozen, per-piece decision.
+  // An analyzer report is new content and never inherits this classification.
+  std::optional<bool> composed_hdr{};
+  std::shared_ptr<const ImageMemoryReservation> memory_reservation{};
 };
 
 struct ExportReceipt {
@@ -67,6 +84,13 @@ struct PreparedExport {
 
 class ExportWorkflow {
  public:
+  // Reserve before disabling editing, scheduling work or showing a dialog.
+  // Snapshot copies share the job's peak estimate. For cross-display analysis
+  // or pinning, the final source takes over its FP32 share until its last use.
+  [[nodiscard]] static Result<std::uint64_t, Error> reserve(
+      ExportSnapshot& snapshot, bool analysis_or_pin, std::uint64_t budget_bytes,
+      std::optional<ImageWindowFootprint> window = std::nullopt);
+
   [[nodiscard]] static Result<PreparedExport, Error> prepare(
       const ExportSnapshot& snapshot,
       TextRasterizerPort* text_rasterizer = nullptr,

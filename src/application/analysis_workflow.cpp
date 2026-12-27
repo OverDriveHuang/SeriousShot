@@ -1,4 +1,5 @@
 #include "application/analysis_workflow.hpp"
+#include "application/desktop_composite.hpp"
 #include "domain/annotation/annotation_pixel_plan_validator.hpp"
 #include "domain/output/output_classifier.hpp"
 #include <algorithm>
@@ -49,6 +50,9 @@ ExportSnapshot compact_snapshot(const ExportSnapshot &original,
   desktop->canonical_segments.push_back(std::move(segment));
   auto result = original;
   result.frozen_desktop = desktop;
+  result.selection_plan.reset();
+  result.composed_hdr.reset();
+  result.memory_reservation.reset();
   result.target_display_id = desktop->canonical_segments.front().display_id;
   result.selection = {original.selection.revision, rect};
   result.annotations.objects.clear();
@@ -72,10 +76,58 @@ ExportSnapshot compact_snapshot(const ExportSnapshot &original,
 Result<PreparedAnalysis, Error>
 AnalysisWorkflow::prepare(const ExportSnapshot &snapshot,
                           AnalysisPort &executor,
-                          SourceRangeProbePort *range_probe) {
+                          SourceRangeProbePort *range_probe) try {
   if (!snapshot.frozen_desktop || snapshot.selection.desktop_rect.empty())
     return Result<PreparedAnalysis, Error>::failure(
         failure("missing_selection_source"));
+  if (snapshot.composed_hdr.has_value()) {
+    using Out = Result<PreparedAnalysis, Error>;
+    auto source = DesktopComposite::compact_source(snapshot);
+    if (!source) return Out::failure(source.error());
+    auto budget = CompositeOriginalBudget::claim(snapshot);
+    if (!budget) return Out::failure(budget.error());
+    // A pin already owns the final pixels. Scanning them as one display
+    // loses both the SDR display boundaries and AA ownership.
+    auto original = budget.value().retain(source.value());
+    // A previously unreserved compact source now has a charged owner.
+    // Ordinary pin reopens keep the exact same frozen desktop and source.
+    const bool new_owner = original.owner_before(source.value()) || source.value().owner_before(original);
+    PreparedAnalysis result{{std::move(budget.value()).for_window(original),
+                             snapshot.operation_id.value, *snapshot.composed_hdr},
+                            new_owner ? compact_snapshot(snapshot, original, {}, false) : snapshot};
+    result.original.composed_hdr = snapshot.composed_hdr;
+    result.original.memory_reservation.reset();
+    return Out::success(std::move(result));
+  }
+  if (snapshot.selection_plan) {
+    using Out = Result<PreparedAnalysis, Error>;
+    auto budget = CompositeOriginalBudget::claim(snapshot);
+    if (!budget) return Out::failure(budget.error());
+    auto composite = DesktopComposite::open(snapshot);
+    if (!composite) return Out::failure(composite.error());
+    CompositeStatistics statistics;
+    auto source = composite.value().freeze(statistics);
+    if (!source) return Out::failure(source.error());
+    auto classified = OutputClassifier::classify({statistics.fit});
+    if (!classified) return Out::failure(classified.error());
+    const bool hdr = classified.value().output_class == OutputClass::hdr;
+
+    // The CPU bands contain the final AA samples. The native executor only
+    // uploads them or retains them for a tiled viewport; it must not blend again.
+    auto compact = compact_snapshot(snapshot, source.value(), {}, false);
+    auto view = FrameCropper::view(*compact.frozen_desktop, compact.selection);
+    if (!view) return Out::failure(view.error());
+    auto prepared = executor.prepare(view.value(), DesktopComposite::passthrough(composite.value().size()));
+    if (!prepared) return Out::failure(prepared.error());
+    if (!prepared.value() || prepared.value()->size_px() != composite.value().size())
+      return Out::failure(failure("prepared_source_shape_mismatch"));
+    PreparedAnalysis result;
+    auto original = budget.value().retain(std::move(prepared.value()));
+    result.input = {std::move(budget.value()).for_window(original), snapshot.operation_id.value, hdr};
+    result.original = compact_snapshot(snapshot, std::move(original), {}, false);
+    result.original.composed_hdr = hdr;
+    return Out::success(std::move(result));
+  }
   auto view =
       snapshot.target_display_id.value == 0
           ? FrameCropper::view(*snapshot.frozen_desktop, snapshot.selection)
@@ -84,7 +136,7 @@ AnalysisWorkflow::prepare(const ExportSnapshot &snapshot,
                                        snapshot.selection);
   if (!view)
     return Result<PreparedAnalysis, Error>::failure(view.error());
-  if (!snapshot.annotation_render_plan ||
+  if (!snapshot.annotation_render_plan || snapshot.annotation_render_plan->preview_owned ||
       snapshot.annotation_render_plan->source_document_revision !=
           snapshot.annotations.revision ||
       snapshot.annotation_render_plan->source_selection_rect_px !=
@@ -144,6 +196,8 @@ AnalysisWorkflow::prepare(const ExportSnapshot &snapshot,
   result.original = compact_snapshot(
       snapshot, clean.value(), std::move(plan.value().annotation_owned_spans));
   return Result<PreparedAnalysis, Error>::success(std::move(result));
+} catch (const std::bad_alloc&) {
+  return Result<PreparedAnalysis, Error>::failure(failure("image_memory_budget"));
 }
 
 Result<ExportSnapshot, Error>

@@ -202,6 +202,14 @@ void AnalyzerSourceView::fit() {
   transform_ = {};
   notify_view();
 }
+void AnalyzerSourceView::pan_by(QPointF delta) {
+  if (transform_.fit) {
+    transform_.scale = effective_scale();
+    transform_.fit = false;
+  }
+  transform_.pan += delta;
+  notify_view();
+}
 void AnalyzerSourceView::zoom_at(QPointF local, double factor) {
   const QPointF anchor = source_at(local);
   transform_.scale = std::clamp(effective_scale() * factor, .01, 64.);
@@ -448,7 +456,7 @@ void AnalyzerSourceView::mousePressEvent(QMouseEvent *e) {
     finish_multi_gesture(e->position(), false);
   if (pressed_)
     cancel_gesture();
-  pressed_ = true;
+  pressed_ = e->source();
   moved_ = false;
   press_point_ = last_point_ = e->position();
   press_source_ = source_at(press_point_);
@@ -492,12 +500,7 @@ void AnalyzerSourceView::mouseMoveEvent(QMouseEvent *e) {
       if (moved_ && mask_changed)
         mask_changed(mask_);
     } else if (!picker_ && !mask_armed_) {
-      if (transform_.fit) {
-        transform_.scale = effective_scale();
-        transform_.fit = false;
-      }
-      transform_.pan += e->position() - last_point_;
-      notify_view();
+      pan_by(e->position() - last_point_);
     }
     last_point_ = e->position();
   }
@@ -541,7 +544,7 @@ void AnalyzerSourceView::finish_gesture(QPointF local, bool cancel) {
   } else if (mask_armed_ && !moved_)
     mask_ = old_mask_;
   grabbed_pin_.reset();
-  pressed_ = false;
+  pressed_.reset();
   releaseMouse();
   if (mask_changed && mask_armed_)
     mask_changed(mask_);
@@ -610,26 +613,25 @@ void AnalyzerSourceView::leaveEvent(QEvent *) {
   // Keep the grab and its preview until release or explicit cancellation.
   clear_hover();
 }
+void AnalyzerSourceView::apply_wheel_delta(const QWheelEvent &event, bool use_angle_only) {
+  const auto pixels = use_angle_only ? QPoint() : event.pixelDelta();
+  const auto angle = event.angleDelta();
+  if (pixels.isNull() && angle.isNull())
+    return;
+  if ((event.phase() != Qt::NoScrollPhase || !pixels.isNull()) &&
+      !event.modifiers().testFlag(Qt::ControlModifier)) {
+    pan_by(wheel_pan_delta(pixels, angle));
+  } else {
+    const double delta = pixels.isNull() ? angle.y() : pixels.y() * 8.;
+    zoom_at(event.position(), std::exp(delta * .0018));
+  }
+}
 void AnalyzerSourceView::wheelEvent(QWheelEvent *e) {
   if (pressed_)
     finish_gesture(last_point_, true);
   if (e->phase() == Qt::ScrollBegin && !multi_gesture_)
     begin_multi_gesture(e->position());
-  const bool moving = !e->pixelDelta().isNull() || !e->angleDelta().isNull();
-  if (moving && (e->phase() != Qt::NoScrollPhase || !e->pixelDelta().isNull()) &&
-      !e->modifiers().testFlag(Qt::ControlModifier)) {
-    if (transform_.fit) {
-      transform_.scale = effective_scale();
-      transform_.fit = false;
-    }
-    transform_.pan += e->pixelDelta().isNull() ? QPointF(e->angleDelta()) / 8.
-                                             : QPointF(e->pixelDelta());
-    notify_view();
-  } else if (moving) {
-    const double delta = e->pixelDelta().isNull() ? e->angleDelta().y()
-                                                  : e->pixelDelta().y() * 8.;
-    zoom_at(e->position(), std::exp(delta * .0018));
-  }
+  apply_wheel_delta(*e);
   last_point_ = e->position();
   if (e->phase() == Qt::ScrollEnd)
     finish_multi_gesture(e->position(), false);
@@ -689,12 +691,7 @@ bool AnalyzerSourceView::event(QEvent *event) {
     if (e->gestureType() == Qt::PanNativeGesture) {
       if (!multi_gesture_)
         begin_multi_gesture(e->position());
-      if (transform_.fit) {
-        transform_.scale = effective_scale();
-        transform_.fit = false;
-      }
-      transform_.pan += e->delta();
-      notify_view();
+      pan_by(e->delta());
     }
     last_point_ = e->position();
     if (e->gestureType() == Qt::EndNativeGesture)

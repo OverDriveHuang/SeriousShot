@@ -7,6 +7,7 @@ namespace hdrshot {
 namespace {
 template <typename Span> bool valid_samples(const Span& span) {
   if constexpr (std::is_same_v<Span, AnnotationOwnedSpan>) {
+    if (!span.valid_preview_weights()) return false;
     if (span.native_samples) return span.clean_composited && span.edge_samples.empty() &&
         span.length > 0 && span.native_sample_offset <= span.native_samples->sample_count() &&
         static_cast<std::size_t>(span.length) <= span.native_samples->sample_count() - span.native_sample_offset;

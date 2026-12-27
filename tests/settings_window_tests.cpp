@@ -1484,6 +1484,33 @@ void reading_selector_blank_area_opens_menu_and_chips_stay_independent() {
   }
 }
 
+void pending_update_footer_opens_details() {
+  Fixture fixture;
+  fixture.window.reload_and_show();
+  const bool english = Fixture::language_runtime->active_language() == UiLanguage::english;
+  int opened{};
+  fixture.window.set_update_opener([&] { ++opened; });
+  auto* entry = fixture.window.findChild<QPushButton*>("checkUpdatesButton");
+  update::View view;
+  view.candidate.emplace();
+  view.candidate->platform = "macos";
+  for (auto phase : {update::Phase::preparing, update::Phase::installing}) {
+    view.phase = phase;
+    view.installation_pending = true;
+    fixture.window.set_update_view(view, false);
+    HDRSHOT_CHECK(entry && entry->isEnabled() && entry->isVisible());
+    HDRSHOT_CHECK(entry->text() == (english ? "Update pending…" : "等待安装结果…"));
+    entry->click();
+    view.installation_pending = false;
+    fixture.window.set_update_view(view, false);
+    if (phase == update::Phase::preparing)
+      HDRSHOT_CHECK(entry->text() == (english ? "Preparing update…" : "正在准备更新…"));
+    else
+      HDRSHOT_CHECK(entry->text() == (english ? "Restarting…" : "正在重启…"));
+  }
+  HDRSHOT_CHECK(opened == 2);
+}
+
 void update_footer_states() {
   Fixture fixture;fixture.window.reload_and_show();fixture.window.resize(800,730);
   int opened=0;fixture.window.set_update_opener([&]{++opened;});
@@ -1814,6 +1841,7 @@ int main(int argc, char** argv) {
   }
   if (english_regression) {
     return hdrshot::test::run({
+        {"English pending update entry still opens details", pending_update_footer_opens_details},
         {"reading selector surfaces follow theme luminance without a tint", reading_selectors_preserve_theme_luminance_without_a_tint},
         {"screenshot sections keep 6/18/6 DIP gaps while scrolling", screenshot_sections_keep_exact_gaps_while_scrolling},
         {"localized reading names and selected chips fit minimum width", saved_reading_names_are_localized_and_all_chips_are_reachable},
@@ -1976,6 +2004,7 @@ int main(int argc, char** argv) {
       {"pinned tab defaults persist immediately and roll back failed changes", pinned_tab_persists_future_defaults_and_rolls_back_both_controls},
       {"analysis defaults, separate readings, bounded scroll and error rollback", analysis_tab_defaults_are_shared_independent_and_rollback_immediately},
       {"update footer dynamic states preserve layout and actions", update_footer_states},
+      {"Chinese pending update entry still opens details", pending_update_footer_opens_details},
       {"detailed log checkbox autosaves and restores on error", detailed_logging_applies_and_rolls_back_on_failure},
       {"fresh settings opens with either legacy flag and close stays closed", fresh_settings_window_ignores_legacy_presentation_flag_and_close_stays_closed},
       {"settings opens through injected platform activation", every_settings_open_uses_injected_window_activation},

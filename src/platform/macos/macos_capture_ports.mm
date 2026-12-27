@@ -3,6 +3,7 @@
 #include "ports/capture_progress_port.hpp"
 #include "application/capture_inflight_diagnostics.hpp"
 #include <cstdio>
+#include <ColorSync/ColorSyncDevice.h>
 #include <dispatch/dispatch.h>
 #include <atomic>
 
@@ -65,6 +66,16 @@ Result<DisplaySnapshot, Error> map_display(const MacDisplayInfo& display) {
   DisplayDynamicRange range = DisplayDynamicRange::unknown;
   if (std::isfinite(display.current_maximum_edr) && display.current_maximum_edr >= 1.0)
     range = display.current_maximum_edr == 1.0 ? DisplayDynamicRange::sdr : DisplayDynamicRange::hdr;
+  std::string identity;
+  if (auto uuid = CGDisplayCreateUUIDFromDisplayID(display.display_id)) {
+    if (auto value = CFUUIDCreateString(kCFAllocatorDefault, uuid)) {
+      char text[40]{};
+      if (CFStringGetCString(value, text, sizeof(text), kCFStringEncodingUTF8))
+        identity = std::string("mac:") + text;
+      CFRelease(value);
+    }
+    CFRelease(uuid);
+  }
   return Result<DisplaySnapshot, Error>::success(DisplaySnapshot{
       DisplayId{display.display_id},
       LogicalRect{
@@ -78,7 +89,7 @@ Result<DisplaySnapshot, Error> map_display(const MacDisplayInfo& display) {
           static_cast<std::int32_t>(display.capture_width_px),
           static_cast<std::int32_t>(display.capture_height_px),
       },
-      range,
+      range, false, std::move(identity),
   });
 }
 

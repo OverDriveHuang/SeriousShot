@@ -6,6 +6,7 @@
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
 #include "platform/macos/macos_export_ports.hpp"
 #include "platform/macos/macos_qt_analyzer_controller.hpp"
+#include "analyzer_original_export_contract.hpp"
 #include "test_support.hpp"
 #include "ui/qt/analyzer_scope_plot.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
@@ -521,6 +522,8 @@ int main(int argc, char **argv) {
                       {"exhausted retry publishes before next submission",
                        exhausted_retry_publishes_failure_before_new_submission},
                       {"production bridge window/export/settings/close",
-                       production_controller_window_export_and_close}});
+                       production_controller_window_export_and_close},
+                      {"cross-display original and independent report export",
+                       test::analyzer_original_export<MacQtAnalyzerController>}});
   }
 }

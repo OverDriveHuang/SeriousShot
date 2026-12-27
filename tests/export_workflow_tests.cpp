@@ -609,6 +609,17 @@ void stale_preview_plan_is_rejected_before_publish() {
   const auto empty_plan = AnnotationRenderPlanner::build(
       value.annotations, value.selection.desktop_rect, 1.0);
   HDRSHOT_CHECK(empty_plan.has_value());
+  // A display-local preview can match all dimensions and revisions while
+  // representing a reduction of several different final output pixels.
+  auto projected = std::make_shared<AnnotationRenderPlan>(empty_plan.value());
+  projected->preview_owned = std::make_shared<const std::vector<AnnotationOwnedSpan>>(
+      std::vector<AnnotationOwnedSpan>{{0, 0, 1, ObjectId{1}, 0x443322}});
+  value.annotation_render_plan = projected;
+  FakeClipboard clipboard;
+  auto rejected = ExportWorkflow::copy(value, clipboard);
+  HDRSHOT_CHECK(!rejected && rejected.error().safe_context.at("reason") ==
+                             "stale_annotation_render_plan");
+  HDRSHOT_CHECK(clipboard.bytes.empty());
   value.annotation_render_plan = std::make_shared<const AnnotationRenderPlan>(
       empty_plan.value());
   const auto document = AnnotationDocument::apply(
@@ -623,7 +634,6 @@ void stale_preview_plan_is_rejected_before_publish() {
       }});
   HDRSHOT_CHECK(document.has_value());
   value.annotations = document.value().snapshot();
-  FakeClipboard clipboard;
   const auto result = ExportWorkflow::copy(value, clipboard);
   HDRSHOT_CHECK(!result.has_value());
   HDRSHOT_CHECK(result.error().code == ErrorCode::state_inconsistent);
@@ -647,6 +657,47 @@ void multi_display_snapshot_exports_the_explicit_target_display() {
   const auto result = ExportWorkflow::copy(value, clipboard);
   HDRSHOT_CHECK(result.has_value());
   HDRSHOT_CHECK(result.value().output_encoding.transfer == TransferFunction::srgb);
+}
+
+void cross_display_destinations_are_atomic() {
+  auto value = snapshot(DisplayDynamicRange::hdr, 0x3C00, 0x4000);
+  auto frame = std::make_shared<FrozenDesktop>(*value.frozen_desktop);
+  auto second = frame->canonical_segments.front();
+  second.display_id = {2};
+  second.desktop_frame_points.x = 4;
+  second.display_dynamic_range = DisplayDynamicRange::sdr;
+  frame->canonical_segments.push_back(std::move(second));
+  value.frozen_desktop = frame;
+  auto selection = DesktopLayout::from(*frame).value().select({2, 0}, {6, 4}, 42);
+  HDRSHOT_CHECK(selection.has_value());
+  value.selection_plan = std::make_shared<SelectionPlan>(selection.value());
+  value.selection = {42, selection.value().canvas()};
+  for (bool jpeg : {false, true}) {
+    value.save_format = jpeg ? SaveFormat::ultra_hdr_jpeg : SaveFormat::png_display_p3_dual_range;
+    FixedClock clock;
+    FakeClipboard clipboard;
+    FakeFileStore files;
+    FakeDialog dialog;
+    FakeUltraHdrEncoder encoder;
+    const auto suffix = jpeg ? ".jpg" : ".png";
+    const auto path = std::string("/Pictures/combined") + suffix;
+    dialog.outcome = ChosenPath{path};
+    auto copy = ExportWorkflow::copy(value, clipboard, nullptr, nullptr, nullptr, &encoder);
+    HDRSHOT_CHECK(copy.has_value());
+    HDRSHOT_CHECK(copy.value().source_selection_revision == 42);
+    HDRSHOT_CHECK(copy.value().source_document_revision == value.annotations.revision);
+    HDRSHOT_CHECK(copy.value().source_frame_id == frame->frame_id);
+    HDRSHOT_CHECK(copy.value().output_encoding.transfer == TransferFunction::pq);
+    HDRSHOT_CHECK(ExportWorkflow::save_default(value, clock, files, nullptr, nullptr, nullptr, &encoder).has_value());
+    HDRSHOT_CHECK(ExportWorkflow::save_as(value, clock, dialog, files, nullptr, nullptr, nullptr, &encoder).has_value());
+    HDRSHOT_CHECK(clipboard.bytes == files.files.at(path));
+    HDRSHOT_CHECK(clipboard.bytes == files.files.at(
+        std::string("/Pictures/SeriousShot/SeriousShot_2026-08-29_00-01-02") + suffix));
+    FakeFileStore failed;
+    failed.fail_stream_after_write_calls = 0;
+    HDRSHOT_CHECK(!ExportWorkflow::save_default(value, clock, failed, nullptr, nullptr, nullptr, &encoder));
+    HDRSHOT_CHECK(failed.abort_calls == 1 && failed.files.empty());
+  }
 }
 
 void all_completion_actions_share_compiled_software() {
@@ -684,6 +735,7 @@ void all_completion_actions_share_compiled_software() {
 int main() {
   using hdrshot::test::TestCase;
   return hdrshot::test::run(std::vector<TestCase>{
+      {"T92 combined copy and both atomic file destinations", cross_display_destinations_are_atomic},
       {"A3 all formats/ranges/actions share compiled Software", all_completion_actions_share_compiled_software},
       {"A3 injected scRGB ports share output policy", source_encoding_is_interpreted_by_injected_ports_not_shared_policy},
       {"A3 copy PNG end-to-end", copy_writes_valid_png_and_provenance},

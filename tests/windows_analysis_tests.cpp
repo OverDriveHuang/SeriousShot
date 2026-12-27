@@ -3,6 +3,7 @@
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "test_support.hpp"
+#include "tiled_analysis_contract.hpp"
 #include "windows_mixed_clean_test_support.hpp"
 #include <algorithm>
 #include <chrono>
@@ -291,6 +292,22 @@ void clean_roi_bakes_annotation_once() {
   HDRSHOT_CHECK_NEAR(a.value()[5], 1.05, 1e-7);
   HDRSHOT_CHECK_NEAR(a.value()[6], 1.4, 1e-7);
 }
+void oversized_source_and_report_export() {
+  auto native = make_windows_analysis_backend();
+  HDRSHOT_CHECK(native.has_value());
+  auto report = test::check_tiled_analysis(*native.value().port);
+  test::check_tiled_viewport([](const Input &input, const SourceView &view) {
+    return windows_analysis_render_offscreen(input, view);
+  });
+  auto processor = WindowsD3DExportPixelProcessor::create();
+  HDRSHOT_CHECK(processor.has_value());
+  auto roi = test::tiled_test_roi(report);
+  auto plan = test::tiled_test_plan(roi.size_px);
+  auto encoded = processor.value()->process({&roi, &plan, {OutputClass::hdr, EncodingIntent::hdr_pq}});
+  HDRSHOT_CHECK(encoded.has_value() && encoded.value().rgb_u16.size() == 4 * 4 * 3);
+  HDRSHOT_CHECK(encoded.value().rgb_u16[0] < encoded.value().rgb_u16[2 * 4 * 3]);
+}
+
 void six_k_dispatch_covers_every_pixel() {
   constexpr PixelSize size{6016, 3384};
   constexpr std::size_t count = std::size_t(size.width) * size.height;
@@ -348,6 +365,7 @@ int main(int argc, char **argv) {
     report_uses_hdr_source_and_fixed_overlay();
     clean_roi_bakes_annotation_once();
     mixed_native_clean_analysis_uses_hand_oracle();
+    oversized_source_and_report_export();
     if (argc > 1 && std::string_view(argv[1]) == "--6k")
       six_k_dispatch_covers_every_pixel();
     std::cout << "Windows D3D analysis parity passed\n";

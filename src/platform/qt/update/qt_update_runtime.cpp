@@ -17,6 +17,72 @@
 #include <QSysInfo>
 #include <QUuid>
 namespace hdrshot::update {
+#ifdef Q_OS_MACOS
+namespace {
+using InstallResult = Result<bool, Error>;
+Error sparkle_error(Error error) {
+  auto &context = error.safe_context;
+  if (context.contains("update_ui_id"))
+    return error;
+  // Preserve the driver’s diagnostic reason. Translate only the presentation.
+  const auto &reason = context["reason"];
+  const char *id = nullptr;
+  if (reason == "mac_sparkle_busy")
+    id = /*% "Another update is in progress. Try again later." */ QT_TRID_NOOP(
+        "update.detail.mac.busy");
+  else if (reason == "mac_sparkle_archive" || reason == "sparkle_archive_integrity") {
+    context["recheck_required"] = "true";
+    id = /*% "Installer missing or damaged. Check for updates to download it again." */ QT_TRID_NOOP(
+        "update.detail.package_missing_recheck");
+  } else if (reason == "mac_sparkle_bridge")
+    id = /*% "Could not send the update to the local installer. Try again or download it manually." */ QT_TRID_NOOP(
+        "update.detail.mac.bridge");
+  else if (reason == "mac_sparkle_proxy")
+    id = /*% "A proxy blocked the local installer. Allow direct connections to localhost or download manually." */ QT_TRID_NOOP(
+        "update.detail.mac.proxy");
+  else if (reason == "mac_sparkle_cancelled")
+    id = /*% "SeriousShot is still running. Choose Install and Restart to try again." */ QT_TRID_NOOP(
+        "update.detail.mac.cancelled");
+  else if (reason == "mac_sparkle_permission")
+    id = /*% "Check the app’s location, permissions and free disk space, then try again." */ QT_TRID_NOOP(
+        "update.detail.mac.permission");
+  else if (reason == "mac_sparkle_timeout")
+    id = /*% "The installer timed out. Try again or download the update manually." */ QT_TRID_NOOP(
+        "update.detail.mac.timeout");
+  else if (reason == "mac_sparkle_resumed")
+    id = /*% "The previous installation was canceled. Choose Install and Restart to try again." */ QT_TRID_NOOP(
+        "update.detail.mac.resumed");
+  else if (reason == "mac_sparkle_failed")
+    id = /*% "The installer could not finish. Try again or download the update manually." */ QT_TRID_NOOP(
+        "update.detail.mac.failed");
+  else if (reason == "metadata_deadline" || context.contains("recheck_required"))
+    id = /*% "Could not confirm that this update is still available. Check for updates again." */ QT_TRID_NOOP(
+        "update.detail.mac.recheck");
+  else {
+    context["recheck_required"] = "true";
+    id = /*% "Could not verify this update. Check again or download it manually." */ QT_TRID_NOOP(
+        "update.detail.mac.invalid");
+  }
+  context["update_ui_id"] = id;
+  return error;
+}
+Error installation_busy() {
+  return translated_failure(
+      "请先完成当前工作，再安装更新。",
+      //% "Finish your current task before installing the update."
+      QT_TRID_NOOP("update.detail.mac.finish_work"), ErrorCode::operation_cancelled);
+}
+QJsonObject handoff(const QJsonObject &record) {
+  return {{"owner", record["owner"]}, {"channel", record["channel"]},
+          {"key", record["key"]}, {"generation", record["generation"]},
+          {"version", record["version"]}};
+}
+bool same_record(const Slot &slot) {
+  const auto stored = read_json(slot.root + "/slot.json");
+  return stored && stored.value() == slot.record;
+}
+} // namespace
+#endif
 Identity runtime_identity(const QString &install) {
   Identity i;
   auto v = Version::parse(product_version());
@@ -72,8 +138,32 @@ Runtime::Runtime(Identity i, std::unique_ptr<NativeInstaller> native, std::funct
       work([this] { (void)cleanup_managed(slot_.root); });
   });
 }
+#ifdef Q_OS_MACOS
+Runtime::Runtime(Identity identity, std::unique_ptr<NativeInstaller> native,
+                 std::function<bool()> busy, std::function<bool()> quit, QObject *parent,
+                 std::unique_ptr<MacSparkleDriver> driver)
+    : Runtime(std::move(identity), std::move(native), std::move(busy), std::move(quit), parent) {
+  sparkle_ = std::move(driver);
+}
+bool Runtime::quit_blocked() const {
+  return sparkle_ && barrier_ && sparkle_step_ != SparkleStep::installing;
+}
+UiRestartOutcome Runtime::request_language_restart(std::function<bool()> restart) const {
+  if (update_operation_active() || (busy_ && busy_()))
+    return UiRestartOutcome::busy;
+  return restart && restart() ? UiRestartOutcome::accepted : UiRestartOutcome::cancelled;
+}
+#endif
 Runtime::~Runtime() {
   stopped_ = true;
+#ifdef Q_OS_MACOS
+  const auto generation = sparkle_generation_++;
+  if (auto reply = std::move(sparkle_reply_))
+    reply(InstallResult::failure(failure("mac_sparkle_cancelled", ErrorCode::operation_cancelled)));
+  sparkle_.reset();
+  if (sparkle_step_ == SparkleStep::checking || sparkle_step_ == SparkleStep::rejected)
+    work([this, generation] { (void)discard_sparkle_handoff(generation); });
+#endif
   if (settings_)
     settings_->set_update_opener({});
   timer_.stop();
@@ -122,6 +212,13 @@ void Runtime::start() {
         }
       }
     }
+#ifdef Q_OS_MACOS
+    if (acquired) {
+      auto unconfirmed = recover_sparkle_handoff();
+      if (!unconfirmed.empty())
+        ui([this, key = std::move(unconfirmed)] { unconfirmed_sparkle_key_ = key; });
+    }
+#endif
     slot_.release();
     ui([this] {
       timer_.start();
@@ -140,8 +237,21 @@ void Runtime::delay(unsigned seconds, std::function<void()> f) {
 bool Runtime::busy() const {
   return manual_opening_ || (busy_ && busy_()) || QApplication::activeModalWidget() != nullptr;
 }
-bool Runtime::manual_install() const { return native_->manual(); }
+bool Runtime::manual_install() const {
+#ifdef Q_OS_MACOS
+  if (sparkle_)
+    return false;
+#endif
+  return native_->manual();
+}
 std::optional<Error> Runtime::previous_install_error(const Candidate &c) const {
+#ifdef Q_OS_MACOS
+  if (sparkle_ && unconfirmed_sparkle_key_ == c.key())
+    return translated_failure(
+        "上次更新后仍在运行旧版。请重新选择“安装并重启”，或手动下载安装。",
+        //% "The previous version is still running. Choose Install and Restart again or download manually."
+        QT_TRID_NOOP("update.detail.mac.unconfirmed"));
+#endif
   return install_result_error(install_result_,slot_.owner,slot_.channel,c);
 }
 bool Runtime::update_operation_active() const {
@@ -149,7 +259,11 @@ bool Runtime::update_operation_active() const {
 }
 UpdateWindow &Runtime::update_window() {
   if (!update_window_) {
+#ifdef Q_OS_MACOS
+    update_window_ = std::make_unique<UpdateWindow>(nullptr, bool(sparkle_));
+#else
     update_window_ = std::make_unique<UpdateWindow>();
+#endif
     update_window_->install = [this] {
       if (confirmation_) {
         auto done = std::move(confirmation_);
@@ -442,7 +556,19 @@ void Runtime::fetch_catalog(const Identity &identity,
 void Runtime::acquire_and_download(const Candidate &candidate,
                                    std::function<void(std::uint64_t, std::uint64_t)> progress,
                                    std::function<void(Result<Receipt, Error>)> done) {
-  work([this, candidate, progress = std::move(progress), done = std::move(done)] {
+  work([this, candidate, progress = std::move(progress), done = std::move(done)
+#ifdef Q_OS_MACOS
+        , automatic = bool(sparkle_)
+#endif
+  ] {
+#ifdef Q_OS_MACOS
+    if (automatic && signed_sparkle_feed(candidate, trust_.public_key).isEmpty()) {
+      ui([done] {
+        done(Result<Receipt, Error>::failure(sparkle_error(failure("sparkle_feed_signature"))));
+      });
+      return;
+    }
+#endif
     auto acquired = slot_.acquire();
     if (!acquired) {
       slot_.release();
@@ -660,8 +786,32 @@ void Runtime::cancel_download(Done done) {
     ui([done, r = std::move(result)]() mutable { done(std::move(r)); });
   });
 }
+void Runtime::recheck_install(const Candidate &c,
+                              std::function<void(Result<QByteArray, Error>)> done) {
+  using R = Result<QByteArray, Error>;
+  fetch_catalog(identity_, [this, c, done = std::move(done)](auto checked) {
+    if (checked && checked.value().checked.candidate &&
+        checked.value().checked.candidate->version > identity_.version &&
+        *checked.value().checked.candidate == c) {
+      done(R::success(std::move(checked.value().envelope)));
+      return;
+    }
+    auto error = checked
+        ? translated_failure(
+              "更新清单已变化，请重新检查更新",
+              /*% "The update manifest changed. Check for updates again." */
+              QT_TRID_NOOP("update.detail.catalog_changed"))
+        : checked.error();
+    error.safe_context["recheck_required"] = "true";
+    done(R::failure(std::move(error)));
+  });
+}
 void Runtime::install(const Candidate &c, const Receipt &receipt, Done done) {
 #ifdef Q_OS_MACOS
+  if (sparkle_) {
+    prepare_sparkle(c, receipt, std::move(done));
+    return;
+  }
   // Opening a manual DMG now hands off to a normal exit. Prevent new work during
   // asynchronous catalog verification, then recheck busy on the GUI thread.
   barrier_ = true;
@@ -669,21 +819,9 @@ void Runtime::install(const Candidate &c, const Receipt &receipt, Done done) {
   barrier_ = !manual_install();
 #endif
   work([this, c, receipt, done = std::move(done)] {
-    fetch_catalog(identity_, [this, c, receipt, done](auto checked) {
+    recheck_install(c, [this, c, receipt, done](auto checked) {
           auto result = checked ? Result<bool, Error>::success(true)
                                 : Result<bool, Error>::failure(checked.error());
-          if (result && (!checked.value().checked.candidate ||
-                         checked.value().checked.candidate->version <= identity_.version ||
-                         *checked.value().checked.candidate != c))
-            result = Result<bool, Error>::failure(translated_failure(
-                "更新清单已变化，请重新检查更新",
-                /*% "The update manifest changed. Check for updates again." */
-                QT_TRID_NOOP("update.detail.catalog_changed")));
-          if (!result) {
-            auto error = result.error();
-            error.safe_context["recheck_required"] = "true";
-            result = Result<bool, Error>::failure(std::move(error));
-          }
           if (result) {
             result = slot_.acquire();
             if (result) {
@@ -695,7 +833,7 @@ void Runtime::install(const Candidate &c, const Receipt &receipt, Done done) {
                     QT_TRID_NOOP("update.detail.package_missing_recheck"),
                     ErrorCode::object_not_found));
               else
-                result = native_->install(slot_, c, checked.value().envelope, [this] {
+                result = native_->install(slot_, c, checked.value(), [this] {
                   struct Decision {
                     std::atomic_bool done{false};
                     bool accepted{};
@@ -728,6 +866,185 @@ void Runtime::install(const Candidate &c, const Receipt &receipt, Done done) {
         });
   });
 }
+#ifdef Q_OS_MACOS
+std::string Runtime::recover_sparkle_handoff() {
+  auto &record = slot_.record;
+  if (record.value("phase") != "ready" || record.value("suffix") != ".dmg" ||
+      record.value("owner") != slot_.owner || record.value("channel") != slot_.channel ||
+      record.value("sparkle_handoff").toObject() != handoff(record) ||
+      !native_->verify_host(identity_))
+    return {};
+  const auto target = Version::parse(record.value("version").toString().toStdString());
+  if (!target)
+    return {};
+  // A handoff never confers permission on the next session. Only a fully
+  // initialized app running at this installation can confirm replacement.
+  std::string unconfirmed;
+  if (identity_.version >= target.value()) {
+    if (!slot_.remove_payload())
+      return {};
+    record["phase"] = "empty";
+  } else {
+    unconfirmed = record.value("key").toString().toStdString();
+  }
+  record.remove("sparkle_handoff");
+  (void)slot_.save();
+  return unconfirmed;
+}
+
+InstallResult Runtime::discard_sparkle_handoff(std::uint64_t generation) {
+  // A different installation may have claimed the cache since the prompt was
+  // displayed. Even an exact match on disk is no proof that we wrote it.
+  if (!slot_.lock || handoff_writer_ != generation || !same_record(slot_))
+    return InstallResult::success(true);
+  slot_.record.remove("sparkle_handoff");
+  return slot_.save();
+}
+
+void Runtime::prepare_sparkle(const Candidate &c, const Receipt &receipt, Done done) {
+  if (barrier_ || busy()) {
+    done(InstallResult::failure(installation_busy()));
+    return;
+  }
+  barrier_ = true;
+  const auto generation = ++sparkle_generation_;
+  sparkle_step_ = SparkleStep::validating;
+  sparkle_done_ = std::move(done);
+  unconfirmed_sparkle_key_.clear();
+  work([this, c, receipt, generation] {
+    recheck_install(c, [this, c, receipt, generation](auto checked) {
+      if (generation != sparkle_generation_)
+        return;
+      auto result = checked ? slot_.acquire() : InstallResult::failure(checked.error());
+      if (result)
+        result = native_->verify_host(identity_);
+      if (result && (!slot_.matches(receipt) ||
+                     receipt.key != c.key() || slot_.record["suffix"] != ".dmg" ||
+                     slot_.record["version"].toString().toStdString() != c.version.text() ||
+                     !slot_.verified(c)))
+        result = InstallResult::failure(failure("mac_sparkle_archive", ErrorCode::object_not_found));
+      if (result)
+        result = verify_sparkle_archive(slot_.payload(), c, trust_.public_key);
+      if (result)
+        result = native_->preflight(slot_, c);
+      if (result && (!result.value() || slot_.record["phase"] != "ready" ||
+                     !slot_.matches(receipt) || !same_record(slot_)))
+        result = InstallResult::failure(failure("mac_sparkle_invalid"));
+      if (!result) {
+        ui([this, generation, error = result.error()] { fail_sparkle(generation, error); });
+        return;
+      }
+      // The worker keeps the slot lock through Sparkle's last decision. No
+      // synchronous GUI call or wait may be made while holding this lock.
+      ui([this, generation, c, receipt, archive = slot_.payload(),
+          feed = signed_sparkle_feed(c, trust_.public_key)] {
+        start_sparkle(generation, c, receipt, archive, feed);
+      });
+    });
+  });
+}
+
+void Runtime::start_sparkle(std::uint64_t generation, const Candidate &c,
+                            const Receipt &receipt, const QString &archive, const QByteArray &feed) {
+  if (generation != sparkle_generation_ || sparkle_step_ != SparkleStep::validating)
+    return;
+  if (busy() || feed.isEmpty()) {
+    fail_sparkle(generation, feed.isEmpty() ? failure("sparkle_feed_signature") : installation_busy());
+    return;
+  }
+  sparkle_step_ = SparkleStep::started;
+  QPointer<Runtime> self(this);
+  MacSparkleCallbacks callbacks;
+  callbacks.recheck = [self, generation, c, receipt](Done reply) {
+    if (!self || self->sparkle_generation_ != generation || self->sparkle_step_ != SparkleStep::started) {
+      reply(InstallResult::failure(failure("mac_sparkle_cancelled", ErrorCode::operation_cancelled)));
+      return;
+    }
+    self->recheck_sparkle(generation, c, receipt, std::move(reply));
+  };
+  callbacks.will_install = [self, generation] {
+    if (!self || self->sparkle_generation_ != generation || self->sparkle_step_ != SparkleStep::approved)
+      return;
+    self->sparkle_step_ = SparkleStep::installing;
+    // Sparkle now requests normal application termination. Leave the new-work
+    // barrier in place until shutdown (or an explicit installation failure).
+    auto done = std::move(self->sparkle_done_);
+    done(InstallResult::success(true));
+  };
+  callbacks.failed = [self, generation](Error error) {
+    if (self)
+      self->fail_sparkle(generation, std::move(error));
+  };
+  callbacks.pending = [self, generation] {
+    if (self && self->sparkle_generation_ == generation)
+      self->coordinator_.installation_pending();
+  };
+  sparkle_->start(c, archive, feed, std::move(callbacks));
+}
+
+void Runtime::recheck_sparkle(std::uint64_t generation, const Candidate &c,
+                              const Receipt &receipt, Done reply) {
+  sparkle_step_ = SparkleStep::checking;
+  sparkle_reply_ = std::move(reply);
+  work([this, c, receipt, generation] {
+    recheck_install(c, [this, c, receipt, generation](auto checked) {
+      if (generation != sparkle_generation_)
+        return;
+      auto result = checked ? native_->verify_host(identity_) : InstallResult::failure(checked.error());
+      if (result && (!slot_.lock ||
+                     slot_.record["phase"] != "ready" || !slot_.matches(receipt) ||
+                     !slot_.verified(c) || !same_record(slot_)))
+        result = InstallResult::failure(failure("mac_sparkle_archive", ErrorCode::object_not_found));
+      if (result) {
+        slot_.record["sparkle_handoff"] = handoff(slot_.record);
+        handoff_writer_ = generation;
+        auto saved = slot_.save();
+        if (!saved) {
+          auto error = saved.error();
+          //% "Could not save the installation record. Check disk space and permissions, then try again."
+          error.safe_context["update_ui_id"] = QT_TRID_NOOP("update.detail.mac.save_failed");
+          result = InstallResult::failure(std::move(error));
+        }
+      }
+      ui([this, generation, result = std::move(result)]() mutable {
+        if (generation != sparkle_generation_ || sparkle_step_ != SparkleStep::checking)
+          return;
+        if (result && busy())
+          result = InstallResult::failure(installation_busy());
+        sparkle_step_ = result ? SparkleStep::approved : SparkleStep::rejected;
+        // Even after a rejection keep the guard until the driver confirms
+        // that its Skip completed. It may call back synchronously here.
+        auto reply = std::move(sparkle_reply_);
+        reply(std::move(result));
+      });
+    });
+  });
+}
+
+void Runtime::fail_sparkle(std::uint64_t generation, Error error) {
+  if (generation != sparkle_generation_)
+    return;
+  ++sparkle_generation_;
+  const bool accepted = sparkle_step_ == SparkleStep::installing;
+  sparkle_step_ = SparkleStep::finishing;
+  sparkle_reply_ = {};
+  work([this, generation, accepted, error = sparkle_error(std::move(error))]() mutable {
+    if (auto saved = discard_sparkle_handoff(generation); !saved)
+      error.safe_context["cleanup_error"] = saved.error().safe_context.at("reason");
+    slot_.release();
+    ui([this, accepted, error = std::move(error)]() mutable {
+      sparkle_step_ = SparkleStep::idle;
+      barrier_ = false;
+      if (accepted)
+        coordinator_.installation_failed(error);
+      else {
+        auto done = std::move(sparkle_done_);
+        done(InstallResult::failure(std::move(error)));
+      }
+    });
+  });
+}
+#endif
 void Runtime::render(const View &view) {
   if (view.generation != confirmation_generation_ ||
       (view.phase != Phase::ready && view.phase != Phase::deferred &&

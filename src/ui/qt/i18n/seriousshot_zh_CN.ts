@@ -3,6 +3,14 @@
 <TS version="2.1" language="zh_CN" sourcelanguage="zh_CN">
     <context>
         <name></name>
+        <message id="capture.export.jpeg_limit">
+            <source>Image %1 × %2 exceeds the JPEG limit of %3 px per side. Reduce the selection or use PNG.</source>
+            <translation>图像 %1 × %2 超出 JPEG 单边 %3 像素的限制。请缩小选区或改用 PNG。</translation>
+        </message>
+        <message id="capture.export.memory_limit">
+            <source>Insufficient memory for %1 × %2. Wait for other saves to finish or reduce the selection.</source>
+            <translation>内存不足，无法处理 %1 × %2 的图像。请等待其他保存任务完成，或缩小选区。</translation>
+        </message>
         <message id="settings.tab.screenshot">
             <source>Screenshot</source>
             <translation>截图</translation>
@@ -131,6 +139,74 @@
         <message id="settings.fixed_shortcuts.copy_macos">
             <source>Return / double-click selection</source>
             <translation>Return / 双击选区</translation>
+        </message>
+        <message id="update.detail.mac.host_identity">
+            <source>Could not verify this app’s location, version or signature. Relaunch and try again or download manually.</source>
+            <translation>当前应用的安装位置、版本或签名无法验证。请重新启动后重试，或手动下载安装。</translation>
+        </message>
+        <message id="update.detail.mac.eject_first">
+            <source>The installer is already open. Eject its disk image and try again.</source>
+            <translation>安装包已被打开，请先推出该磁盘映像，再重试。</translation>
+        </message>
+        <message id="update.detail.mac.busy">
+            <source>Another update is in progress. Try again later.</source>
+            <translation>另一项更新正在进行，请稍后重试。</translation>
+        </message>
+        <message id="update.detail.mac.bridge">
+            <source>Could not send the update to the local installer. Try again or download it manually.</source>
+            <translation>无法将更新交给本机安装程序，请重试或手动下载。</translation>
+        </message>
+        <message id="update.detail.mac.proxy">
+            <source>A proxy blocked the local installer. Allow direct connections to localhost or download manually.</source>
+            <translation>代理阻止了本机安装程序连接。请允许直连 localhost，或手动下载。</translation>
+        </message>
+        <message id="update.detail.mac.cancelled">
+            <source>SeriousShot is still running. Choose Install and Restart to try again.</source>
+            <translation>严肃截图仍在运行。请再次选择“安装并重启”以重试。</translation>
+        </message>
+        <message id="update.detail.mac.permission">
+            <source>Check the app’s location, permissions and free disk space, then try again.</source>
+            <translation>请检查应用的安装位置、权限和磁盘可用空间，然后重试。</translation>
+        </message>
+        <message id="update.detail.mac.timeout">
+            <source>The installer timed out. Try again or download the update manually.</source>
+            <translation>安装程序响应超时，请重试或手动下载。</translation>
+        </message>
+        <message id="update.detail.mac.resumed">
+            <source>The previous installation was canceled. Choose Install and Restart to try again.</source>
+            <translation>上次安装已取消。请重新选择“安装并重启”。</translation>
+        </message>
+        <message id="update.detail.mac.failed">
+            <source>The installer could not finish. Try again or download the update manually.</source>
+            <translation>安装程序未能完成更新，请重试或手动下载。</translation>
+        </message>
+        <message id="update.detail.mac.recheck">
+            <source>Could not confirm that this update is still available. Check for updates again.</source>
+            <translation>无法确认此更新是否仍然可用，请重新检查更新。</translation>
+        </message>
+        <message id="update.detail.mac.invalid">
+            <source>Could not verify this update. Check again or download it manually.</source>
+            <translation>无法验证此更新，请重新检查更新或手动下载。</translation>
+        </message>
+        <message id="update.detail.mac.finish_work">
+            <source>Finish your current task before installing the update.</source>
+            <translation>请先完成当前工作，再安装更新。</translation>
+        </message>
+        <message id="update.detail.mac.unconfirmed">
+            <source>The previous version is still running. Choose Install and Restart again or download manually.</source>
+            <translation>上次更新后仍在运行旧版。请重新选择“安装并重启”，或手动下载安装。</translation>
+        </message>
+        <message id="update.detail.mac.save_failed">
+            <source>Could not save the installation record. Check disk space and permissions, then try again.</source>
+            <translation>无法保存安装记录，请检查磁盘空间和写入权限后重试。</translation>
+        </message>
+        <message id="update.detail.mac.install_pending">
+            <source>If macOS asks for permission, respond to the prompt. Even if you canceled, wait for confirmation. Don’t force quit SeriousShot.</source>
+            <translation>如果 macOS 请求授权，请处理系统提示。即使已选择取消，也请等待确认。请勿强制退出 SeriousShot。</translation>
+        </message>
+        <message id="update.detail.mac.quit_pending">
+            <source>If SeriousShot doesn’t restart automatically, choose “Quit SeriousShot” from the menu bar. Don’t force quit.</source>
+            <translation>如果未自动重启，请在菜单栏选择“退出 SeriousShot”。请勿强制退出。</translation>
         </message>
         <message id="update.detail.mac.disk_image_failed">
             <source>macOS could not open or unmount the installer</source>
@@ -672,6 +748,14 @@
             <source>Could not capture the screen. Press %1 or choose “Capture” to retry. Error: %2</source>
             <translation>未能取得屏幕画面，请再次按 %1 或点菜单“截图”重试。错误：%2</translation>
         </message>
+        <message id="capture.editor.shortcut">
+            <source>%1 (%2)</source>
+            <translation>%1（%2）</translation>
+        </message>
+        <message id="capture.editor.double_click">
+            <source>double-click selection</source>
+            <translation>双击选区</translation>
+        </message>
         <message id="capture.editor.tool.select">
             <source>Select</source>
             <translation>选择</translation>
@@ -873,6 +957,18 @@
         <message id="capture.saved.copy_path">
             <source>Copy full save path</source>
             <translation>复制完整保存路径</translation>
+        </message>
+        <message id="capture.saved.open_folder">
+            <source>Open Folder</source>
+            <translation>打开文件夹</translation>
+        </message>
+        <message id="capture.saved.file_unavailable">
+            <source>File unavailable. Check the path and try again.</source>
+            <translation>无法找到文件。请确认文件仍在原位置，再试一次。</translation>
+        </message>
+        <message id="capture.saved.reveal_failed">
+            <source>Could not open the folder. Check access and try again.</source>
+            <translation>无法打开文件夹。请检查访问权限后重试。</translation>
         </message>
         <message id="settings.login.change_disallowed">
             <source>The system did not allow this change. Check system settings, then check the box again.</source>
@@ -1364,6 +1460,18 @@ Current app: %1</source>
             <source>Press the new capture shortcut.</source>
             <translation>请按下新的全局截图快捷键。</translation>
         </message>
+        <message id="settings.update.preparing">
+            <source>Preparing update…</source>
+            <translation>正在准备更新…</translation>
+        </message>
+        <message id="settings.update.restarting">
+            <source>Restarting…</source>
+            <translation>正在重启…</translation>
+        </message>
+        <message id="settings.update.pending">
+            <source>Update pending…</source>
+            <translation>等待安装结果…</translation>
+        </message>
         <message id="settings.update.available">
             <source>Update %1 available</source>
             <translation>发现新版本 %1 · 查看更新</translation>
@@ -1469,6 +1577,22 @@ Current app: %1</source>
         <message id="update.later">
             <source>Later</source>
             <translation>稍后</translation>
+        </message>
+        <message id="update.install_restart">
+            <source>Install and Restart</source>
+            <translation>安装并重启</translation>
+        </message>
+        <message id="update.install_continues">
+            <source>Closing this window won’t cancel the update.</source>
+            <translation>关闭此窗口不会取消更新。</translation>
+        </message>
+        <message id="update.install_pending">
+            <source>Waiting for the installer…</source>
+            <translation>正在等待安装结果…</translation>
+        </message>
+        <message id="update.quit_pending">
+            <source>Waiting for SeriousShot to quit…</source>
+            <translation>正在等待 SeriousShot 退出…</translation>
         </message>
         <message id="update.install">
             <source>Install</source>

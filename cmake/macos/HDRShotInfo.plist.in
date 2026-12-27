@@ -26,6 +26,36 @@
   <string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <!-- The signed catalog and the application UI own scheduling and consent. -->
+  <key>SeriousShotUpdateChannel</key>
+  <string>${HDRSHOT_SPARKLE_CHANNEL}</string>
+  <key>SeriousShotUpdateKeyID</key>
+  <string>${HDRSHOT_SPARKLE_KEY_ID}</string>
+  <key>SeriousShotUpdateTesting</key>
+  <${HDRSHOT_SPARKLE_TESTING}/>
+  <key>SUEnableAutomaticChecks</key>
+  <false/>
+  <key>SUAutomaticallyUpdate</key>
+  <false/>
+  <key>SUAllowsAutomaticUpdates</key>
+  <false/>
+  <key>SUEnableSystemProfiling</key>
+  <false/>
+  <key>SUPublicEDKey</key>
+  <string>${HDRSHOT_SPARKLE_PUBLIC_KEY}</string>
+  <key>SUVerifyUpdateBeforeExtraction</key>
+  <true/>
+  <key>SURequireSignedFeed</key>
+  <true/>
+  <key>SURequireFeedBundleIdentifier</key>
+  <true/>
+  <key>SUSignedFeedFailureExpirationInterval</key>
+  <integer>0</integer>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>录屏时，SeriousShot 使用你选中的麦克风录音。</string>
 </dict>

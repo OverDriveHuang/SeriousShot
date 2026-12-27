@@ -19,6 +19,9 @@
 #include <QEvent>
 #include <QFrame>
 #include <QKeyEvent>
+#include <QInputMethodEvent>
+#include <QMenu>
+#include <QSpinBox>
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
@@ -49,28 +52,23 @@ class TestInputPlatformAdapter final : public QtInputPlatformAdapter {
     return Result<std::string, Error>::success("Command+Shift+2");
   }
 
-  QString fixed_shortcut_label(UiCommand) const override { return {}; }
+  QString fixed_shortcut_label(UiCommand command) const override {
+    switch (command) {
+      case UiCommand::undo: return QStringLiteral("Ctrl+Z");
+      case UiCommand::redo: return QStringLiteral("Ctrl+Y");
+      case UiCommand::save_default: return QStringLiteral("Ctrl+S");
+      case UiCommand::save_as: return QStringLiteral("Ctrl+Alt+S");
+      case UiCommand::cancel_capture: return QStringLiteral("Esc");
+      case UiCommand::copy_and_close: return QStringLiteral("obsolete");
+      default: return {};
+    }
+  }
 
   std::optional<UiCommand> fixed_overlay_command(
       const QKeyEvent& event,
       const FocusContext focus,
       const CompletionBindings bindings = {}) const override {
-    Key key{Key::unknown};
-    if (event.key() == Qt::Key_Escape) key = Key::escape;
-    if (event.key() == Qt::Key_Return || event.key() == Qt::Key_Enter) key = Key::enter;
-    if (event.key() == Qt::Key_S) key = Key::s;
-    if (event.key() == Qt::Key_Y) key = Key::y;
-    if (event.key() == Qt::Key_Z) key = Key::z;
-    const auto modifiers = event.modifiers();
-    return InputMapper::map(KeyEvent{
-        focus,
-        key,
-        KeyModifiers{
-            (modifiers & Qt::ControlModifier) != 0,
-            (modifiers & Qt::AltModifier) != 0,
-            (modifiers & Qt::ShiftModifier) != 0,
-        },
-    }, bindings);
+    return InputMapper::map(overlay_key(event, focus), bindings);
   }
 };
 
@@ -149,6 +147,172 @@ struct Fixture {
     return result;
   }
 };
+
+void shortcut(QWidget& widget, Qt::Key key, Qt::KeyboardModifiers modifiers = {}, bool repeat = false) {
+  QKeyEvent event(QEvent::KeyPress, key, modifiers, {}, repeat);
+  QApplication::sendEvent(&widget, &event);
+}
+
+void editor_keys_and_history_are_separate() {
+  Fixture fixture;
+  auto& editor = fixture.widget;
+  std::vector<bool> visits;
+  std::vector<UiCommand> actions;
+  editor.set_history_requested([&](bool back) { visits.push_back(back); });
+  editor.set_action_requested([&](UiCommand command) { actions.push_back(command); });
+  for (const auto& [key, button] : {
+           std::pair{Qt::Key_1, "toolRectangle"}, {Qt::Key_2, "toolEllipse"},
+           {Qt::Key_3, "toolLine"}, {Qt::Key_4, "toolArrow"}, {Qt::Key_5, "toolText"},
+           {Qt::Key_6, "toolBrush"}, {Qt::Key_A, "toolSelect"}}) {
+    shortcut(editor, key);
+    HDRSHOT_CHECK(fixture.button(button)->isChecked());
+    HDRSHOT_CHECK(fixture.button(button)->toolTip().endsWith(
+        QStringLiteral("（%1）").arg(QChar(static_cast<char16_t>(key)))));
+  }
+  shortcut(editor, Qt::Key_R);
+  shortcut(editor, Qt::Key_R, Qt::ShiftModifier);
+  shortcut(editor, Qt::Key_R, Qt::ShiftModifier, true);
+  shortcut(editor, Qt::Key_R, Qt::NoModifier, true);
+  shortcut(editor, Qt::Key_3, Qt::NoModifier, true);
+  shortcut(editor, Qt::Key_4, Qt::MetaModifier);
+  HDRSHOT_CHECK(fixture.button("toolSelect")->isChecked());
+  HDRSHOT_CHECK(visits == std::vector<bool>({false, true}));
+  HDRSHOT_CHECK(actions.empty());
+  shortcut(editor, Qt::Key_6);
+  shortcut(editor, Qt::Key_A, Qt::ControlModifier);
+  HDRSHOT_CHECK(fixture.button("toolBrush")->isChecked());
+  const QPointF point{400, 200};
+  QMouseEvent press(QEvent::MouseButtonPress, point, point, point,
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&editor, &press);
+  shortcut(editor, Qt::Key_R);
+  shortcut(editor, Qt::Key_2);
+  HDRSHOT_CHECK(fixture.button("toolBrush")->isChecked() && visits.size() == 2);
+  QMouseEvent release(QEvent::MouseButtonRelease, point, point, point,
+                      Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&editor, &release);
+  HDRSHOT_CHECK(editor.annotations().objects.size() == 1);
+  editor.set_interaction_locked(true);
+  shortcut(editor, Qt::Key_A);
+  shortcut(editor, Qt::Key_R);
+  HDRSHOT_CHECK(fixture.button("toolBrush")->isChecked() && visits.size() == 2);
+}
+
+void selection_history_before_selection_only() {
+  TestInputPlatformAdapter input;
+  OverlayEditorWidget editor({1000, 600}, 1., nullptr, "", input, {});
+  editor.resize(1000, 600);
+  auto windows = std::make_shared<WindowSnapshot>();
+  windows->candidates.push_back({1, DisplayId{1}, {50, 50, 400, 400}, 0});
+  editor.set_window_candidates(windows, DisplayId{1});
+  editor.show();
+  QApplication::processEvents();
+  int calls{};
+  editor.set_history_requested([&](bool) { ++calls; });
+  editor.refresh_window_candidate({80, 80});
+  HDRSHOT_CHECK(editor.initial_highlight().kind == PreviewHighlightKind::window_candidate);
+  shortcut(editor, Qt::Key_R);
+  shortcut(editor, Qt::Key_1);
+  HDRSHOT_CHECK(calls == 1 && editor.selection().desktop_rect.empty());
+  HDRSHOT_CHECK(editor.findChild<QToolButton*>("toolSelect")->isChecked());
+  const QPointF p{80, 80};
+  QMouseEvent press(QEvent::MouseButtonPress, p, p, p, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&editor, &press);
+  shortcut(editor, Qt::Key_R);
+  HDRSHOT_CHECK(calls == 1);
+  editor.interrupt_pointer_gesture();
+  editor.clear_window_candidate();
+  shortcut(editor, Qt::Key_R);
+  HDRSHOT_CHECK(calls == 2);
+}
+
+void shortcuts_respect_focus_and_ime() {
+  Fixture fixture;
+  auto& editor = fixture.widget;
+  int calls{};
+  editor.set_history_requested([&](bool) { ++calls; });
+  editor.set_action_requested([&](UiCommand) { ++calls; });
+  const auto blocked = [&] {
+    shortcut(editor, Qt::Key_R);
+    shortcut(editor, Qt::Key_R, Qt::ShiftModifier);
+    shortcut(editor, Qt::Key_1);
+    shortcut(editor, Qt::Key_A);
+    HDRSHOT_CHECK(calls == 0 && fixture.button("toolText")->isChecked());
+  };
+  shortcut(editor, Qt::Key_5);
+  auto* combo = editor.findChild<QComboBox*>();
+  combo->setFocus();
+  HDRSHOT_CHECK(combo->hasFocus());
+  blocked();
+  QSpinBox spin(&editor);
+  spin.show();
+  spin.setFocus();
+  HDRSHOT_CHECK(spin.hasFocus());
+  blocked();
+  editor.setFocus();
+  QMenu popup(&editor);
+  popup.addAction("Menu");
+  popup.popup({100, 100});
+  // Drain the popup's queued activation before closing it. Otherwise the
+  // offscreen platform may activate the hidden menu during the next drag.
+  QApplication::processEvents();
+  HDRSHOT_CHECK(QApplication::activePopupWidget() == &popup);
+  blocked();
+  popup.hide();
+  QApplication::processEvents();
+  // Qt's offscreen plugin can leave no active window after dismissing a
+  // menu. The next text drag needs an active editor, as on a real desktop.
+  if (!QApplication::activePopupWidget() && !QApplication::activeWindow()) {
+    editor.activateWindow();
+    QApplication::processEvents();
+  }
+  HDRSHOT_CHECK(!QApplication::activePopupWidget() && editor.isActiveWindow());
+  send_drag(editor, {400, 300}, {650, 380});
+  auto* input = editor.findChild<QLineEdit*>("annotationTextEditor");
+  HDRSHOT_CHECK(input && input->hasFocus());
+  input->setText("draft");
+  QInputMethodEvent ime(QStringLiteral("pin"), {});
+  QApplication::sendEvent(input, &ime);
+  blocked();
+  HDRSHOT_CHECK(input->text() == QStringLiteral("draft") && editor.annotations().objects.empty());
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("拼"));
+  QApplication::sendEvent(input, &commit);
+  shortcut(*input, Qt::Key_A, Qt::ControlModifier);
+  HDRSHOT_CHECK(input->selectedText() == QStringLiteral("draft拼"));
+  HDRSHOT_CHECK(editor.annotations().objects.empty() && !calls);
+}
+
+void toolbar_hints_follow_language_and_bindings() {
+  Fixture fixture;
+  const auto hint = [&](const char* button) { return fixture.button(button)->toolTip(); };
+  HDRSHOT_CHECK(hint("toolSelect") == QStringLiteral("选择（A）"));
+  HDRSHOT_CHECK(hint("toolArrow") == QStringLiteral("箭头（4）"));
+  HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("复制（Enter / 双击选区）"));
+  fixture.widget.set_completion_bindings({CompletionAction::save_default, CompletionAction::save_as});
+  HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("复制"));
+  HDRSHOT_CHECK(hint("actionSaveDefault").endsWith(QStringLiteral("（Ctrl+S / Enter）")));
+  HDRSHOT_CHECK(hint("actionSaveAs").endsWith(QStringLiteral("（Ctrl+Alt+S / 双击选区）")));
+  QTranslator english;
+  HDRSHOT_CHECK(english.load(UiLanguageCatalogPaths{}.english));
+  HDRSHOT_CHECK(QCoreApplication::installTranslator(&english));
+  QApplication::processEvents();
+  HDRSHOT_CHECK(hint("toolSelect") == QStringLiteral("Select (A)"));
+  HDRSHOT_CHECK(hint("toolArrow") == QStringLiteral("Arrow (4)"));
+  HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("Copy"));
+  HDRSHOT_CHECK(hint("actionAnalyze") == QStringLiteral("Analyze"));
+  HDRSHOT_CHECK(hint("actionPinScreenshot") == QStringLiteral("Pin screenshot"));
+  HDRSHOT_CHECK(hint("actionUndo") == QStringLiteral("Undo (Ctrl+Z)"));
+  HDRSHOT_CHECK(hint("actionRedo") == QStringLiteral("Redo (Ctrl+Y)"));
+  HDRSHOT_CHECK(hint("actionCancel") == QStringLiteral("Cancel (Esc)"));
+  HDRSHOT_CHECK(hint("actionSaveDefault") == QStringLiteral("Save (Ctrl+S / Enter)"));
+  HDRSHOT_CHECK(hint("actionSaveAs") == QStringLiteral("Save As… (Ctrl+Alt+S / double-click selection)"));
+  fixture.widget.set_completion_bindings({});
+  HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("Copy (Enter / double-click selection)"));
+  HDRSHOT_CHECK(QCoreApplication::removeTranslator(&english));
+  QApplication::processEvents();
+  HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("复制（Enter / 双击选区）"));
+}
 
 void history_actions_follow_document(bool keyboard) {
   const auto invoke = [keyboard](Fixture& fixture, bool undo) {
@@ -1879,6 +2043,10 @@ int main(int argc, char** argv) {
     }
   }
   return hdrshot::test::run({
+      {"tool shortcuts and history dispatch once", editor_keys_and_history_are_separate},
+      {"history active before selection and outside drag", selection_history_before_selection_only},
+      {"editor shortcuts respect focus and IME", shortcuts_respect_focus_and_ime},
+      {"toolbar hints follow actual bindings and language", toolbar_hints_follow_language_and_bindings},
       {"approved closed picker paint and state recovery", closed_picker_approved_paint_and_state_recovery},
       {"history toolbar follows document", [] { history_actions_follow_document(false); }},
       {"history keys follow document", [] { history_actions_follow_document(true); }},

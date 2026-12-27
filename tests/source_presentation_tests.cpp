@@ -8,8 +8,10 @@
 #include <QExposeEvent>
 #include <QMouseEvent>
 #include <QLabel>
+#include <QMenu>
 #include <QPlatformSurfaceEvent>
 #include <QTimer>
+#include <QToolButton>
 #include <QWindow>
 #include <algorithm>
 #include <cmath>
@@ -83,6 +85,116 @@ void display_error_recovery_preserves_other_errors() {
   hosts.pin.clear_display_error();
   HDRSHOT_CHECK(!analyzer_status->isHidden() && !pin_status->isHidden());
   HDRSHOT_CHECK(analyzer_status->text()=="export failed" && pin_status->text()=="export failed");
+}
+void binding_does_not_acknowledge_a_frame() {
+  Hosts hosts;
+  auto check = [](auto &window, const char *name) {
+    auto *status = window.template findChild<QLabel *>(name);
+    HDRSHOT_CHECK(status);
+    window.show_display_error("frame");
+    window.set_display_binding_error("target");
+    HDRSHOT_CHECK(status->text().contains("frame") && status->text().contains("target"));
+    window.set_display_binding_error({});
+    HDRSHOT_CHECK(status->text() == "frame" && status->property("displayError").toBool());
+    window.set_display_binding_error("target");
+    window.clear_display_error();
+    HDRSHOT_CHECK(status->text() == "target" && status->property("displayError").toBool());
+    window.set_preflight_error("size");
+    window.set_display_binding_error({});
+    HDRSHOT_CHECK(status->text() == "size" && !status->property("displayError").toBool());
+    window.set_preflight_error({});
+    HDRSHOT_CHECK(status->isHidden());
+  };
+  check(hosts.analyzer, "analyzerStatus");
+  check(hosts.pin, "pinStatus");
+}
+void preflight_and_display_recover_independently() {
+  Hosts hosts;
+  auto check = [](auto &window, const char *name) {
+    auto *status = window.template findChild<QLabel *>(name);
+    HDRSHOT_CHECK(status);
+    window.show_display_error("presenter");
+    window.set_preflight_error("preflight");
+    HDRSHOT_CHECK(status->isVisible() && status->text().contains("presenter") &&
+                  status->text().contains("preflight"));
+    window.clear_display_error();
+    HDRSHOT_CHECK(status->isVisible() && status->text() == "preflight");
+    window.show_display_error("presenter");
+    window.set_preflight_error({});
+    HDRSHOT_CHECK(status->isVisible() && status->text() == "presenter");
+    window.clear_display_error();
+    HDRSHOT_CHECK(status->isHidden());
+    window.set_preflight_error("preflight");
+    window.show_error("new failure");
+    window.set_preflight_error({});
+    HDRSHOT_CHECK(status->isVisible() && status->text() == "new failure");
+  };
+  check(hosts.analyzer, "analyzerStatus");
+  check(hosts.pin, "pinStatus");
+  auto *status = hosts.analyzer.findChild<QLabel *>("analyzerStatus");
+  hosts.analyzer.set_export_busy(true);
+  hosts.analyzer.show_error("while exporting");
+  hosts.analyzer.set_export_busy(false);
+  hosts.analyzer.export_submission_rejected();
+  HDRSHOT_CHECK(status->isVisible() && status->text() == "while exporting");
+  hosts.analyzer.set_export_busy(true);
+  hosts.analyzer.set_export_busy(false);
+  hosts.analyzer.export_submission_rejected();
+  HDRSHOT_CHECK(status->isHidden());
+  hosts.analyzer.set_export_busy(true);
+  hosts.analyzer.export_submission_rejected();
+  HDRSHOT_CHECK(status->isVisible() && status->text() == qtTrId("analyzer.error.queue_export"));
+}
+void analyzer_delivery_recovery() {
+  Hosts hosts;
+  auto &window = hosts.analyzer;
+  auto *status = window.findChild<QLabel *>("analyzerStatus");
+  auto *save = window.findChild<QToolButton *>("analyzerSave");
+  auto *copy = window.findChild<QToolButton *>("analyzerCopy");
+  HDRSHOT_CHECK(status && save && copy && save->menu() && !save->menu()->actions().empty());
+  int exports = 0;
+  window.set_export_handler([&](auto action, auto) {
+    HDRSHOT_CHECK(action == analysis::ExportAction::save_original);
+    ++exports;
+    window.set_export_busy(true);
+  });
+  window.show_display_error("DISPLAY_FAILED");
+  window.set_preflight_error("JPEG too large");
+  window.set_preflight_error({});
+  save->menu()->actions().back()->trigger();
+  window.finish_export(false);
+  window.show_error("FILE_WRITE_FAILED");
+  HDRSHOT_CHECK(exports == 1 && status->isVisible() && status->text().contains("DISPLAY_FAILED") &&
+                status->text().contains("FILE_WRITE_FAILED") && !status->text().contains("JPEG"));
+  const auto both = status->text();
+  save->click();
+  window.finish_export(false);  // Synchronous Save As cancellation.
+  window.export_submission_rejected();
+  HDRSHOT_CHECK(exports == 2 && status->text() == both);
+  save->click();
+  window.export_submission_rejected();  // Rejected without a completion.
+  HDRSHOT_CHECK(exports == 3 && status->text() == both);
+  save->click();
+  save->click();
+  copy->click();
+  HDRSHOT_CHECK(exports == 4 && save->isEnabled() && copy->isEnabled());
+  window.finish_export(true);
+  HDRSHOT_CHECK(window.isVisible() && status->isVisible() && status->text() == "DISPLAY_FAILED");
+  HDRSHOT_CHECK(status->property("displayError").toBool());
+  window.clear_display_error();
+  HDRSHOT_CHECK(status->isHidden());
+
+  window.show_error("FILE_WRITE_FAILED");
+  save->click();
+  window.show_display_error("DISPLAY_FAILED");
+  window.clear_display_error();
+  HDRSHOT_CHECK(status->isVisible() && status->text() == "FILE_WRITE_FAILED");
+  window.set_preflight_error("JPEG too large");
+  window.finish_export(true);
+  HDRSHOT_CHECK(status->isVisible() && status->text() == "JPEG too large");
+  window.set_preflight_error({});
+  HDRSHOT_CHECK(exports == 5 && status->isHidden() && window.isVisible());
+  window.set_export_handler({});
 }
 void host_geometry_and_options() {
   Hosts hosts;
@@ -371,6 +483,9 @@ int main(int argc,char **argv) {
   app.setQuitOnLastWindowClosed(false);
   return test::run({
     {"display recovery clears its own error without clearing another failure",display_error_recovery_preserves_other_errors},
+    {"monitor binding and frame delivery recover independently",binding_does_not_acknowledge_a_frame},
+    {"preflight, display and export failures recover independently",preflight_and_display_recover_independently},
+    {"analyzer retry preserves outstanding display and preflight errors",analyzer_delivery_recovery},
     {"two host geometry and independent display options",host_geometry_and_options},
     {"optional marks, clear and report contract",optional_marks_clear_and_preserve_report_contract},
     {"same batch merges without analysis or idle polling",batched_refresh_has_no_analysis_or_idle_work},

@@ -6,6 +6,11 @@
 #include "core/error.hpp"
 
 namespace hdrshot {
+// Shared limit for a single native analysis texture. Larger inputs stay tiled.
+[[nodiscard]] inline bool needs_tiled_analysis(PixelSize size) {
+  return size.width > 16384 || size.height > 16384;
+}
+
 // One executor per analysis window. Methods are serialized on its worker, never
 // called from a pointer event. View-only requests reuse cached work/statistics.
 class AnalysisPort {

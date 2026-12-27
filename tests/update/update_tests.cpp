@@ -1,5 +1,7 @@
 #include "application/update_coordinator.hpp"
+#include "platform/qt/update/macos_update_identity.hpp"
 #include "platform/qt/update/update_catalog.hpp"
+#include "platform/qt/update/update_catalog_format.hpp"
 #include "platform/qt/update/update_package.hpp"
 #include "platform/qt/update/application_paths.hpp"
 #include "test_support.hpp"
@@ -82,23 +84,28 @@ struct Fake final : Effects {
   void checked() { checks.back()(Result<Checked, Error>::success({candidate()})); }
   void ready() { downloaded(Result<Receipt, Error>::success({candidate().key(), 1})); }
 };
+QByteArray test_signature(const QByteArray &message, const QByteArray &key) {
+  QByteArray sig(crypto_sign_BYTES, 0);
+  HDRSHOT_CHECK(crypto_sign_detached(reinterpret_cast<unsigned char *>(sig.data()), nullptr,
+                                     reinterpret_cast<const unsigned char *>(message.constData()),
+                                     static_cast<unsigned long long>(message.size()),
+                                     reinterpret_cast<const unsigned char *>(key.constData())) ==
+                0);
+  return sig.toBase64();
+}
 QByteArray sign_payload(const QJsonObject &payload, const QByteArray &key) {
   const auto bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact),
              message = QByteArray("SeriousShot.UpdateCatalog.v1") + bytes;
-  QByteArray sig(crypto_sign_BYTES, 0);
-  crypto_sign_detached(reinterpret_cast<unsigned char *>(sig.data()), nullptr,
-                       reinterpret_cast<const unsigned char *>(message.constData()),
-                       static_cast<unsigned long long>(message.size()),
-                       reinterpret_cast<const unsigned char *>(key.constData()));
-  return QJsonDocument(QJsonObject{{"schema_version", 1},
-                                   {"key_id", "test"},
-                                   {"payload_base64", QString::fromLatin1(bytes.toBase64())},
-                                   {"signature_base64", QString::fromLatin1(sig.toBase64())}})
+  return QJsonDocument(
+             QJsonObject{{"schema_version", 1},
+                         {"key_id", "test"},
+                         {"payload_base64", QString::fromLatin1(bytes.toBase64())},
+                         {"signature_base64", QString::fromLatin1(test_signature(message, key))}})
       .toJson();
 }
 QJsonObject target(const Candidate &c) {
   return {{"version", QString::fromStdString(c.version.text())},
-          {"minimum_os", "15.5.0"},
+          {"minimum_os", QString::fromStdString(c.minimum_os.text())},
           {"platform", QString::fromStdString(c.platform)},
           {"architecture", QString::fromStdString(c.architecture)},
           {"asset_url", QString::fromStdString(c.asset_url)},
@@ -112,6 +119,35 @@ QJsonObject target(const Candidate &c) {
           {"prerelease", false},
           {"installer_protocol", 1}};
 }
+struct SparkleFixture {
+  QByteArray pk = QByteArray(crypto_sign_PUBLICKEYBYTES, 0);
+  QByteArray sk = QByteArray(crypto_sign_SECRETKEYBYTES, 0);
+  Candidate mac = candidate();
+  SparkleFixture() {
+    HDRSHOT_CHECK(crypto_sign_keypair(reinterpret_cast<unsigned char *>(pk.data()),
+                                      reinterpret_cast<unsigned char *>(sk.data())) == 0);
+    mac.channel = "testing";
+    mac.sparkle_ed_signature = test_signature("x", sk).toStdString();
+    mac.sparkle_feed_signature =
+        test_signature(catalog_format::sparkle_body(mac), sk).toStdString();
+  }
+  QJsonObject entry() const {
+    auto item = target(mac);
+    item["sparkle_ed_signature"] = QString::fromStdString(mac.sparkle_ed_signature);
+    item["sparkle_feed_signature"] = QString::fromStdString(mac.sparkle_feed_signature);
+    return item;
+  }
+  Result<Catalog, Error> verify(const QJsonArray &targets) const {
+    Trust trust{pk, "test", "testing",
+                QUrl("https://raw.githubusercontent.com/OverDriveHuang/SeriousShot/main/updates/"
+                     "testing.json"),
+                true};
+    const auto bytes = sign_payload(
+        {{"product", "SeriousShot"}, {"channel", "testing"}, {"revision", 1}, {"targets", targets}},
+        sk);
+    return verify_catalog(bytes, trust);
+  }
+};
 void zip(const QString &path, const QList<QPair<QString, QByteArray>> &entries,
          bool symlink = false) {
   auto *w = archive_write_new();
@@ -440,6 +476,133 @@ int main(int argc, char **argv) {
          trust.public_key[0] = char(trust.public_key[0] ^ 1);
          HDRSHOT_CHECK(!verify_catalog(bytes, trust));
          HDRSHOT_CHECK(!verify_catalog(bytes, compiled_trust()));
+       }},
+      {"Sparkle v1 signed bytes remain compatible with previously prepared catalogs",
+       [] {
+         auto c = candidate();
+         c.sparkle_ed_signature = QByteArray(64, 'x').toBase64().toStdString();
+         // Isolated hosts override only the bundle identifier in this fixed test vector.
+         auto body = catalog_format::sparkle_body(c);
+         body.replace(macos_update_bundle_id, "dev.hdrshot.desktop");
+         HDRSHOT_CHECK(QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex() ==
+                       "a7c20726840d765534c3238b971142ce6d978805da3674461406e68e3aedd4c8");
+       }},
+      {"Sparkle v1 binds a single relative image and keeps legacy Mac and Windows catalogs "
+       "readable",
+       [] {
+         SparkleFixture f;
+         auto windows = candidate();
+         windows.platform = "windows";
+         windows.architecture = "x64";
+         windows.channel = "testing";
+         windows.minimum_os = {10, 0, 0};
+         windows.asset_id = 457;
+         windows.asset_name = "SeriousShot.zip";
+         windows.asset_url.replace(windows.asset_url.size() - 3, 3, "zip");
+         const Identity pc{{0, 1, 4}, {10, 0, 26300}, "testing", "windows", "x64", {}};
+         const auto catalog = f.verify({f.entry(), target(windows)});
+         HDRSHOT_CHECK(catalog && catalog.value().targets.size() == 2);
+         HDRSHOT_CHECK(catalog.value().targets.front() == f.mac);
+         const auto selected = select(catalog.value().targets, pc);
+         HDRSHOT_CHECK(selected && selected.value() == windows);
+         const auto legacy = f.verify({target(f.mac), target(windows)});
+         HDRSHOT_CHECK(legacy &&
+                       signed_sparkle_feed(legacy.value().targets.front(), f.pk).isEmpty());
+         const auto previous = select(legacy.value().targets, pc);
+         HDRSHOT_CHECK(previous && previous.value() == windows);
+         // Re-sign each catalog with a valid Windows ZIP. Reject misplaced
+         // fields even if they form a complete pair on the wrong platform.
+         for (const auto fields : {1, 2, 3}) {
+           auto zip = target(windows);
+           const auto mac = f.entry();
+           if (fields & 1) zip["sparkle_ed_signature"] = mac["sparkle_ed_signature"];
+           if (fields & 2) zip["sparkle_feed_signature"] = mac["sparkle_feed_signature"];
+           const auto invalid = f.verify({mac, zip});
+           HDRSHOT_CHECK(!invalid && invalid.error().safe_context.at("reason") ==
+                                         "sparkle_signature_fields");
+         }
+         const auto feed = signed_sparkle_feed(f.mac, f.pk);
+         HDRSHOT_CHECK(feed.count("<item>") == 1 && feed.count("<enclosure ") == 1);
+         HDRSHOT_CHECK(feed.contains(QByteArray("<sparkle:bundleIdentifier>") +
+                                     macos_update_bundle_id + "</sparkle:bundleIdentifier>"));
+         HDRSHOT_CHECK(feed.contains("url=\"Release.dmg\" length=\"1\"") &&
+                       !feed.contains("https://"));
+         const auto length = feed.indexOf("<!-- sparkle-signatures:");
+         HDRSHOT_CHECK(length > 0 && feed.mid(length) ==
+                                         "<!-- sparkle-signatures:\nedSignature: " +
+                                             test_signature(feed.left(length), f.sk) +
+                                             "\nlength: " + QByteArray::number(length) + "\n-->\n");
+       }},
+      {"Signed catalogs reject incomplete, noncanonical and mismatched Sparkle data",
+       [] {
+         SparkleFixture f;
+         const auto valid = f.entry();
+         for (const char *field : {"sparkle_feed_signature", "sparkle_ed_signature"}) {
+           auto changed = valid;
+           changed.remove(field);
+           HDRSHOT_CHECK(!f.verify({changed}));
+           auto malformed = valid[field].toString();
+           malformed[85] = QChar(malformed[85].unicode() + 1); // Non-zero unused Base64 bits.
+           HDRSHOT_CHECK(QByteArray::fromBase64(malformed.toLatin1()) ==
+                         QByteArray::fromBase64(valid[field].toString().toLatin1()));
+           for (const QJsonValue &value :
+                QJsonArray{false, "", malformed, valid[field].toString().left(86),
+                           QString::fromLatin1(QByteArray(64, 0).toBase64())}) {
+             changed[field] = value;
+             HDRSHOT_CHECK(!f.verify({changed}));
+           }
+         }
+         const QJsonObject mutations{{"platform", "windows"},
+                                     {"architecture", "x64"},
+                                     {"minimum_os", "16.0.0"},
+                                     {"asset_size", 2},
+                                     {"asset_id", 457},
+                                     {"release_id", 124},
+                                     {"sha256", QString(64, 'a')},
+                                     {"draft", true},
+                                     {"installer_protocol", 2},
+                                     {"asset_url", "https://example.com/image.dmg"}};
+         for (auto it = mutations.begin(); it != mutations.end(); ++it) {
+           auto changed = valid;
+           changed[it.key()] = it.value();
+           HDRSHOT_CHECK(!f.verify({changed}));
+         }
+         auto changed = valid;
+         changed["version"] = "0.1.6";
+         changed["release_tag"] = "v0.1.6";
+         changed["asset_url"] = valid["asset_url"].toString().replace("0.1.5", "0.1.6");
+         HDRSHOT_CHECK(!f.verify({changed}));
+         auto wrong_id = catalog_format::sparkle_body(f.mac);
+         wrong_id.replace(macos_update_bundle_id, "other.bundle");
+         f.mac.sparkle_feed_signature = test_signature(wrong_id, f.sk).toStdString();
+         HDRSHOT_CHECK(!f.verify({f.entry()}));
+       }},
+      {"Sparkle archive requires both signatures, matching bytes, size, hash and key",
+       [] {
+         SparkleFixture f;
+         QTemporaryDir tmp;
+         QFile file(tmp.filePath("cached.dmg"));
+         const auto write = [&](const QByteArray &bytes) {
+           HDRSHOT_CHECK(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+           HDRSHOT_CHECK(file.write(bytes) == bytes.size());
+           file.close();
+         };
+         write("x");
+         HDRSHOT_CHECK(verify_sparkle_archive(file.fileName(), f.mac, f.pk));
+         HDRSHOT_CHECK(!verify_sparkle_archive(file.fileName(), f.mac, SparkleFixture{}.pk));
+         HDRSHOT_CHECK(!verify_sparkle_archive(file.fileName(), f.mac, f.pk.left(31)));
+         HDRSHOT_CHECK(!verify_sparkle_archive(file.fileName(), candidate(), f.pk));
+         write("xx");
+         HDRSHOT_CHECK(!verify_sparkle_archive(file.fileName(), f.mac, f.pk));
+         write("y");
+         HDRSHOT_CHECK(!verify_sparkle_archive(file.fileName(), f.mac, f.pk));
+         // A valid feed and digest cannot stand in for a signature on the actual image.
+         f.mac.sha256 =
+             QCryptographicHash::hash("y", QCryptographicHash::Sha256).toHex().toStdString();
+         f.mac.sparkle_feed_signature =
+             test_signature(catalog_format::sparkle_body(f.mac), f.sk).toStdString();
+         HDRSHOT_CHECK(f.verify({f.entry()}));
+         HDRSHOT_CHECK(!verify_sparkle_archive(file.fileName(), f.mac, f.pk));
        }},
       {"Release truth rejects prerelease draft wrong asset",
        [] {

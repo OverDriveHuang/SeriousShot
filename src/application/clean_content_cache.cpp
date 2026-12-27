@@ -41,22 +41,19 @@ Result<AnnotationPixelPlan, Error> CleanContentSnapshot::roi_plan(
     const auto left = std::max(span.x, selection.x);
     const auto right = std::min(span.x + span.length, selection.right());
     if (left >= right) continue;
+    if (!span.valid_preview_weights())
+      return Result<AnnotationPixelPlan, Error>::failure(content_error("invalid_preview_weights"));
     auto copy = span;
     copy.x = left - selection.x; copy.y -= selection.y; copy.length = right - left;
     if (copy.native_samples) copy.native_sample_offset += static_cast<std::size_t>(left - span.x);
     if (!span.edge_samples.empty()) copy.edge_samples = {
         span.edge_samples.begin() + (left - span.x), span.edge_samples.begin() + (right - span.x)};
+    if (!span.preview_unmarked_weights.empty()) copy.preview_unmarked_weights = {
+        span.preview_unmarked_weights.begin() + (left - span.x),
+        span.preview_unmarked_weights.begin() + (right - span.x)};
     result.annotation_owned_spans.push_back(std::move(copy));
   }
-  auto it = result.annotation_owned_spans.begin();
-  for (std::int32_t y = 0; y < selection.height; ++y) {
-    std::int32_t x = 0;
-    while (it != result.annotation_owned_spans.end() && it->y == y) {
-      if (it->x > x) result.source_visible_spans.push_back({y, x, it->x - x});
-      x = it->x + it->length; ++it;
-    }
-    if (x < selection.width) result.source_visible_spans.push_back({y, x, selection.width - x});
-  }
+  result.fill_source_gaps();
   return Result<AnnotationPixelPlan, Error>::success(std::move(result));
 }
 CleanContentCache::CleanContentCache(std::shared_ptr<CleanCompositionPort> executor)
@@ -89,7 +86,7 @@ Result<CleanContentRef, Error> CleanContentCache::get(
   const auto segment = std::find_if(source->canonical_segments.begin(), source->canonical_segments.end(),
       [display](const auto& s) { return s.display_id == display; });
   if (segment == source->canonical_segments.end()) return Result<CleanContentRef, Error>::failure(content_error("missing_display"));
-  if (plan.source_selection_rect_px.empty() && !plan.ordered_layers.empty())
+  if (plan.source_selection_rect_px.empty() && (!plan.ordered_layers.empty() || plan.preview_owned))
     return Result<CleanContentRef, Error>::failure(content_error("layers_without_selection"));
   const PixelRect full{0, 0, segment->size_px.width, segment->size_px.height};
   auto global =
@@ -103,16 +100,22 @@ Result<CleanContentRef, Error> CleanContentCache::get(
           : AnnotationRenderPlanner::rebase(plan, full);
   if (!global) return Result<CleanContentRef, Error>::failure(global.error());
   if (current_ && current_->source == source && current_->display_id == display &&
-      layers_ == global.value().ordered_layers) {
+      global_plan_ && global_plan_->same_coverage(global.value())) {
     ++counters_.cache_hits;
     return Result<CleanContentRef, Error>::success(current_);
   }
   // Resolve only the coverage bounding rectangle, not every selected screen pixel.
   int left=full.width, top=full.height, right=0, bottom=0;
+  auto include = [&](int x, int y, int length) {
+    left=std::min(left,x); top=std::min(top,y);
+    right=std::max(right,x+length); bottom=std::max(bottom,y+1);
+  };
+  if (global.value().preview_owned) {
+    for (const auto& span : *global.value().preview_owned) include(span.x,span.y,span.length);
+  }
   for (const auto& layer : global.value().ordered_layers) for (const auto& span : layer.spans) {
     if (span.length() == 0) continue;
-    left=std::min(left,span.x);top=std::min(top,span.y);
-    right=std::max(right,span.x+static_cast<int>(span.length()));bottom=std::max(bottom,span.y+1);
+    include(span.x,span.y,static_cast<int>(span.length()));
   }
   const PixelRect content_rect{left,top,right-left,bottom-top};
   const auto elapsed_ms = [](auto start) {
@@ -141,10 +144,12 @@ Result<CleanContentRef, Error> CleanContentCache::get(
   std::vector<CleanCompositionSample> work;
   std::vector<PositionedCleanSample> native_work;
   std::size_t sample_count = 0, owned_count = 0, opaque_span_count = 0;
+  std::size_t preview_weight_count = 0;
   for (const auto &span : next->owned) {
     if (std::size_t(span.length) > std::numeric_limits<std::size_t>::max() - owned_count)
       return Result<CleanContentRef,Error>::failure(content_error("sample_count_overflow"));
     owned_count += std::size_t(span.length);
+    preview_weight_count += span.preview_unmarked_weights.size();
     if (!span.edge_samples.empty()) sample_count += std::size_t(span.length);
     else ++opaque_span_count;
   }
@@ -231,9 +236,10 @@ Result<CleanContentRef, Error> CleanContentCache::get(
   counters_.last_sample_count = offset;
   counters_.sample_vector_growths = vector_growths;
   counters_.composed_pixels += offset;
-  counters_.retained_sample_bytes = offset * sizeof(std::array<float, 4>);
+  counters_.retained_sample_bytes = offset * sizeof(std::array<float, 4>) +
+                                    preview_weight_count * sizeof(float);
   ++counters_.content_builds;
-  layers_ = std::move(global.value().ordered_layers);
+  global_plan_ = std::move(global.value());
   last_plan_.reset();
   current_ = next;
   return Result<CleanContentRef, Error>::success(current_);

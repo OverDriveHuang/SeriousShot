@@ -2,6 +2,7 @@
 #include "domain/analysis/types.hpp"
 #include "domain/analysis/defaults.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
+#include "ui/qt/export_status.hpp"
 #include <QWidget>
 #include <functional>
 #include <map>
@@ -41,9 +42,13 @@ public:
   void accept_result(analysis::ResultRef result);
   void accept_error(std::uint64_t revision, const QString &message);
   void show_error(const QString &message);
+  void set_preflight_error(const QString &message);
+  void set_display_binding_error(const QString &message);
   void show_display_error(const QString &message);
   void clear_display_error();
   void set_export_busy(bool busy);
+  void finish_export(bool delivered);
+  void export_submission_rejected();
   [[nodiscard]] analysis::Request current_request() const { return request_; }
   [[nodiscard]] analysis::SourceView source_view() const;
   [[nodiscard]] analysis::ReportPlan report_plan();
@@ -109,6 +114,7 @@ private:
   bool cancel_transient();
   void export_action(analysis::ExportAction action);
   void restore_sample_status();
+  void update_error();
   void update_minimum_height();
   void fit_source_contents();
   void update_export_buttons();
@@ -130,6 +136,8 @@ private:
   std::optional<analysis::Settings> reading_settings_;
   std::uint64_t first_hover_revision_{};
   bool export_busy_{};
+  QString analysis_error_;
+  ExportStatus export_status_;
   bool initialized_{}, first_show_{true}, adapting_size_{};
   QSize preferred_size_{1280, 720};
   double scope_gain_{1.};

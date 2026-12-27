@@ -59,6 +59,14 @@ void physical_macos_keys_normalize_before_domain_mapping() {
       QStringLiteral("⌥ ⌘ S"));
   HDRSHOT_CHECK(adapter.fixed_shortcut_label(hdrshot::UiCommand::redo) ==
       QStringLiteral("⌘ Y"));
+  HDRSHOT_CHECK(adapter.enter_label() == QStringLiteral("Return"));
+  for (auto modifier : {Qt::MetaModifier, Qt::ControlModifier, Qt::AltModifier}) {
+    QKeyEvent select(QEvent::KeyPress, Qt::Key_A, modifier);
+    HDRSHOT_CHECK(!hdrshot::InputMapper::editor_shortcut(
+        adapter.overlay_key(select, hdrshot::FocusContext::overlay)));
+  }
+  QKeyEvent physical_control(QEvent::KeyPress, Qt::Key_Return, Qt::MetaModifier);
+  HDRSHOT_CHECK(!adapter.fixed_overlay_command(physical_control, hdrshot::FocusContext::overlay));
   QKeyEvent save_as(
       QEvent::KeyPress,
       Qt::Key_S,

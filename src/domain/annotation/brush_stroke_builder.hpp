@@ -9,7 +9,7 @@ struct CompletedBrushStroke {
 class BrushStrokeBuilder {
 public:
   Result<bool, Error> begin(ObjectId, BrushStyle, StrokePoint, PixelRect,
-                            AnnotationScale);
+                            AnnotationScale, AnnotationGrid grid = {}, double fixed_scale = 0);
   Result<BrushCoverageDelta, Error> append(std::span<const StrokePoint>);
   Result<BrushPreview, Error> snapshot() const;
   Result<CompletedBrushStroke, Error> finish(StrokePoint);
@@ -20,6 +20,8 @@ public:
 
 private:
   std::optional<BrushPreview> metadata_;
+  AnnotationGrid grid_{};
+  double fixed_scale_{};
   std::vector<StrokePoint> points_;
   StrokePoint last_{};
   BrushCoverageAccumulator accumulator_;

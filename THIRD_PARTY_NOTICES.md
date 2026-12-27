@@ -149,3 +149,10 @@ Pinned upstream source archive SHA-256 values:
 - libarchive-3.8.9.tar.xz: `888c934f9d95648ecb9163dc8e23ab80a476ecb81a8f1154704a227b5b676dde`
 
 See `scripts/build_update_dependencies.py` for source acquisition/build.
+
+On macOS, the desktop application embeds [Sparkle 2.11.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1)
+for signed full-image installation and relaunch. Its MIT license, copyright
+notices and bundled component licenses are included in
+`Contents/Resources/licenses/Sparkle-LICENSE.txt` from the official archive.
+The SHA-256 of `Sparkle-2.11.1.tar.xz` is
+`d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98`.

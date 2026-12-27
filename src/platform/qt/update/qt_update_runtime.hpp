@@ -1,6 +1,9 @@
 #pragma once
 #include "application/update_coordinator.hpp"
 #include "platform/qt/update/native_update_backend.hpp"
+#ifdef Q_OS_MACOS
+#include "platform/macos/update/macos_sparkle.hpp"
+#endif
 #include "platform/qt/update/update_catalog.hpp"
 #include "ui/qt/update_window.hpp"
 #include <QDeadlineTimer>
@@ -14,6 +17,7 @@ class QNetworkAccessManager;
 class QNetworkReply;
 namespace hdrshot {
 class SettingsWindow;
+enum class UiRestartOutcome;
 }
 namespace hdrshot::update {
 // Long-lived application service. Settings is an observer, never the download owner.
@@ -21,6 +25,12 @@ class Runtime final : public QObject, public Effects {
 public:
   Runtime(Identity, std::unique_ptr<NativeInstaller>, std::function<bool()> busy,
           std::function<bool()> quit, QObject *parent = nullptr);
+#ifdef Q_OS_MACOS
+  Runtime(Identity, std::unique_ptr<NativeInstaller>, std::function<bool()> busy,
+          std::function<bool()> quit, QObject *parent, std::unique_ptr<MacSparkleDriver>);
+  bool quit_blocked() const;
+  UiRestartOutcome request_language_restart(std::function<bool()> restart) const;
+#endif
   ~Runtime() override;
   void start();
   void attach(SettingsWindow &);
@@ -52,6 +62,7 @@ private:
            std::function<void(Result<QByteArray, Error>, QByteArray)>, int redirects = 0);
   struct FetchedCatalog { Checked checked; QByteArray envelope; };
   void fetch_catalog(const Identity &, std::function<void(Result<FetchedCatalog, Error>)>);
+  void recheck_install(const Candidate &, std::function<void(Result<QByteArray, Error>)>);
   void check_worker(const Identity &, std::function<void(Result<Checked, Error>)>);
   void download_worker(Candidate, std::function<void(std::uint64_t, std::uint64_t)>,
                        std::function<void(Result<Receipt, Error>)>);
@@ -90,6 +101,22 @@ private:
   bool interactive_presentation_enabled_{true};
   bool barrier_{};
   bool manual_opening_{};
+#ifdef Q_OS_MACOS
+  enum class SparkleStep { idle, validating, started, checking, rejected, approved, installing, finishing };
+  std::unique_ptr<MacSparkleDriver> sparkle_;
+  std::atomic_uint64_t sparkle_generation_{};
+  std::uint64_t handoff_writer_{}; // worker only
+  SparkleStep sparkle_step_{SparkleStep::idle};
+  Done sparkle_done_, sparkle_reply_;
+  std::string unconfirmed_sparkle_key_;
+  std::string recover_sparkle_handoff();
+  Result<bool, Error> discard_sparkle_handoff(std::uint64_t);
+  void prepare_sparkle(const Candidate &, const Receipt &, Done);
+  void start_sparkle(std::uint64_t, const Candidate &, const Receipt &, const QString &,
+                     const QByteArray &);
+  void recheck_sparkle(std::uint64_t, const Candidate &, const Receipt &, Done);
+  void fail_sparkle(std::uint64_t, Error);
+#endif
 };
 Identity runtime_identity(const QString &install);
 } // namespace hdrshot::update

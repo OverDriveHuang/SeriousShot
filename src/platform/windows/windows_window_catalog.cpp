@@ -1,7 +1,6 @@
 #include "platform/windows/windows_window_catalog.hpp"
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <dwmapi.h>
 #include <map>
 #include <mutex>
@@ -72,66 +71,6 @@ struct Pending {
 };
 } // namespace
 
-WindowsWindowRole classify_windows_window(const WindowsWindowRecord &r,
-                                          std::uint32_t own_pid, std::optional<std::uint64_t> settings_token) {
-  if (!r.token || (r.process_id == own_pid && (!settings_token || r.token != *settings_token)) || !r.visible || r.cloaked ||
-      r.minimized || r.bounds_physical.width <= 0 ||
-      r.bounds_physical.height <= 0 || !std::isfinite(r.bounds_physical.x) ||
-      !std::isfinite(r.bounds_physical.y) ||
-      !std::isfinite(r.bounds_physical.width) ||
-      !std::isfinite(r.bounds_physical.height))
-    return WindowsWindowRole::ignored;
-  return r.topmost || r.tool_window || r.no_activate
-             ? WindowsWindowRole::blocker
-             : WindowsWindowRole::selectable;
-}
-WindowSnapshot
-map_windows_window_records(const SnapshotWindowsRequest &request,
-                           const std::vector<WindowsWindowRecord> &records,
-                           const std::vector<WindowsDisplayInfo> &displays,
-                           std::uint32_t own_pid, std::optional<std::uint64_t> settings_token) {
-  WindowSnapshot result{request.session_id,
-                        request.operation_id,
-                        request.displays.generation,
-                        {}};
-  for (std::size_t index = 0; index < records.size(); ++index) {
-    const auto &record = records[index];
-    const auto role = classify_windows_window(record, own_pid, settings_token);
-    if (role == WindowsWindowRole::ignored)
-      continue;
-    for (const auto &display : displays) {
-      const auto found = std::find_if(request.displays.displays.begin(),
-                                      request.displays.displays.end(),
-                                      [&](const DisplaySnapshot &d) {
-                                        return d.id == display.snapshot.id;
-                                      });
-      if (found == request.displays.displays.end())
-        continue;
-      const auto frame = found->desktop_frame_points;
-      const double scale_x =
-          static_cast<double>(found->capture_size_px.width) / frame.width;
-      const double scale_y =
-          static_cast<double>(found->capture_size_px.height) / frame.height;
-      if (!std::isfinite(scale_x) || !std::isfinite(scale_y) || scale_x <= 0 ||
-          scale_y <= 0)
-        continue;
-      const WindowRectF logical{
-          frame.x + (record.bounds_physical.x - display.physical_x) / scale_x,
-          frame.y + (record.bounds_physical.y - display.physical_y) / scale_y,
-          record.bounds_physical.width / scale_x,
-          record.bounds_physical.height / scale_y};
-      const auto rect = map_window_bounds(
-          logical, {frame.x, frame.y, frame.width, frame.height},
-          found->capture_size_px);
-      if (rect)
-        result.candidates.push_back(
-            {record.token, found->id, *rect, static_cast<std::uint32_t>(index),
-             role == WindowsWindowRole::blocker ? WindowHitRole::blocker
-                                                : WindowHitRole::selectable});
-    }
-  }
-  return result;
-}
 struct WindowsWindowCatalogPort::State {
   std::shared_ptr<const std::vector<WindowsDisplayInfo>> displays;
   SessionId session{};

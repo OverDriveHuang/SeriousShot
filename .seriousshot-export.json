@@ -1,13 +1,13 @@
 {
   "schema": 2,
-  "timestamp": "2026-12-23T00:22:05+08:00",
+  "timestamp": "2026-12-27T01:32:48+08:00",
   "files": {
     ".gitignore": {
       "sha256": "a597949325c45b4825a879e493f15b76ab5f4f3b8404d3fedde3c39c0c0f1d37",
       "mode": 420
     },
     "CMakeLists.txt": {
-      "sha256": "05e411e3df40948bf4d26a95257f69a1f799e8cc966e57226b51739f13767c02",
+      "sha256": "41c1a9568f0d8b456180acb3ec32878ecc248ba957089b1ba33501ca681adbcc",
       "mode": 420
     },
     "CMakePresets.json": {
@@ -19,15 +19,15 @@
       "mode": 420
     },
     "README.en.md": {
-      "sha256": "a89aceb3df57198df6b45b3491bbe269cf342dc6be47ae0d76f7d19113696657",
+      "sha256": "bb3d29a78c82f96927a527b8c1fd485b832c93564d8a9f3435f17786af76707e",
       "mode": 420
     },
     "README.md": {
-      "sha256": "6240a04bfdd2deb99acc1d6087913a62deeddc71261adc9e3668be085d08b747",
+      "sha256": "70cf714feeb65df5e95e8094cb0971ccdd640479d7fea3a8b1536a7f7a6588fc",
       "mode": 420
     },
     "THIRD_PARTY_NOTICES.md": {
-      "sha256": "73f981683f2a0fa126d6bcd45ac4350f0cd0a3f842879cab1781ebfcdd81a1c6",
+      "sha256": "683595d72286d7da1889410683ead3ce27b176a84f88831f0312d85be67cb7a8",
       "mode": 420
     },
     "assets/color_profiles/CC0-1.0.txt": {
@@ -107,11 +107,15 @@
       "mode": 420
     },
     "cmake/macos/HDRShotInfo.plist.in": {
-      "sha256": "8bc0bba5d2097a703a8811341bc34699f53db165e67373f95c7a3452bed959c2",
+      "sha256": "b09111eea6ef108b304a0a9c2b5ba4d705f1c166164e486f0738247487fcedb2",
       "mode": 420
     },
     "cmake/macos/en.lproj/InfoPlist.strings": {
       "sha256": "bb8ca68d3ce3350db4514e8dfe2ada18f027ea92bfc546d7d93ddc338c733c7c",
+      "mode": 420
+    },
+    "cmake/macos/sparkle.cmake": {
+      "sha256": "3b3dc008cd7de04df9016c8ef979e139dc62ff8e9c5f9d56296acbad2669f4a9",
       "mode": 420
     },
     "cmake/macos/zh-Hans.lproj/InfoPlist.strings": {
@@ -119,11 +123,11 @@
       "mode": 420
     },
     "cmake/ui_language.cmake": {
-      "sha256": "da4a574ec53a6ce2d37a0f0dcd856caf064bc38b5f68174114cf44ddcc977235",
+      "sha256": "cea6c27cf51b7d1256be066fdf048993d715b7ddc9a05db56ad3f29854c3daf0",
       "mode": 420
     },
     "cmake/ui_language_sources.txt": {
-      "sha256": "9bc5144cff745d6eb667abbfc4e73d4469723ca10cd9349ea9295f599b5f48ea",
+      "sha256": "3a40adb25a13570a349dd4f26aa9a6d3cf5df432c8d5f607e6e8a5ccfe8e7fee",
       "mode": 420
     },
     "cmake/update_dependencies.cmake": {
@@ -135,11 +139,11 @@
       "mode": 420
     },
     "cmake/windows.cmake": {
-      "sha256": "9eb2745223d3f59467d7f3bf1d869c9ca13e8cabe6a6b0167b261743617e9a53",
+      "sha256": "2ef9e79b2a1435a1885bb0a0e818588dc15ed5d28731ef73bdd96fa606398fa4",
       "mode": 420
     },
     "cmake/windows_analysis.cmake": {
-      "sha256": "104111f9a14ff7543338988781c87d1ae687b2e8a0d2c6c14a0ffb35b9ab725a",
+      "sha256": "0faab308324b9b9c7d8347630fc2b1c59c7ff4cd39954267f4832764770b1211",
       "mode": 420
     },
     "cmake/windows_msvc.cmake": {
@@ -151,11 +155,11 @@
       "mode": 420
     },
     "docs/BUILDING.md": {
-      "sha256": "696c2b5aa609a72127e5404249c811f3f00fb695d38ebd4efb93c444462016f5",
+      "sha256": "5c93cdee41bcb780dfeae7ca695ff1ae8e730176c480c4f3f25749159d1e0b16",
       "mode": 420
     },
     "docs/UPDATES.md": {
-      "sha256": "fa3e31ab5bc8bd5a9543951ec1e6ba0db531b5df1cf21552a3d878248f44e914",
+      "sha256": "d81304ab117d1d3631a9d47a9010459aeda037bb8fa613db87360cd1a7dc3eb9",
       "mode": 420
     },
     "docs/images/analyzer-20261029-150731.png": {
@@ -395,7 +399,7 @@
       "mode": 420
     },
     "src/application/analysis_workflow.cpp": {
-      "sha256": "5ad6afd16277d7231c1a658d89883a7edb2ff0534d94583c499ffc0020e30e9e",
+      "sha256": "e328bf73ebc0efb62d489c095f9af8ef6dd11cbcb0857c386661b18d4d86fcf0",
       "mode": 420
     },
     "src/application/analysis_workflow.hpp": {
@@ -447,11 +451,11 @@
       "mode": 420
     },
     "src/application/clean_content_cache.cpp": {
-      "sha256": "695cd15f8dd5d24d7d8e5dca4969349ae5a21c1b5bf93d345eb3a262fb4e2277",
+      "sha256": "55688dbba6f7f5b5c95bf8be0b93c0426dc9bc89446b196f561fa9b2be331803",
       "mode": 420
     },
     "src/application/clean_content_cache.hpp": {
-      "sha256": "ff8e68a14066684272c7a8d040974c49896111632b254985c2b6ad76fdb8aad9",
+      "sha256": "49206b5a13a7202d856662914b50e4288538f1540ea07979d7e5b04c7cb099c8",
       "mode": 420
     },
     "src/application/default_save_workflow.cpp": {
@@ -460,6 +464,22 @@
     },
     "src/application/default_save_workflow.hpp": {
       "sha256": "826ad5fe65080a5e6162082274646451c444e182f40585733d536ed5e8e4cdee",
+      "mode": 420
+    },
+    "src/application/desktop_annotations.cpp": {
+      "sha256": "59538261f93ea9a75ab57f6721f94a1a69944f112c324c6ca2b4acf0628b968f",
+      "mode": 420
+    },
+    "src/application/desktop_annotations.hpp": {
+      "sha256": "f2bbd4cc2d0ae778ba71c9959102c07edda1e2d3c380d2acb1b27c70e669b33b",
+      "mode": 420
+    },
+    "src/application/desktop_composite.cpp": {
+      "sha256": "474013de597b1bc63fafd375fdb044629ac30e0920319976f5f184f7a8b356d4",
+      "mode": 420
+    },
+    "src/application/desktop_composite.hpp": {
+      "sha256": "79c5e1207159271698433fdd224d03048defea17f68f0972b24254f6cc391186",
       "mode": 420
     },
     "src/application/export_completion_coordinator.cpp": {
@@ -475,11 +495,11 @@
       "mode": 420
     },
     "src/application/export_workflow.cpp": {
-      "sha256": "2fe687beca09bbbabb678f3c48b5285a96e3162e3a01a0a807a02b0d553de7c3",
+      "sha256": "5d9b2bb9c527ddc7dc96114e7ca1586949d5c2a86090e77d5d4a8c22a7fa9c3d",
       "mode": 420
     },
     "src/application/export_workflow.hpp": {
-      "sha256": "efcda66eba5d2f6ba771484d7f1fcfeb8875a678d67cf718674b96f128fc5abc",
+      "sha256": "b8dc94cffbc7c43db5728fdc1807c27422eb9188bb8c0d1dc8ad19456030b37b",
       "mode": 420
     },
     "src/application/headless_capture.cpp": {
@@ -491,11 +511,11 @@
       "mode": 420
     },
     "src/application/input_mapper.cpp": {
-      "sha256": "869a8adcd635b9a985cd2d7ea8d5ad8e8219d5219ae38f1a7bb0ffb2d301ca26",
+      "sha256": "106a3783b289872a5a5606f57473bc89d38b2ac2336d8513736994bad0c2d433",
       "mode": 420
     },
     "src/application/input_mapper.hpp": {
-      "sha256": "f740b9a4384018b2912fa67784ec714a2ef49dd4fe733c10b6e69a6427af32c0",
+      "sha256": "3cfaf1da51ce0e4c1cf9b919a9f5da3c2e09634e21bc11f9ddbe37f973ceb867",
       "mode": 420
     },
     "src/application/interaction_controller.cpp": {
@@ -554,6 +574,14 @@
       "sha256": "70e642f5889c67506aa2a91860ea104059b8a459a8e5c4d1c746b67044b7f946",
       "mode": 420
     },
+    "src/application/selection_history.cpp": {
+      "sha256": "a17677f0ac12440fbae42f9f06eb5f292bf6228b099d62add556463391be3283",
+      "mode": 420
+    },
+    "src/application/selection_history.hpp": {
+      "sha256": "3684886326ef63dba731922be94325434d2c1316e6aecdcc43b8f03ebcee97ef",
+      "mode": 420
+    },
     "src/application/settings_workflow.cpp": {
       "sha256": "c19a84363211e628a65aaa00a7bd1f481e524e48e77277b5f1bc6952d9349f9d",
       "mode": 420
@@ -563,11 +591,11 @@
       "mode": 420
     },
     "src/application/update_coordinator.cpp": {
-      "sha256": "cdac6b0c1ac4bb10aa3a62049cdd7c73142eec12c83cde8fdfea2a5d57645025",
+      "sha256": "3d78cdd3917f532e3330058bb26d683f0020ecb3d001a69e5e2f2b89dacdf2ea",
       "mode": 420
     },
     "src/application/update_coordinator.hpp": {
-      "sha256": "104a773ecf88b1190a899644f33e02c668463bebfa3f1eb3270bdac37fdd191c",
+      "sha256": "7a07707b093507a388840270b4499ae5833ee14dc71ca0cfb79a6552d2d6320b",
       "mode": 420
     },
     "src/core/build_metadata.hpp": {
@@ -587,7 +615,7 @@
       "mode": 420
     },
     "src/core/frame.hpp": {
-      "sha256": "339f8c3151825ccf847be7e247266ea68e67d180a0165e5e3a41fb6b521bb7c0",
+      "sha256": "e61002337b10bb0047a71204526c83153c5bb94a2ed76882c3f0921e326a6b32",
       "mode": 420
     },
     "src/core/geometry.hpp": {
@@ -627,11 +655,11 @@
       "mode": 420
     },
     "src/domain/analysis/engine.cpp": {
-      "sha256": "fb77ff6175ad130e6dc65f9e5e418684ea630d051d13d14aa05cd4bace0d56d8",
+      "sha256": "cc3ba77f4464ed1a66dc3bae33255df2db5603417f223058a642f05aee6a53b4",
       "mode": 420
     },
     "src/domain/analysis/engine.hpp": {
-      "sha256": "e0599d8f000bfac64fba061f3e4e42e4f87f599bf232ee62f5698f8b0466588c",
+      "sha256": "a7bec08d86d879dcd5a71d06f2333e856942480206c576fb13956954820d23bb",
       "mode": 420
     },
     "src/domain/analysis/gamut_boundary.cpp": {
@@ -679,7 +707,7 @@
       "mode": 420
     },
     "src/domain/annotation/annotation_compositing.hpp": {
-      "sha256": "d3445ec45c77afd0d594ed8910bb9c8b8b07706a59b038e7269d846f058592cc",
+      "sha256": "79838a233ddf0b79c474015231aecc4294eea966aabe3a717c72088e01337fb8",
       "mode": 420
     },
     "src/domain/annotation/annotation_coverage.hpp": {
@@ -687,15 +715,15 @@
       "mode": 420
     },
     "src/domain/annotation/annotation_document.cpp": {
-      "sha256": "ac84b79d3ff675cee9bb804cd99f7e5c86432871075af22731e7e78179aed6fb",
+      "sha256": "735a5e29a5b5492e01390b3a932a7ba187e80878b20195448cd5b6dd8187f60a",
       "mode": 420
     },
     "src/domain/annotation/annotation_document.hpp": {
-      "sha256": "b17708ab1754015510355c60674493eb69bd62da995a032ed8d437a2b2c37ab7",
+      "sha256": "5859204d7ab094466fe98cd04830319ef9724766a416011ed183c37b3d3bb1de",
       "mode": 420
     },
     "src/domain/annotation/annotation_geometry.cpp": {
-      "sha256": "65437d715eac68138a9e542f2c6c37a88ab1212907f554f546b57878f18a0579",
+      "sha256": "ded11640903f87823933cb2c1df30a433a0fd03acad875ab8786acf5af6cdc12",
       "mode": 420
     },
     "src/domain/annotation/annotation_geometry.hpp": {
@@ -703,7 +731,7 @@
       "mode": 420
     },
     "src/domain/annotation/annotation_pixel_plan_validator.cpp": {
-      "sha256": "7550f2fef350b7c089c13ffc7fa358e910e3b388ef046d3bb4b2a8b7e5b1e7bb",
+      "sha256": "6a050b39ded12b6dfcb00f3df9cbedfc6e80593054afc823830175b08c8c72c7",
       "mode": 420
     },
     "src/domain/annotation/annotation_pixel_plan_validator.hpp": {
@@ -711,11 +739,11 @@
       "mode": 420
     },
     "src/domain/annotation/annotation_render_plan.cpp": {
-      "sha256": "4510809d7622b73c22005c5ec4274630df2833b315bec1e2d1e58990a0352ad8",
+      "sha256": "bc461171d2d9d79b0ede08ac0e939816da023ca141fd500d10cbcf2cb38301d3",
       "mode": 420
     },
     "src/domain/annotation/annotation_render_plan.hpp": {
-      "sha256": "05409a026745871694e996bac6a6ace660a127c9233ddf9edc49e10089e95293",
+      "sha256": "c673433ee5f71738e1c76fb25f46406cac5e99bf6c81550b5991536c11457ec6",
       "mode": 420
     },
     "src/domain/annotation/annotation_renderer.cpp": {
@@ -747,11 +775,11 @@
       "mode": 420
     },
     "src/domain/annotation/brush_stroke_builder.cpp": {
-      "sha256": "cc151e354f29f64e4bf0c854cc8a95f1a83ff9ab531769c6c76937d04b7da9a7",
+      "sha256": "2105b6d3926e464fa4888d84eccb85ffe9d54fef4cf27255ca37411e5ada2d9c",
       "mode": 420
     },
     "src/domain/annotation/brush_stroke_builder.hpp": {
-      "sha256": "24ac37f34c6be1c0fcdd1835a56a6b3d03232ee192b79a90508047b6404dda37",
+      "sha256": "aedbff85fdd828e4e9b0675d463732ffbc66e6e1fcba739c44b12d8dabcac1cc",
       "mode": 420
     },
     "src/domain/capture/magnifier.hpp": {
@@ -815,11 +843,19 @@
       "mode": 420
     },
     "src/domain/frame/frame_pipeline.cpp": {
-      "sha256": "66686a698141b3b6817614054fbcc05db7db6299ef8d008ee808fd277d64e41c",
+      "sha256": "126b8e9874a1faa7a53be6b7fc682d4d07cf3ab1be1c42db33d45245e9f1fe63",
       "mode": 420
     },
     "src/domain/frame/frame_pipeline.hpp": {
       "sha256": "48266481de0828bfd9fb4947f431f797b5c0552f967b59712ea91ed897d56a8b",
+      "mode": 420
+    },
+    "src/domain/geometry/desktop_layout.cpp": {
+      "sha256": "8ca8591da24204b842c641465f43214c7bd2161e59fd90d18a04e6d05ae7a936",
+      "mode": 420
+    },
+    "src/domain/geometry/desktop_layout.hpp": {
+      "sha256": "54231803b03c18266fbaee16b13d51447ab23f8a2d42ee99940ae8d9e9e4a7fe",
       "mode": 420
     },
     "src/domain/geometry/selection_model.cpp": {
@@ -831,7 +867,7 @@
       "mode": 420
     },
     "src/domain/geometry/window_selection.cpp": {
-      "sha256": "294fc94cf884ed8bcc3ca9f9f0b2a902058d61fa862a1de836e61ff2e06b8b4a",
+      "sha256": "14e5bccc4f54e8a59c6a4e01fe46f801d4efd1ffd6d67cb594a301b200362851",
       "mode": 420
     },
     "src/domain/geometry/window_selection.hpp": {
@@ -911,15 +947,19 @@
       "mode": 420
     },
     "src/domain/update/update_policy.hpp": {
-      "sha256": "193ec5c382dfa5ec8759821e0e68d5573bf32d10e01f4ab26c87c19973909036",
+      "sha256": "cc728944c1b257409218ab7396b02e53f73246ae5867515b39ca8668cf32e818",
       "mode": 420
     },
     "src/platform/cpu/cpu_analysis_port.cpp": {
-      "sha256": "b8aa555f6bcb0c88872e54c7f77748b146da40d883b3f3ede61d32ec5589e678",
+      "sha256": "35a998b564b77c0e3df14e6aac0eef92a168131cbeadef4f044d1b4b272c0b5e",
       "mode": 420
     },
     "src/platform/cpu/cpu_analysis_port.hpp": {
-      "sha256": "7569f7edcd3206530ba95fb4c6027a4e23437fbc8f434ad2b7c74952a0af6123",
+      "sha256": "5a85e8cf264da16d525e40668187f88e94ac9741ab67b7b921c69cd53b8dbbb0",
+      "mode": 420
+    },
+    "src/platform/cpu/tiled_viewport.cpp": {
+      "sha256": "a58d1996fdd8fc298d0f9fab1d5b00aca1f3030799cf28d4ad591880daaecf83",
       "mode": 420
     },
     "src/platform/freetype/freetype_text_rasterizer_port.cpp": {
@@ -939,7 +979,7 @@
       "mode": 420
     },
     "src/platform/macos/macos_analysis_backend.mm": {
-      "sha256": "bf43f4c45bcd7bbd105af6c7b33687b58af8f336f6a7436bbb06f3dcb9a2d286",
+      "sha256": "e31d516508ae36f7e9cdf83bee6bf2846bb0169838f4e871f4c8ee91c32a9313",
       "mode": 420
     },
     "src/platform/macos/macos_annotation_pack_checkpoint.hpp": {
@@ -959,7 +999,7 @@
       "mode": 420
     },
     "src/platform/macos/macos_capture_ports.mm": {
-      "sha256": "551213d6f29696ac96ef23ae49936321573ca09369151ff3e650deb01db35e97",
+      "sha256": "fd851a1dd2a0dddada26fb455b2bc99b8097b2d08f1da77b4eb997b6bfe3b988",
       "mode": 420
     },
     "src/platform/macos/macos_export_ports.hpp": {
@@ -1026,6 +1066,10 @@
       "sha256": "71bbeabf1f250a5cc162d75df98dcaf6c54eea23152fedd712cf009bca88f91c",
       "mode": 420
     },
+    "src/platform/macos/macos_physical_memory.cpp": {
+      "sha256": "913725e180eaecea2965cd31a7027150dbc9fbca67df4e839ca2246e1b834730",
+      "mode": 420
+    },
     "src/platform/macos/macos_preview_presenter_port.cpp": {
       "sha256": "e10a8fa2aabaa74eb935f4bcd53b4c968d1a9ed0fec0d5aa2090ba493fc1c3a6",
       "mode": 420
@@ -1039,15 +1083,15 @@
       "mode": 420
     },
     "src/platform/macos/macos_qt_analyzer_controller.mm": {
-      "sha256": "01f1d30638e16b09103ed41a1c260bf13270587b892ad05674c9e55eb7946bf5",
+      "sha256": "968ab0a587f7ae0d7ad001a5ef33b8e3421322c61b25ab00f16145dae91ee1f6",
       "mode": 420
     },
     "src/platform/macos/macos_qt_input_platform_adapter.cpp": {
-      "sha256": "c84e2b581b9bb99c172e8181cd96d2eb29c501f43bb0ec60b075fc5ac5e0dea8",
+      "sha256": "86735d4c263771a34c99ba6106af333b46a9c0105b2e5221dbcaf204f857dd75",
       "mode": 420
     },
     "src/platform/macos/macos_qt_input_platform_adapter.hpp": {
-      "sha256": "e14319556f610daa502434d1ec3dbf28db8c6d0d371ea5a5189e4df9af2c9b3f",
+      "sha256": "9f2791938497fa6e92bd3f57d2322d31d1e7e23ffb2fa0b4f45cb3d433dbd563",
       "mode": 420
     },
     "src/platform/macos/macos_qt_nonactivating_window.hpp": {
@@ -1071,15 +1115,15 @@
       "mode": 420
     },
     "src/platform/macos/macos_qt_pinned_screenshot.mm": {
-      "sha256": "cd48f535437cf2ab8720eb6f3e3312af1e7b5be4ebd21e20a2c68b0a063e66bc",
+      "sha256": "b5e8042d141b58dc43ffbe26e8603f48adb1379598e4098bf85f14601a8d30d6",
       "mode": 420
     },
     "src/platform/macos/macos_qt_save_feedback_window.hpp": {
-      "sha256": "481f3f3167e981602d6d403187a38d62e7f76e6617d8b55d0a86030db2c5aba4",
+      "sha256": "b42590ddb4f92003ce1c01dd80a1bce368daea548319a59edc07135a3950f630",
       "mode": 420
     },
     "src/platform/macos/macos_qt_save_feedback_window.mm": {
-      "sha256": "19576c59a5d6d9cbc7f8a73ddb352bd709b5902a114526fae495a77d56c7b12a",
+      "sha256": "11d04dd34093a61ef29662d2625ebd9b4b0ed8dab57b709c6aac1ee80c5622b7",
       "mode": 420
     },
     "src/platform/macos/macos_qt_status_menu.hpp": {
@@ -1147,7 +1191,7 @@
       "mode": 420
     },
     "src/platform/macos/metal_edr_presenter.mm": {
-      "sha256": "1830482f7333b75927a3e5b7a717cb5855e0a6724edd24036ab994ce7e67d7ae",
+      "sha256": "03fc6941d684f4d4816a0ce02dc17d7e8063252f7bd731e85275e145fc62704a",
       "mode": 420
     },
     "src/platform/macos/screen_capture_kit_adapter.hpp": {
@@ -1162,8 +1206,32 @@
       "sha256": "afe6f057902aa6bddf776fb12884b98775a105ff7e00c5491cae82785b9307b7",
       "mode": 420
     },
+    "src/platform/macos/update/macos_sparkle.hpp": {
+      "sha256": "7f308d75093c5dd3ad058fa923dc008342caa662f893879aaefbdfde390ab92f",
+      "mode": 420
+    },
+    "src/platform/macos/update/macos_sparkle.mm": {
+      "sha256": "20b31b4dfb92da900bae16592260777ba9cc4fcc0e1aab7453a00870a81b9d09",
+      "mode": 420
+    },
+    "src/platform/macos/update/macos_sparkle_bridge.cpp": {
+      "sha256": "047f50552b954f343dfd7d1636542059cc5b2c757ebda72ad68c48d799be5fcf",
+      "mode": 420
+    },
+    "src/platform/macos/update/macos_sparkle_bridge.hpp": {
+      "sha256": "46edc3bbc2fae43b680fa6fe526951c58f7747194887c06185ab71bfb26bbcd4",
+      "mode": 420
+    },
+    "src/platform/macos/update/macos_sparkle_session.hpp": {
+      "sha256": "1ede7bc1057b12acd2c850f6d3fb2baffb6dbfa42a7ad73e6b2133ed1c709306",
+      "mode": 420
+    },
     "src/platform/macos/update/macos_update_backend.cpp": {
-      "sha256": "cf9cdb6d183529adf0ce72525c72eca713e87f29838999f711b48ace33e399f8",
+      "sha256": "b19b04af9d35b675e459632453c12a959f3605738ea72ae04de051c6eda76e01",
+      "mode": 420
+    },
+    "src/platform/physical_memory.hpp": {
+      "sha256": "d73d308013725ca1890b85915cbe9e6acf273f0cbc1e971ec0f75ff4cf49fb6b",
       "mode": 420
     },
     "src/platform/qt/qt_application_restart.cpp": {
@@ -1184,6 +1252,10 @@
     },
     "src/platform/qt/qt_capture_runtime.hpp": {
       "sha256": "efc45e64edf158d2f7dc5d8b57533a3aff8225555f8d019acf069f867627fd9c",
+      "mode": 420
+    },
+    "src/platform/qt/qt_export_delivery.hpp": {
+      "sha256": "5c0e14b31046389754ffa0326c087bb0f683a46af5b4645f8c7784fc0b13c14c",
       "mode": 420
     },
     "src/platform/qt/qt_export_task_executor.hpp": {
@@ -1215,7 +1287,7 @@
       "mode": 420
     },
     "src/platform/qt/qt_pinned_screenshot_controller.cpp": {
-      "sha256": "eb952d611255b73f4938b7348bd6c520fa0b3c3c5b30bb2bce2abd16860e7ca7",
+      "sha256": "75a23de152ee72f680dcf9890d466bb2ffd8d1b0520191f0b8ed7c3cc909d61e",
       "mode": 420
     },
     "src/platform/qt/qt_pinned_screenshot_controller.hpp": {
@@ -1228,6 +1300,14 @@
     },
     "src/platform/qt/qt_recording_file.hpp": {
       "sha256": "bbc36af9f5870bc819bd483e1845a06f38d3af74e39421a5c7cb67ce9bbed5dd",
+      "mode": 420
+    },
+    "src/platform/qt/qt_selection_history.cpp": {
+      "sha256": "5ee3fb25e5e861f9f8cbb3db75b438f3e35d04629c6f6b9071cd22fdcbe3ff68",
+      "mode": 420
+    },
+    "src/platform/qt/qt_selection_history.hpp": {
+      "sha256": "9f7276c941630d45161e1661f2a35ec81381e0b0495e88cb76f5acf721073f7e",
       "mode": 420
     },
     "src/platform/qt/qt_session_diagnostics_port.cpp": {
@@ -1250,24 +1330,32 @@
       "sha256": "c3287bb9fbc9fcdd8e2b1e261de1defad0726ae8b088d682c0e6c98eef247edd",
       "mode": 420
     },
+    "src/platform/qt/update/macos_update_identity.hpp": {
+      "sha256": "05368d71b46bee26009e1d93209845d69144549f3acfbac4f209e6a9bb8a8f31",
+      "mode": 420
+    },
     "src/platform/qt/update/native_update_backend.hpp": {
-      "sha256": "661ea22714ca6f8a54887be3a91fe5ef93dfaa287b91416af10025a281cbfc05",
+      "sha256": "fe1c90d799c3921c26db7441c914108767fe1d6ef3dcd8c616bfca20551da5f8",
       "mode": 420
     },
     "src/platform/qt/update/qt_update_runtime.cpp": {
-      "sha256": "f5e287d3d8f3a3b93a45cac2c5c8a8522f4f480879761d812308f6e59c5d8496",
+      "sha256": "4be26b3a5f97fbc3658edf44499c8e0f0421d68e7509273c980440b4aa577771",
       "mode": 420
     },
     "src/platform/qt/update/qt_update_runtime.hpp": {
-      "sha256": "e8fd4168b792f8df01434f020743fef8ea34099e5a3a9b0d7f08f7eb8e6a15d7",
+      "sha256": "5f4f4c9a65742fb37f7b8fd1cc767eedaaccaf24b15903d4e8a55cea791dcfab",
       "mode": 420
     },
     "src/platform/qt/update/update_catalog.cpp": {
-      "sha256": "b70d60ae7778728e789a175b2fdc95cde93ea8a34de48f2b2aa6e905e8c4299b",
+      "sha256": "87da533c698703dd1e449f71cbf84b85843ae131077d8a8fd4db76fc41c76974",
       "mode": 420
     },
     "src/platform/qt/update/update_catalog.hpp": {
-      "sha256": "be9fca8c800da56bec4e2f434fd0d035fa72375da551c9312f684ca3d032fd3d",
+      "sha256": "fb17d6701bace32d2d3de348c0ee08cd71c2ec3a5b909b75c59fd4d58bf3a029",
+      "mode": 420
+    },
+    "src/platform/qt/update/update_catalog_format.hpp": {
+      "sha256": "90af24bbff405c0ec39e39ed5612cef6d6af120463b674df8d11654a003dd115",
       "mode": 420
     },
     "src/platform/qt/update/update_package.cpp": {
@@ -1290,6 +1378,10 @@
       "sha256": "2e6bfa935c55908a038baf447f414bbd9aef705cf87cc9909a173764c6101ff4",
       "mode": 420
     },
+    "src/platform/unknown_physical_memory.cpp": {
+      "sha256": "860663ab2e179b47a0c4b6a78103bc5f76589c97da9a1bef7f7b9a1c43457905",
+      "mode": 420
+    },
     "src/platform/windows/update/windows_update_backend.cpp": {
       "sha256": "e0a34ebc8c74e76e97a0ace6e24e9b9efb9a59a3fb8ad7c3686d0903af101e90",
       "mode": 420
@@ -1299,15 +1391,15 @@
       "mode": 420
     },
     "src/platform/windows/windows_analysis_backend.cpp": {
-      "sha256": "b9526a23fe62b8be73272fa7cb0c44faf19f691d647f3cb5d183aea1e7344d4c",
+      "sha256": "1ca86437d0db7cbca6c8a2f663ea2f3b83a86dad435f39fe80331369afc87158",
       "mode": 420
     },
     "src/platform/windows/windows_analysis_backend.hpp": {
-      "sha256": "9fc734e743d1297e22d3100231cb2eb676ec8622c876114c58d5b3edb8c0df8b",
+      "sha256": "0acba9aef9842ea8328f71d5716f4d5f9aaf49895130c50433d79746ff7f5485",
       "mode": 420
     },
     "src/platform/windows/windows_analysis_presenter.cpp": {
-      "sha256": "6dfe1d3be5532476b04333b5b582f8bdba213771ca2da8f0da586d0250642df7",
+      "sha256": "c82e5cd9b2bd1bd97aec8e0a855ff62b7f572825fca72b37a956f944e86bf216",
       "mode": 420
     },
     "src/platform/windows/windows_analysis_shader_math.hpp": {
@@ -1315,7 +1407,7 @@
       "mode": 420
     },
     "src/platform/windows/windows_annotation_upload.hpp": {
-      "sha256": "7e3fedc83d393051e0a886fec668b13f824b99169bf0f51aafcf3fea918f39a8",
+      "sha256": "9c0f427cfddaae248596865718246f7643284daf7fc4cfc18a10d2453507bbc2",
       "mode": 420
     },
     "src/platform/windows/windows_application_icon.hpp": {
@@ -1323,7 +1415,7 @@
       "mode": 420
     },
     "src/platform/windows/windows_capture.cpp": {
-      "sha256": "49440df54c957ef40280174992cd9510a9a43401f2a2a46945b8abafbc94647f",
+      "sha256": "9c657210159dabc529b83b41526cc7c1493622a0f7ff88dcd7aefda1db2beb7b",
       "mode": 420
     },
     "src/platform/windows/windows_capture.hpp": {
@@ -1387,7 +1479,7 @@
       "mode": 420
     },
     "src/platform/windows/windows_d3d_presenter.cpp": {
-      "sha256": "e278b65043fa5ee561c6057bbadc360fdbcf17df358137e73b5d61c69df31633",
+      "sha256": "112a1bd4cc28d4fd5037c92fa9b5f1c98e46856ba92a288fe3ad42ead9f65ebf",
       "mode": 420
     },
     "src/platform/windows/windows_d3d_presenter.hpp": {
@@ -1426,6 +1518,10 @@
       "sha256": "839798a3011e6b73e30c8b485a26dbf904a838baa9d9b490dbd9b1a47867edf1",
       "mode": 420
     },
+    "src/platform/windows/windows_frame_feedback.hpp": {
+      "sha256": "9fe36f332481880b9b565935854691cd6a3e797adc77709b863588bc40f249d7",
+      "mode": 420
+    },
     "src/platform/windows/windows_gpu_source.cpp": {
       "sha256": "fff694122a9bdc3c2873a1719e32cdf35e6965db1a591f921ac6e2f4a2576ad1",
       "mode": 420
@@ -1462,6 +1558,14 @@
       "sha256": "6ddae8b630230fc87ee7667b1116724075b339bcd7f4e827f2310e2afa316fc8",
       "mode": 420
     },
+    "src/platform/windows/windows_overlay_input.hpp": {
+      "sha256": "f5aae10e895747e75591f4016d7ca3519156fe0633ed68ce7dcf1e8e44700cda",
+      "mode": 420
+    },
+    "src/platform/windows/windows_physical_memory.cpp": {
+      "sha256": "0539b108b2131b421e3ebffc0ec3a86bc62118f64dd64a694b2c33d7969f2f9b",
+      "mode": 420
+    },
     "src/platform/windows/windows_pinned_decoration.cpp": {
       "sha256": "17d6f7352ca0577a87424d186234673459fb6a084be499bc233aa489b40cb0e2",
       "mode": 420
@@ -1470,8 +1574,16 @@
       "sha256": "d41a1cf215a1241a1831e9920fe32eb48abd0d74328f7d268f006e0b7d0cc6db",
       "mode": 420
     },
+    "src/platform/windows/windows_pinned_gestures.cpp": {
+      "sha256": "1997fd8a5621f47ca321c81d3538602b77a64cc50dea1d86aff729d1bcfb6d67",
+      "mode": 420
+    },
+    "src/platform/windows/windows_pinned_gestures.hpp": {
+      "sha256": "58024044ece853e15aa095166e25f138d63d2c2fac65c138aae42f4f1f2be593",
+      "mode": 420
+    },
     "src/platform/windows/windows_qt_analyzer_controller.cpp": {
-      "sha256": "ebc4bcf7712f416c3241a89eb1d1b4e550b7964860dd3300e7572368ccda578e",
+      "sha256": "c34493b7b5697be3e715c21d70d86aeac923d55aea2f4c4ece66453839445708",
       "mode": 420
     },
     "src/platform/windows/windows_qt_analyzer_controller.hpp": {
@@ -1479,7 +1591,7 @@
       "mode": 420
     },
     "src/platform/windows/windows_qt_pinned_screenshot.cpp": {
-      "sha256": "1a02b6ff30ac52ec5233cda6776234de59948f01c0a4a4af89a0af81c1916dfc",
+      "sha256": "5fd2c4d78a1b2ae80ef984a502b238f7d458228565977cf404e0dcec139b1e4d",
       "mode": 420
     },
     "src/platform/windows/windows_qt_pinned_screenshot.hpp": {
@@ -1487,11 +1599,19 @@
       "mode": 420
     },
     "src/platform/windows/windows_qt_ports.cpp": {
-      "sha256": "b9324eb208506c35b98866db68879ec41c97dc1bf67da666f8cd4b78f87ee149",
+      "sha256": "a662d7b62554f5741c260e4b7d64b4376ad10300acc88666a8996cf6a347076e",
       "mode": 420
     },
     "src/platform/windows/windows_qt_ports.hpp": {
-      "sha256": "3a83346d3b6639a09c4991661dab201c89daf173734012886e6d34bea6b9515c",
+      "sha256": "bfa95644f7e03b4ca2a18b42116f8f2fef6da95ba8f4d5c904847cd5648764d0",
+      "mode": 420
+    },
+    "src/platform/windows/windows_qt_save_feedback.cpp": {
+      "sha256": "4a1f13c5b1b0e513ba7ee319162fca1a807e647b15fda2e69b35389204ce7317",
+      "mode": 420
+    },
+    "src/platform/windows/windows_qt_save_feedback.hpp": {
+      "sha256": "baa99d4ec633fe23a45dec66519e3dca5dfe5f17a98091dcb59d6fd8fab13810",
       "mode": 420
     },
     "src/platform/windows/windows_recording_amf/components/ColorSpace.h": {
@@ -1667,11 +1787,11 @@
       "mode": 420
     },
     "src/platform/windows/windows_source_display_binding.cpp": {
-      "sha256": "2a554546f63f4a3bc8eeaab22a510abf2f7c820078a9fe65ea4d8f98fa28c323",
+      "sha256": "fe12ce2c43b8a905ff281dfd08075df6ccc67d659616c5027f8fe596b530117e",
       "mode": 420
     },
     "src/platform/windows/windows_source_display_binding.hpp": {
-      "sha256": "d60956455b2bf57951add985f0a345e669ece471f6ed729763004c5c203445a2",
+      "sha256": "1711de2929cb89d72f84e3a75c83864dc7412c599160c0a08a0a2191c162ebad",
       "mode": 420
     },
     "src/platform/windows/windows_ui_language.cpp": {
@@ -1679,15 +1799,19 @@
       "mode": 420
     },
     "src/platform/windows/windows_window_catalog.cpp": {
-      "sha256": "b676767269e5d5dfd9766acd4195008bff54272fefb7bd7a43dbaab8b967ea18",
+      "sha256": "653be00025fa8472a496b878b129695a92479401f4ec2f8d4b06764ede60a627",
       "mode": 420
     },
     "src/platform/windows/windows_window_catalog.hpp": {
       "sha256": "1d520d8edbd14ec59c460eea57c23ef62a3684e9c483fadfb1834f65a9259639",
       "mode": 420
     },
+    "src/platform/windows/windows_window_mapping.cpp": {
+      "sha256": "90e3bf2812a135812540a9e63b73c0f649f6214e9c520a449bef1cc463d80076",
+      "mode": 420
+    },
     "src/ports/analysis_port.hpp": {
-      "sha256": "72f6243e16f0b15ce10dde2766a9e5d14e17f52e4830bf0ad8eef0e147f5cd2a",
+      "sha256": "361354878da3b933f5bcfc15566e69a4f4cb8523bc8500ada0893ac713be148c",
       "mode": 420
     },
     "src/ports/annotation_font_contract.hpp": {
@@ -1751,7 +1875,7 @@
       "mode": 420
     },
     "src/ports/ultra_hdr_ports.hpp": {
-      "sha256": "6b171a18366723975734a59c47c7e83780f295c60379fe538658ca3027c90084",
+      "sha256": "c73e8d595ce451d4e991c0fa4abb79c01653326852fecd8f517a8dd1db74012a",
       "mode": 420
     },
     "src/ports/update/update_ports.hpp": {
@@ -1799,11 +1923,11 @@
       "mode": 420
     },
     "src/ui/qt/analyzer_source_view.cpp": {
-      "sha256": "40c1b8f49d4f88a33b85a54af9894700e66280dea6acd7c0c14b5a28ca6d22eb",
+      "sha256": "f3d6e0108cdf8a3415e894e1551cc4943212910cfcbca9b64ecb216b7d20d1c7",
       "mode": 420
     },
     "src/ui/qt/analyzer_source_view.hpp": {
-      "sha256": "16fdfca06909534750dbfaef9b749c7798a33c4adf88aaea2df2eee9a705f396",
+      "sha256": "65dc5c0e8632de952d343c8dcac01fa473fd66ea69ff6d2f10218964b4237d4e",
       "mode": 420
     },
     "src/ui/qt/analyzer_swatch_panel.cpp": {
@@ -1815,11 +1939,11 @@
       "mode": 420
     },
     "src/ui/qt/analyzer_window.cpp": {
-      "sha256": "60067cd6ebf55460ce25144605d53fd1d8bb9ec97df441a990c55f263762446f",
+      "sha256": "07c6634f5c612cebd38d04cf5c1829093dad5bd8aa8169964b80e15583b6c306",
       "mode": 420
     },
     "src/ui/qt/analyzer_window.hpp": {
-      "sha256": "bafba44c108cd9617aaf8fa0e34cb8ee59b579d8dd2b794c0582ac361ca383cf",
+      "sha256": "1328030d795160b17bbd04a90f47aacb37d6bf4240c62cbffe857890ba2c41ef",
       "mode": 420
     },
     "src/ui/qt/capture_error_message.hpp": {
@@ -1830,20 +1954,48 @@
       "sha256": "c8d821c62994a50cd67d54fe89c7efd45fd04de2162e5aabb0e8a3c36fed0ba5",
       "mode": 420
     },
+    "src/ui/qt/desktop_overlay_session.cpp": {
+      "sha256": "3a00a5ea2d35f973ef8c59db0fb86022512856c7de19a28aa9860e2f968d0241",
+      "mode": 420
+    },
+    "src/ui/qt/desktop_overlay_session.hpp": {
+      "sha256": "8b416ff3c4597d3018b4bfc498b51af08975bbe906a454b661fde433940d2e3d",
+      "mode": 420
+    },
+    "src/ui/qt/export_preflight.cpp": {
+      "sha256": "ffb879a8e90a4c877ba2c90f5712bea759b16cfc292e7d2ca9e7b08b07775b6c",
+      "mode": 420
+    },
+    "src/ui/qt/export_preflight.hpp": {
+      "sha256": "70aaaae101b83d5d185c10b3eb5dd356248f483110c310d6440cc3781a611d38",
+      "mode": 420
+    },
+    "src/ui/qt/export_status.hpp": {
+      "sha256": "aa87538429d26860f7961a6760c68d1f2b15357890ba41d4af38879a90b615ff",
+      "mode": 420
+    },
     "src/ui/qt/i18n/seriousshot_en.ts": {
-      "sha256": "5c5aa44c16849c8ef0ad1ae9a2fb81626765e649d773d736ea5c3c89b0a11ffb",
+      "sha256": "1adb8251b54457de4f3a7b1c5f67511c04480e3f21376bc9aad2093edbea707b",
       "mode": 420
     },
     "src/ui/qt/i18n/seriousshot_zh_CN.ts": {
-      "sha256": "48fae958a3f99fd42eb806dd6ee8788b242c9e4b41ae383c5384fa86443462e2",
+      "sha256": "24c9611cfa0fca7cf4ad516bc484f7ad937ebf7930edce02bd1ec9c8f27d96af",
       "mode": 420
     },
     "src/ui/qt/overlay_editor_widget.cpp": {
-      "sha256": "a1e40005f32917ffdfd0257d75c7d837fa3e4f362593b6171bcca5b9ea785717",
+      "sha256": "1f35fb7d4e8efa8f2f7771230002e38af0f460ef0b6de3b20ffbaeb164e7a065",
       "mode": 420
     },
     "src/ui/qt/overlay_editor_widget.hpp": {
-      "sha256": "ebb5be2d51b13bde72a570d000aedabf11312fa5204ec1503621b5c6cb48fc10",
+      "sha256": "7408b8720784916bb05866fa40b8d9d1b7cebdc101cad8340a7979e61ed95e72",
+      "mode": 420
+    },
+    "src/ui/qt/overlay_hotkey_pause.hpp": {
+      "sha256": "a8eca54b25eeac8ba74dc163e700229b6a841befc0f4a9467125cf359071a934",
+      "mode": 420
+    },
+    "src/ui/qt/pinned_pan_axis.hpp": {
+      "sha256": "ec08f0d42ca99ab4588c18d203790729a0cfe1b0214e4bd704845a229d458d06",
       "mode": 420
     },
     "src/ui/qt/pinned_screenshot_preview.cpp": {
@@ -1855,11 +2007,11 @@
       "mode": 420
     },
     "src/ui/qt/pinned_screenshot_window.cpp": {
-      "sha256": "682624aca1b564151c0fa6fd94feb1663bd96c2168698c4f15ff80cf5a0fa2bd",
+      "sha256": "9257425c6c76adb31cdc432423402d3293b88f8f5d16f803296a39d70d683aba",
       "mode": 420
     },
     "src/ui/qt/pinned_screenshot_window.hpp": {
-      "sha256": "5ab85f95b8d8b81214405d5a998e2ae18fc30ea9efd917a5aa8e9e8c774f1890",
+      "sha256": "7f18d47af50ff664f73140d113a8478dbb25a641771f507f40fc10cb7b3fdc85",
       "mode": 420
     },
     "src/ui/qt/pinned_window_style.hpp": {
@@ -1867,11 +2019,11 @@
       "mode": 420
     },
     "src/ui/qt/qt_input_platform_adapter.hpp": {
-      "sha256": "04e7739e12170de9d81c19553105dfba2c319b0794d4cd040a648daacd0f7c22",
+      "sha256": "c9f92231ed4631977f8c9d8001ca11ce2a5aa0828075d7ceaaa994268aa088f3",
       "mode": 420
     },
     "src/ui/qt/qt_overlay_host.hpp": {
-      "sha256": "12e907b50460f95e8cddd3594625da6aceaef6e860e78f663854f1b89a19ac6c",
+      "sha256": "bcbc8deb778a119e15f4431eec8e85a3cb31981ab54bcc0bbd3165a8dff8ba7b",
       "mode": 420
     },
     "src/ui/qt/qt_overlay_window_port.hpp": {
@@ -1891,7 +2043,7 @@
       "mode": 420
     },
     "src/ui/qt/recording_overlay.cpp": {
-      "sha256": "789b0a60a5039481b2ab53924891ba7c3485b64979f92ea6723dfa78f0e44681",
+      "sha256": "884de636edd7c7aa5e731a3c728f11f7136b3da4801aa8a4a730076c010b8408",
       "mode": 420
     },
     "src/ui/qt/recording_overlay.hpp": {
@@ -1899,11 +2051,11 @@
       "mode": 420
     },
     "src/ui/qt/save_success_feedback.cpp": {
-      "sha256": "dd1cf84df97e38ddaa47a7d10d0e3382f447b60ebd766fa3c49cc1337158c29e",
+      "sha256": "c942c9d58e9d57723d07975c3eb8c6fa0bce2e8654f2c58f6a8585eb98538136",
       "mode": 420
     },
     "src/ui/qt/save_success_feedback.hpp": {
-      "sha256": "eef6294915b8b3fdf0f9e7e0b202c4bef43d8800ec5874b139f901c6036a295e",
+      "sha256": "a0f1a3426d6b067368320e007369d78c5b1c9ff75e1d8aae77e99287351be7f1",
       "mode": 420
     },
     "src/ui/qt/selection_resize.hpp": {
@@ -1911,7 +2063,7 @@
       "mode": 420
     },
     "src/ui/qt/settings_window.cpp": {
-      "sha256": "136ba71d3b0872dadfd0a71b669ff12e6cd4c2f94e1a4d7b9efe89e526c42027",
+      "sha256": "2cd5f01ded7a30f93949a2c219cec8b5ad5c670bee2f908737a1c91c41e6d080",
       "mode": 420
     },
     "src/ui/qt/settings_window.hpp": {
@@ -1927,7 +2079,7 @@
       "mode": 420
     },
     "src/ui/qt/status_message_style.hpp": {
-      "sha256": "246eea7ccde0af07be40ed2abf4e10c8ee477159cb23062cd6372a38355a3525",
+      "sha256": "ad9442664c3b7c552a520fd8bd7b022672150f446db88791f246f7cb0b9a40ec",
       "mode": 420
     },
     "src/ui/qt/toolbar_combo_box.cpp": {
@@ -1959,15 +2111,15 @@
       "mode": 420
     },
     "src/ui/qt/update_window.cpp": {
-      "sha256": "3b2b7101571a301fc54bf6f999d323f81b5bb1954264bb9a10a056b1a8128bac",
+      "sha256": "5b2faf795138c71bc9728d5e2ce91dd2e20895938016d320b314a48894c4b4a9",
       "mode": 420
     },
     "src/ui/qt/update_window.hpp": {
-      "sha256": "7b0027256fdd94ce8027f061f7b5dbf6e7ceca12e5ec672a8e37eb8cd9f8bf48",
+      "sha256": "c87ad3b280fad60fa5704383d44ff46f64bc6f4288fb8381f89b49d42696a5b2",
       "mode": 420
     },
     "tests/analysis_application_tests.cpp": {
-      "sha256": "a410e0806a4ba761cab62b52bebc01b7c389bbf58ffd00297cf8212cd442ad0a",
+      "sha256": "3f17dd14143d778800e61477d67f2b2e0e305d8d90297cfeb9938587118d54d1",
       "mode": 420
     },
     "tests/analysis_picker_contract.hpp": {
@@ -1975,7 +2127,7 @@
       "mode": 420
     },
     "tests/analyzer_core_tests.cpp": {
-      "sha256": "1a20e8346f312661849edcc950a2c7503e4170dd077018bf4b2efd72fd40cfa9",
+      "sha256": "03d3cdcf17317554d41a0a40851158f7612fd362359275e48b543dc6c80e464f",
       "mode": 420
     },
     "tests/analyzer_gamut_tests.cpp": {
@@ -1984,6 +2136,10 @@
     },
     "tests/analyzer_native_drag.hpp": {
       "sha256": "d1a89ebb9f8becee374bf0a0367f8874f4d5f478ed4cd9b3813e5633af0d8c66",
+      "mode": 420
+    },
+    "tests/analyzer_original_export_contract.hpp": {
+      "sha256": "7581f7ca5c1dd8a9298281ce34c4aeeb715fac267a693c0a8e7786a92ddde50d",
       "mode": 420
     },
     "tests/analyzer_scope_regression_tests.cpp": {
@@ -2007,7 +2163,7 @@
       "mode": 420
     },
     "tests/annotation_edit_service_tests.cpp": {
-      "sha256": "b9f712d6abefdbcdd108bbf9a440680cd7ac4fa26ff7cdb7d0cfee60227fb479",
+      "sha256": "2841467558c9d6f77c2b1008ce8e6d24a61d9a18d67d8132c7d95d40104362b0",
       "mode": 420
     },
     "tests/annotation_geometry_tests.cpp": {
@@ -2086,12 +2242,24 @@
       "sha256": "8a381cc3fa41b5e7e81a1701be1c81850ba8c5b5f731439fe7fa66ef8fd75eb9",
       "mode": 420
     },
+    "tests/desktop_composite_tests.cpp": {
+      "sha256": "da66a9f09722ff5cb6774f8a0d02e0b9e6e5abeb7da34cb121786e6ea36073f5",
+      "mode": 420
+    },
+    "tests/desktop_layout_tests.cpp": {
+      "sha256": "ab346b8e758562a2144006a9ed05797d9681b6f3bf9636224f795b3605648c6b",
+      "mode": 420
+    },
+    "tests/desktop_preview_coverage_tests.cpp": {
+      "sha256": "d30cecb43dbd2f91e297ca96eebfd70d41ae57040f401fec54da1381cacebab4",
+      "mode": 420
+    },
     "tests/export_completion_tests.cpp": {
       "sha256": "78edea6c45100202c2b32eb59f838aa2d18d023bee7e9631d9b3e10d034827b0",
       "mode": 420
     },
     "tests/export_workflow_tests.cpp": {
-      "sha256": "98b9a460a6c3ad51689d47fee518169e10aafdd0964cf0c23cf6381233a05bbe",
+      "sha256": "decaa6bafdd8eb088a9d995b384af9222227971ccf6a86c08d9faf6d600b043c",
       "mode": 420
     },
     "tests/frame_cropper_tests.cpp": {
@@ -2111,7 +2279,7 @@
       "mode": 420
     },
     "tests/input_mapper_tests.cpp": {
-      "sha256": "076f3c533191b2641531a027e69532e8be96ad99f6a90957980b079b7d1adc8c",
+      "sha256": "29b71f8a5976a3226203062e037c37a8ad5dcc6f939c72f9c1708d5ced2e9ba2",
       "mode": 420
     },
     "tests/interaction_controller_tests.cpp": {
@@ -2127,11 +2295,11 @@
       "mode": 420
     },
     "tests/macos_analysis_tests.mm": {
-      "sha256": "2ebc7b8bce0f344df8312238a3199382f48c172282770e7249ac583629e35d5b",
+      "sha256": "5f7c22a4da79a995bcbe3a260e3dc8db0f5b7d60ad909d6399232c3029858a11",
       "mode": 420
     },
     "tests/macos_analyzer_integration_tests.mm": {
-      "sha256": "93b58723566aeca46749f9731dd787738da4efea45e03652422d4e7e13377102",
+      "sha256": "5e887a7a14027a2b6555e0bfc7fc68e6980e62ef0ffa97d7c0cc0385c7a8a456",
       "mode": 420
     },
     "tests/macos_analyzer_interaction_probe.mm": {
@@ -2195,7 +2363,7 @@
       "mode": 420
     },
     "tests/macos_pinned_screenshot_tests.mm": {
-      "sha256": "ea4cca0e12aafbe29baabae0a018d1944718bf56a3578fc3b8d74237116a25af",
+      "sha256": "bc8e1440b9f67f65e620c62400394820d72b33ac243e672e2adf7433cef540f4",
       "mode": 420
     },
     "tests/macos_preview_presenter_port_tests.cpp": {
@@ -2207,7 +2375,7 @@
       "mode": 420
     },
     "tests/macos_qt_input_platform_adapter_tests.cpp": {
-      "sha256": "23e7ddf3f9b4d065c55b565ff535b9479d5707b8045cc93110fdbceeda3578dd",
+      "sha256": "d4cf1875153ca80440990ef8f76d40170bf1d6a7c41430bd0cb66902a14aca25",
       "mode": 420
     },
     "tests/macos_qt_overlay_window_tests.mm": {
@@ -2227,7 +2395,7 @@
       "mode": 420
     },
     "tests/macos_recording_stop_window_tests.mm": {
-      "sha256": "3f8b46eaf655563d6715cb3f213e5d0dbe59440df350334895d1a7a08d81afb0",
+      "sha256": "8ba89578f295384a0b389a952b586ccc4e5a9a17ca6d37d816e07f64d668e0fc",
       "mode": 420
     },
     "tests/macos_recording_writer_tests.mm": {
@@ -2250,6 +2418,10 @@
       "sha256": "5c3f8f3c2e097296be87b1dfe433dafd930a78d84d359e3364341aa958f139cf",
       "mode": 420
     },
+    "tests/original_export_fixture.hpp": {
+      "sha256": "4d1a6a2586bee5fcd2da678dc7e4a8f60b0db468bbf94ad6c5cc2ffdf75599ad",
+      "mode": 420
+    },
     "tests/output_classifier_tests.cpp": {
       "sha256": "d49ad99c327b6a9391a82cb9aa6173469995349a8966eb3fb5f0fc297e0e8809",
       "mode": 420
@@ -2259,15 +2431,23 @@
       "mode": 420
     },
     "tests/overlay_editor_widget_tests.cpp": {
-      "sha256": "606b4764612aab6b70dd26142d02652ff51be2e1d7cb3b70f9b1d27e642d2357",
+      "sha256": "547f6d6e7618c3d198a29ca945d6e5908eee415aa390a844912b29cd1cf0fae8",
       "mode": 420
     },
     "tests/overlay_input_recovery_tests.cpp": {
       "sha256": "b6c9f307c9641fb694a872757662b7d330b7290c239112248068fb8d541c8b41",
       "mode": 420
     },
+    "tests/physical_desktop_composite_contract.hpp": {
+      "sha256": "e5143dab0ed97619a909beb780807d2655bc9c1aa18119a0d2567bc35c6b0e99",
+      "mode": 420
+    },
+    "tests/pinned_composite_contract.hpp": {
+      "sha256": "eff023463a475a99c346a2def7f4a5eb409ab2c8c97b9c9b685ae1452856eac4",
+      "mode": 420
+    },
     "tests/pinned_screenshot_tests.cpp": {
-      "sha256": "a060367c1c6152848738fcb4e0c8a36b0477290c8f4124a904c5bda2f5d97608",
+      "sha256": "23e3710408df885fa56cd3ef88b66c150ae1a2816560c97a1e7d83b3382c4e3a",
       "mode": 420
     },
     "tests/png_encoder_tests.cpp": {
@@ -2295,7 +2475,7 @@
       "mode": 420
     },
     "tests/qt_overlay_host_tests.cpp": {
-      "sha256": "16aec27b70d0c395e06de18f07367a76e0efa69bba514d42534f12563116b7f3",
+      "sha256": "822ec73907c69c911e66327844d324b3d60212c4706ee6068489609d1df92455",
       "mode": 420
     },
     "tests/qt_session_diagnostics_port_tests.cpp": {
@@ -2310,6 +2490,10 @@
       "sha256": "1c89a42bd9331157128f33ccd21be59cba2fdd13d7bd52776d4ab3bf8f59ca83",
       "mode": 420
     },
+    "tests/recording_displays.json": {
+      "sha256": "5995d730e3df452af167419a433dd19d8a11766c8517d9d0fbeb6986df1526e6",
+      "mode": 420
+    },
     "tests/recording_media_tests.cpp": {
       "sha256": "be9b443b31c18c10e44462d3012b12f52b35ff6f19f793eb088d3f77ff38e9cf",
       "mode": 420
@@ -2319,7 +2503,7 @@
       "mode": 420
     },
     "tests/recording_overlay_tests.cpp": {
-      "sha256": "14a952731a28b55a07e4270b5d9a4fc8cf0226ddf1abd467989110e6cda65d31",
+      "sha256": "a2cafa67037552f75b96eb09a1774583a80ef37d8ce1dee5942dcbb831184147",
       "mode": 420
     },
     "tests/recording_session_tests.cpp": {
@@ -2327,7 +2511,11 @@
       "mode": 420
     },
     "tests/save_success_feedback_tests.cpp": {
-      "sha256": "299b47590343e1d141aec44ef33eb23218083694df851fce23706ce1a3da9263",
+      "sha256": "088dda562142e6fe5e61078b208f8d10b499df6518e3aed1e2e9c180f3562576",
+      "mode": 420
+    },
+    "tests/selection_history_tests.cpp": {
+      "sha256": "6436698082f57edd04dd8771397dc17562b1dd98181b4056af5403ba2738b92e",
       "mode": 420
     },
     "tests/selection_model_tests.cpp": {
@@ -2335,7 +2523,7 @@
       "mode": 420
     },
     "tests/settings_window_tests.cpp": {
-      "sha256": "0e73b878bda6890ecd552a6a11950508fb9807349db5c0a1861b2384868e20d1",
+      "sha256": "05a26a6271d2bea1a8466afadd083b8ae6b8bdd590d165bcf01ad25ea6d31563",
       "mode": 420
     },
     "tests/settings_workflow_tests.cpp": {
@@ -2355,7 +2543,7 @@
       "mode": 420
     },
     "tests/source_presentation_tests.cpp": {
-      "sha256": "d220fd680aa8c08ffb8b37d7f0c71f72c2006d5b1aebd0679effc753c05ac212",
+      "sha256": "eff7d825aa8cfacf73c2f93baebc1057083aaf6896d3b76987ce4b2615e70081",
       "mode": 420
     },
     "tests/source_range_probe_tests.cpp": {
@@ -2376,6 +2564,10 @@
     },
     "tests/test_support.hpp": {
       "sha256": "e00bedb0599409814e4b5949e2195a292791178016543245a0a224225e6398fe",
+      "mode": 420
+    },
+    "tests/tiled_analysis_contract.hpp": {
+      "sha256": "bfdc0a2def0d6ba5791e223157e02a377c2cbbc12e2f7125798ebcae54e45eec",
       "mode": 420
     },
     "tests/ui_language_tests.cpp": {
@@ -2402,12 +2594,16 @@
       "sha256": "1d820fdee3a85b7b16aa54158af0da57de4d0bba86f71d82233e4674b4107911",
       "mode": 420
     },
+    "tests/update/macos_sparkle_tests.mm": {
+      "sha256": "cb17d1ea1ea6d28326bf036e8afe3f106d50cc6005d709c76020e2f7a5a50a8a",
+      "mode": 420
+    },
     "tests/update/macos_update_integration.cpp": {
       "sha256": "0bc3a7ef6b167aba980f1c9d1c2a7261ae3cd1a6c7cad674e4c37ff4ed7d917a",
       "mode": 420
     },
     "tests/update/update_runtime_tests.cpp": {
-      "sha256": "e15900a8b3005d569b1fc73f60f270252516226657b41a721252b0b0bbd8a972",
+      "sha256": "cb18e000d8b56b32900fb92ba49bdf2a9462825061fccf1886c8920b45c82e56",
       "mode": 420
     },
     "tests/update/update_storage_retry_tests.cpp": {
@@ -2415,7 +2611,7 @@
       "mode": 420
     },
     "tests/update/update_tests.cpp": {
-      "sha256": "21ac5ed7868e3b78f111917e2ac8402bcf5c9c0648cc81241a343aa29cb01472",
+      "sha256": "483ec49cb42d01ae62d54f9ee9373bd55b75e1d8d7c784d2fe685e12f3006aba",
       "mode": 420
     },
     "tests/update/windows_update_integration.cpp": {
@@ -2439,11 +2635,11 @@
       "mode": 420
     },
     "tests/windows_analysis_tests.cpp": {
-      "sha256": "e31c96d02fd8becd7cd187837e7f574248a691db22b0caf31ee960a3fde02a8c",
+      "sha256": "d2ce60ed8d8d1becfc60eb2a1d12682d9e6ed73f20b39dde22b71efa1f176892",
       "mode": 420
     },
     "tests/windows_analyzer_hwnd_smoke_tests.cpp": {
-      "sha256": "c4b4bcb1192a97a4194eecbfc4059c57d25d58f3c07c683ad66126090281b833",
+      "sha256": "cb319950c4301eda565921964d7e289b3f6b79142ea16f28251cbfc17aaeaa31",
       "mode": 420
     },
     "tests/windows_capture_acceptance_tests.cpp": {
@@ -2471,7 +2667,7 @@
       "mode": 420
     },
     "tests/windows_d3d_presenter_tests.cpp": {
-      "sha256": "1e9f2c113fd11864eeeafe4501b88678682a2eb3e1b7ec5dea15efcd47c08485",
+      "sha256": "d1e8ececc7b38995086cdebbf722d04f377938d4295f79fbd98b26aab8db8893",
       "mode": 420
     },
     "tests/windows_display_mode_tests.cpp": {
@@ -2490,8 +2686,12 @@
       "sha256": "dae4304f4d90c1e54dad3dfd55e7bc4b1f31d57e41948833e06a36853d442f81",
       "mode": 420
     },
+    "tests/windows_frame_feedback_tests.cpp": {
+      "sha256": "3159ab17528c633b6899ddd96a931252ed07a78757e772574965b05a5f167c2f",
+      "mode": 420
+    },
     "tests/windows_gpu_source_tests.cpp": {
-      "sha256": "37ad58cdc9198d481fbfdfbb645dbf07923a7a729854ef3cab340d039e7b2daf",
+      "sha256": "14ef550edcb763f19a47968836ff3f8810b44a3d51645889243152223b52ea68",
       "mode": 420
     },
     "tests/windows_hotkey_binding_tests.cpp": {
@@ -2518,16 +2718,28 @@
       "sha256": "dbeff49350652eba9e9d29d7178db40aeb47809e50b30e828f8d121a084a8738",
       "mode": 420
     },
+    "tests/windows_overlay_input_tests.cpp": {
+      "sha256": "9a3b210f20a6a7c8651398f73bae900ba75e16443602dcc38c0e12fdcd98caed",
+      "mode": 420
+    },
     "tests/windows_overlay_session_tests.cpp": {
-      "sha256": "497aba695072079afcda59997b742f3af24725625f63910f5d76c2aee0ac6b62",
+      "sha256": "2e4be622c66e58c1c9c53da037aa03ebff9f9cb515f6d65ea8bca24f1a6715e5",
+      "mode": 420
+    },
+    "tests/windows_pinned_gestures_tests.cpp": {
+      "sha256": "444bfddb3e9b00992aa4de31bcf504969cf00e72f473f2efe4ac11bf5d68209e",
       "mode": 420
     },
     "tests/windows_pinned_screenshot_tests.cpp": {
-      "sha256": "42340cf835e764f324e57ff907b6c20e6852f3ad9e7843259ad94cc01ec7ed5d",
+      "sha256": "5ddfea85b0e1e7b291d04e523fdaddab9e518492899019213f6f4e51822b0d1c",
+      "mode": 420
+    },
+    "tests/windows_preview_upload_tests.cpp": {
+      "sha256": "d2acae6c81725b7120a7be6838fa9ddf50baa043914d3fa7f960a699d1fe6769",
       "mode": 420
     },
     "tests/windows_qt_ports_tests.cpp": {
-      "sha256": "97326e2cb4151579bb7df6682ab3fd71c5c73a45d3437a83ad739c9bd45d28dc",
+      "sha256": "a685ec38fc21c36013cd4f660f8348441a7f6eeb60d2a70e0333b0bdd343b4d3",
       "mode": 420
     },
     "tests/windows_recording_audio_tests.cpp": {
@@ -2560,6 +2772,10 @@
     },
     "tests/windows_window_catalog_tests.cpp": {
       "sha256": "0c2ff91601ba4f34f27362ee25eb90084c701cca1161b257bf502fb98655ed2c",
+      "mode": 420
+    },
+    "tests/windows_window_mapping_tests.cpp": {
+      "sha256": "489c7a8e453d2488e3934087ff6a10f0818b6f9819b0579c2971ab87de06bdfd",
       "mode": 420
     },
     "tools/analyze_ultra_hdr_color_patches.py": {
@@ -2631,7 +2847,7 @@
       "mode": 420
     },
     "tools/macos_qt_overlay_poc.mm": {
-      "sha256": "f09b28d1416aec9dd8cf1f9992bfd2c6c11fcb6e74bdd0c7c4ee6b9ae8160ba8",
+      "sha256": "d5d17f1841c4eb49bb2701501ecdee62b8a6d9425cace8c8354c9e959667714b",
       "mode": 420
     },
     "tools/macos_window_catalog_probe.mm": {
@@ -2671,7 +2887,7 @@
       "mode": 420
     },
     "tools/update/update_catalog_tool.cpp": {
-      "sha256": "5a7426330b4b835bda66d6756d032606b227c5cbea1e3e3355eb8e0ca808ab5a",
+      "sha256": "19a72f683f8ba35ff69b59012a8e6781abc709e7dbb00ab6750010f6c3cb670a",
       "mode": 420
     },
     "tools/update/update_network_probe.cpp": {
@@ -2683,7 +2899,7 @@
       "mode": 420
     },
     "tools/windows_app.cpp": {
-      "sha256": "d05a5ee4a66da3b3285eb5feadb7e8322f9a89d21c41483545ba93e9291cc281",
+      "sha256": "671b12b502ee4c5bd0a992ef3304cae0085a7bbfe8e221d74b9de6369822bfc6",
       "mode": 420
     },
     "tools/windows_capture_probe.cpp": {

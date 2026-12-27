@@ -2,9 +2,16 @@
 #include "ui/qt/qt_overlay_host.hpp"
 #include "ui/qt/capture_error_message.hpp"
 #include "application/capture_interaction_session.hpp"
+#include "application/desktop_composite.hpp"
+#include "platform/qt/qt_session_diagnostics_port.hpp"
+#include "platform/windows/windows_overlay_input.hpp"
+#include "domain/annotation/annotation_allocation_checkpoint.hpp"
 #include "qt_test_input_platform_adapter.hpp"
 #include "test_support.hpp"
 #include <QApplication>
+#include <QComboBox>
+#include <QListView>
+#include <QTemporaryDir>
 #include <QLineEdit>
 #include <QToolButton>
 #include <QElapsedTimer>
@@ -951,6 +958,950 @@ void candidate_uses_native_presenter_and_commits_target_only_on_release() {
   HDRSHOT_CHECK(presenter->last->model.initial_highlight.revision > revision);
 }
 
+// Real editor widgets, a shared freeze and unbounded input from the
+// grabbing window. No dependence on the machine's current desktop topology.
+struct DesktopFixture {
+  enum class History { single, shifted, shifted_pair, corner, bridge };
+  hdrshot::test::TestInputPlatformAdapter input;
+  std::shared_ptr<OverlayInputRecovery> recovery=std::make_shared<OverlayInputRecovery>();
+  QtOverlayHost left{std::make_unique<Window>(),{7},{1,{}},input,recovery};
+  QtOverlayHost right{std::make_unique<Window>(),{8},{1,{}},input,recovery};
+  std::unique_ptr<QtOverlayHost> third;
+  std::shared_ptr<Presenter> views[3];
+  OverlayEditorWidget* editors[3]{};
+  std::shared_ptr<FrozenDesktop> frame=std::make_shared<FrozenDesktop>();
+  std::optional<ExportSnapshot> exported;
+  explicit DesktopFixture(bool windows=false,bool clean=false,History seed=History::single,
+                          ExportTaskExecutorPort* background=nullptr,
+                          std::shared_ptr<TextRasterizerPort> text={},QSize extent={500,300}) {
+    frame->frame_id={30};
+    frame->display_generation=9;
+    std::vector<QtOverlayHost*> hosts{&left,&right};
+    if (seed==History::bridge) {
+      third=std::make_unique<QtOverlayHost>(std::make_unique<Window>(),DisplayId{9},SelectionSnapshot{1,{}},input,recovery);
+      hosts.push_back(third.get());
+    }
+    for (std::size_t i=0;i<hosts.size();++i) {
+      CanonicalFrameSegment s;
+      s.display_id={std::uint64_t(7+i)};
+      s.point_pixel_scale=windows ? (i ? 1.25 : 1.5) : (i ? 2. : 1.);
+      const double left_edge=windows ? -extent.width()*s.point_pixel_scale : -double(extent.width());
+      s.desktop_frame_points={i ? 0. : left_edge,0,double(extent.width()),double(extent.height())};
+      s.desktop_origin_in_pixels=windows;
+      s.display_identity=i?"right":"left";
+      if (seed==History::bridge && i==1) s.desktop_frame_points.y=50;
+      if (i==2) {
+        s.desktop_frame_points.x=500;
+        s.display_identity="third";
+      }
+      s.size_px={int(extent.width()*s.point_pixel_scale),int(extent.height()*s.point_pixel_scale)};
+      if (clean || seed==History::shifted_pair) {
+        if (seed==History::shifted_pair)
+          s.encoding={ColorPrimaries::display_p3,TransferFunction::linear,AlphaMode::opaque,0};
+        else s.encoding.transfer=TransferFunction::linear;
+        s.pixel_format=PixelFormat::rgba32_float;
+        s.rgba_float.resize(std::size_t(s.size_px.width)*std::size_t(s.size_px.height)*4,1.f);
+      }
+      frame->canonical_segments.push_back(s);
+    }
+    auto layout=DesktopLayout::from(*frame);
+    HDRSHOT_CHECK(bool(layout));
+    auto prior=seed==History::single ? layout.value().select({-300,20},{-180,100})
+               : seed==History::bridge ? layout.value().select({-180,20},{650,180})
+                                       : layout.value().select({-200,15},{200,280});
+    HDRSHOT_CHECK(bool(prior));
+    auto record=SelectionHistoryRegion::capture(layout.value(),prior.value());
+    HDRSHOT_CHECK(bool(record));
+    SelectionHistory::Regions records{*record};
+    if (seed==History::shifted_pair) {
+      const auto other=layout.value().select({-300,20},{-180,100}).value();
+      records.push_back(SelectionHistoryRegion::capture(layout.value(),other).value());
+    }
+    if (seed==History::shifted || seed==History::shifted_pair)
+      frame->canonical_segments[1].desktop_frame_points.y=50;
+    if (seed==History::corner) frame->canonical_segments[1].desktop_frame_points.y=265;
+    auto history=std::make_shared<SelectionHistory>(std::move(records));
+    auto navigation=std::make_shared<SelectionHistoryNavigation>(history);
+    auto sequence=std::make_shared<std::atomic<std::uint64_t>>(2);
+    auto windows_snapshot=std::make_shared<const WindowSnapshot>(
+        WindowSnapshot{{1},{1},9,{{1,{7},{50,40,300,140},0}}});
+    for (std::size_t i=0;i<hosts.size();++i) {
+      auto& host=*hosts[i];
+      views[i]=std::make_shared<Presenter>();
+      host.resize(extent);
+      if (text) host.set_text_rasterizer(text, "fixture");
+      host.set_history_navigation(navigation);
+      if (background) {
+        host.set_background_clean_composition(*background,std::make_shared<CpuCleanComposition>());
+        host.set_annotation_preview_optimization(true);
+      } else if (clean) host.set_clean_composition(std::make_shared<CpuCleanComposition>());
+      host.set_export_requested([this](UiCommand,ExportSnapshot snap,auto,QWidget*){
+        exported=std::move(snap);
+        return false;
+      },{});
+      host.activate_capture({frame,{{1},{1},{30},9,1,0},windows_snapshot},views[i],sequence);
+      editors[i]=dynamic_cast<OverlayEditorWidget*>(host.findChild<QWidget*>("overlayEditor"));
+      HDRSHOT_CHECK(editors[i]);
+    }
+    HDRSHOT_CHECK(DesktopOverlaySession::attach(hosts));
+    QApplication::processEvents();
+  }
+
+  void key(int screen,int code,Qt::KeyboardModifiers mods=Qt::NoModifier) {
+    QKeyEvent e(QEvent::KeyPress,code,mods);
+    QApplication::sendEvent(editors[screen],&e);
+  }
+  void pointer(int screen,QEvent::Type type,QPointF at) {
+    QMouseEvent event(type,at,at,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                      type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(editors[screen],&event);
+  }
+  void drag(int screen,QPointF from,QPointF to) {
+    pointer(screen,QEvent::MouseButtonPress,from);
+    pointer(screen,QEvent::MouseMove,to);
+    pointer(screen,QEvent::MouseButtonRelease,to);
+  }
+};
+void desktop_attachment_is_atomic_and_diagnosed() {
+  for (bool overlap : {true,false}) {
+    QTemporaryDir directory;
+    HDRSHOT_CHECK(directory.isValid());
+    QtSessionDiagnosticsPort log(directory.path().toStdString());
+    HDRSHOT_CHECK(log.start("fixture","offscreen").has_value());
+    log.set_detailed_logging(!overlap);
+    test::TestInputPlatformAdapter input;
+    QtOverlayHost left{std::make_unique<Window>(),{7},{1,{}},input};
+    QtOverlayHost right{std::make_unique<Window>(),{8},{1,{}},input};
+    auto frame=std::make_shared<FrozenDesktop>();
+    frame->frame_id={11};
+    frame->display_generation=12;
+    const auto sequence=std::make_shared<std::atomic<std::uint64_t>>(2);
+    for (int i=0;i<2;++i) {
+      CanonicalFrameSegment s;
+      s.display_id={std::uint64_t(7+i)};
+      s.size_px={500,300};
+      s.point_pixel_scale=1;
+      s.desktop_frame_points={i==0 ? 0. : (overlap ? 499. : 500.),0,500,300};
+      s.display_identity="not_for_diagnostics";
+      frame->canonical_segments.push_back(s);
+    }
+    const PresentReceipt ready{{4},{1},{11},12,1,0};
+    auto windows=std::make_shared<WindowSnapshot>();
+    for (auto* host : {&left,&right}) {
+      host->resize(500,300);
+      host->activate_capture({frame,ready,windows},std::make_shared<Presenter>(),sequence);
+    }
+    HDRSHOT_CHECK(!DesktopOverlaySession::attach({&left,overlap ? &right : &left},&log,
+                                                  ready.session_id,ready.operation_id));
+    QFile file(QString::fromStdString(log.exact_path()));
+    HDRSHOT_CHECK(file.open(QIODevice::ReadOnly));
+    const auto lines=file.readAll();
+    HDRSHOT_CHECK(!lines.contains("not_for_diagnostics"));
+    if (overlap) {
+      HDRSHOT_CHECK(lines.contains("overlay.desktop_attach failure"));
+      HDRSHOT_CHECK(lines.contains("reason=ambiguous_display_overlap"));
+    } else {
+      HDRSHOT_CHECK(lines.contains("reason=display_host_mismatch"));
+      HDRSHOT_CHECK(lines.contains("overlay.desktop_fallback single_display"));
+    }
+    int locks=0;
+    std::optional<ExportSnapshot> exported;
+    left.set_selection_established([&](DisplayId id) {
+      HDRSHOT_CHECK(id==DisplayId{7});
+      ++locks;
+      right.set_interaction_locked(true);
+    });
+    left.set_export_requested([&](UiCommand,ExportSnapshot snap,auto,QWidget*) {
+      exported=std::move(snap);
+      return false;
+    },{});
+    auto* editor=left.findChild<QWidget*>("overlayEditor");
+    HDRSHOT_CHECK(editor);
+    QMouseEvent press(QEvent::MouseButtonPress,{80,60},{80,60},Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease,{590,240},{590,240},Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+    QApplication::sendEvent(editor,&press);
+    QApplication::sendEvent(editor,&release);
+    QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+    QApplication::sendEvent(editor,&enter);
+    HDRSHOT_CHECK(locks==1 && exported && !exported->selection_plan && !left.current_desktop_plan());
+    HDRSHOT_CHECK(exported->target_display_id==DisplayId{7});
+    HDRSHOT_CHECK(exported->selection.desktop_rect==(PixelRect{80,60,420,180}));
+  }
+}
+
+void cross_screen_history_and_export() {
+  DesktopFixture f;
+  f.pointer(0,QEvent::MouseButtonPress,{400,30});
+  f.pointer(0,QEvent::MouseMove,{600,230});
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(!f.left.current_desktop_plan());
+  HDRSHOT_CHECK(preview_selection_rect(f.views[0]->last->model)==(PixelRect{400,30,100,200}));
+  HDRSHOT_CHECK(preview_selection_rect(f.views[1]->last->model)==(PixelRect{0,60,200,400}));
+  f.pointer(0,QEvent::MouseButtonRelease,{600,230});
+  const auto plan=f.left.current_desktop_plan();
+  HDRSHOT_CHECK(plan && plan==f.right.current_desktop_plan());
+  HDRSHOT_CHECK(plan->size_px==(PixelSize{400,400}) && plan->pieces.size()==2);
+  HDRSHOT_CHECK(f.right.findChild<QToolButton*>("actionCopy")->isVisible());
+  HDRSHOT_CHECK(!f.left.findChild<QToolButton*>("actionCopy")->isVisible());
+  f.key(0,Qt::Key_1);
+  f.drag(1,{65,90},{-45,160});
+  const auto drawn=f.editors[1]->annotations();
+  HDRSHOT_CHECK(drawn.objects.size()==1);
+  HDRSHOT_CHECK(drawn.objects[0].bounds==(PixelRect{110,120,220,140}));
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(f.left.current_desktop_plan()->pieces.size()==1);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+  HDRSHOT_CHECK(f.editors[0]->annotations().undo_available);
+  f.key(0,Qt::Key_R,Qt::ShiftModifier);
+  HDRSHOT_CHECK(f.left.current_desktop_plan()->size_px==plan->size_px);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects==drawn.objects);
+  f.left.findChild<QToolButton*>("actionCopy")->click();
+  HDRSHOT_CHECK(f.exported && f.exported->selection_plan);
+  HDRSHOT_CHECK(f.exported->selection.desktop_rect==plan->canvas());
+  HDRSHOT_CHECK(f.exported->annotations.objects==drawn.objects);
+  HDRSHOT_CHECK(f.exported->annotation_render_plan->ordered_layers.size()==1);
+  HDRSHOT_CHECK(!f.exported->clean_content);
+}
+
+void desktop_release_without_move_and_edge_adjustment() {
+  DesktopFixture f;
+  f.pointer(1,QEvent::MouseButtonPress,{90,225});
+  f.pointer(1,QEvent::MouseButtonRelease,{-90,25});
+  auto plan=f.left.current_desktop_plan();
+  HDRSHOT_CHECK(plan && plan->size_px==(PixelSize{360,400}));
+  f.drag(0,{410,100},{390,100});
+  plan=f.right.current_desktop_plan();
+  HDRSHOT_CHECK(plan && plan->size_px==(PixelSize{400,400}));
+  HDRSHOT_CHECK(plan->bounds.x==-110);
+  HDRSHOT_CHECK(plan->pieces[0].source_px.width==110);
+  DesktopFixture g;
+  g.drag(1,{10,40},{490,210});
+  g.drag(1,{484,125},{499,125});
+  const auto clipped=g.right.current_desktop_plan();
+  HDRSHOT_CHECK(clipped && clipped->bounds==LogicalRect({10,40,490,170}));
+  HDRSHOT_CHECK(clipped->size_px==(PixelSize{980,340}));
+  DesktopFixture h;
+  h.drag(0,{300,40},{450,210});
+  h.drag(0,{450,125},{550,125});
+  const auto grown=h.left.current_desktop_plan();
+  HDRSHOT_CHECK(grown && grown->pieces.size()==2 && grown->size_px==(PixelSize{500,340}));
+  HDRSHOT_CHECK(grown->find({8})->source_px==(PixelRect{0,80,100,340}));
+}
+
+void desktop_resize_offset_history() {
+  DesktopFixture f(false,false,DesktopFixture::History::shifted);
+  f.key(0,Qt::Key_R);
+  const auto check_mask=[&](int left_width) {
+    const auto plan=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(plan && plan->pieces.size()==2);
+    HDRSHOT_CHECK(plan->size_px==(PixelSize{2*left_width+400,630}));
+    HDRSHOT_CHECK(plan->find({7})->source_px==(PixelRect{500-left_width,15,left_width,265}));
+    HDRSHOT_CHECK(plan->find({8})->source_px==(PixelRect{0,30,400,530}));
+    HDRSHOT_CHECK(plan->find({7})->destination_px==(PixelRect{0,0,2*left_width,530}));
+    HDRSHOT_CHECK(plan->find({8})->destination_px==(PixelRect{2*left_width,100,400,530}));
+  };
+  check_mask(200);
+  f.pointer(0,QEvent::MouseButtonPress,{300,100});
+  f.pointer(0,QEvent::MouseButtonRelease,{301,100});
+  check_mask(199);
+  f.pointer(0,QEvent::MouseButtonPress,{301,100});
+  f.pointer(0,QEvent::MouseMove,{325,100});
+  check_mask(175);
+  f.pointer(0,QEvent::MouseButtonRelease,{301,100});
+  check_mask(199);
+  f.drag(0,{301,100},{291,100});
+  check_mask(209);
+  f.left.findChild<QToolButton*>("actionCopy")->click();
+  HDRSHOT_CHECK(f.exported && f.exported->selection_plan);
+  HDRSHOT_CHECK(f.exported->selection_plan->pieces==f.left.current_desktop_plan()->pieces);
+}
+
+void desktop_history_top_edge_across_gestures(bool revisit) {
+  for (bool windows : {true,false}) {
+    DesktopFixture f(windows,false,revisit ? DesktopFixture::History::shifted_pair
+                                           : DesktopFixture::History::shifted);
+    const double dpr=windows ? 1.5 : 1.;
+    const auto left=[&](double x,double y){return QPointF{500+x/dpr,y/dpr};};
+    f.drag(0,left(-150,90),left(150,240));
+    const auto manual=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(manual && manual->pieces.size()==2);
+    f.key(0,Qt::Key_R);
+    const auto original=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(original && original->bounds==(LogicalRect{-200,15,400,315}));
+    const int right_scale=windows ? 1 : 2;
+    const PixelRect right_source{0,15*right_scale,200*right_scale,265*right_scale};
+    HDRSHOT_CHECK(original->find({8}) && original->find({8})->source_px==right_source);
+    // Stop exactly on the masked edge, or move past it before changing history.
+    const double top=revisit ? 90. : 65.;
+    f.drag(0,left(-90,15),left(-90,top));
+    const auto narrowed=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(narrowed && narrowed->bounds==(LogicalRect{-200,top,400,330-top}));
+    HDRSHOT_CHECK(narrowed->find({8}) && narrowed->find({8})->bounds.y==top);
+    if (revisit) {
+      f.key(1,Qt::Key_R);
+      HDRSHOT_CHECK(f.left.current_desktop_plan()->pieces.size()==1);
+      f.key(0,Qt::Key_R,Qt::ShiftModifier);
+      const auto back=f.left.current_desktop_plan();
+      HDRSHOT_CHECK(back && back->revision>narrowed->revision && back->bounds==narrowed->bounds);
+      HDRSHOT_CHECK(back->pieces==narrowed->pieces);
+    }
+    // A second press must not make the excluded top strip on the right exportable.
+    f.drag(0,left(-90,top),left(-90,15));
+    const auto expanded=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(expanded && expanded->bounds==original->bounds);
+    f.key(0,Qt::Key_Return);
+    HDRSHOT_CHECK(f.exported && f.exported->selection_plan && f.exported->selection_plan->find({8}));
+    HDRSHOT_CHECK(f.exported->selection_plan->find({8})->source_px==right_source);
+    HDRSHOT_CHECK(f.exported->selection_plan->pieces==original->pieces);
+    HDRSHOT_CHECK(expanded->pieces==original->pieces);
+    HDRSHOT_CHECK(preview_selection_rect(f.views[1]->last->model)==right_source);
+    if (revisit) {
+      // Both displays contain white. At desktop y=64 the right side must
+      // still be background, and at y=65 it must start sampling the source.
+      const auto composite=DesktopComposite::open(*f.exported);
+      HDRSHOT_CHECK(composite.has_value());
+      const auto band=composite.value().band(50*right_scale-1);
+      HDRSHOT_CHECK(band && band.value().size_px.height>=2);
+      const auto& pixels=band.value().rgba_float;
+      const auto stride=std::size_t(band.value().size_px.width)*4;
+      const auto seam=std::size_t(200*right_scale)*4;
+      HDRSHOT_CHECK(pixels[seam-4]==1.F && pixels[seam]==0.F && pixels[seam+stride]==1.F);
+    }
+    f.key(0,Qt::Key_R,Qt::ShiftModifier);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()->pieces==manual->pieces);
+    f.drag(0,left(-90,90),left(-90,15));
+    const auto fresh=DesktopLayout::from(*f.frame).value().select({-150,15},{150,240}).value();
+    HDRSHOT_CHECK(f.left.current_desktop_plan()->pieces==fresh.pieces);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()->find({8})->source_px.y==0);
+  }
+}
+
+void desktop_history_restores_removed_piece() {
+  DesktopFixture f(false,false,DesktopFixture::History::shifted);
+  f.key(0,Qt::Key_R);
+  const auto original=f.left.current_desktop_plan();
+  HDRSHOT_CHECK(original && original->pieces.size()==2);
+  f.drag(0,{300,150},{530,150});
+  const auto right=f.right.current_desktop_plan();
+  HDRSHOT_CHECK(right && right->pieces.size()==1 && right->bounds.x==30 && right->find({8}));
+  f.drag(1,{30,100},{-200,100});
+  HDRSHOT_CHECK(f.left.current_desktop_plan()->pieces==original->pieces);
+  f.drag(0,{300,150},{280,150});
+  const auto extended=f.left.current_desktop_plan();
+  HDRSHOT_CHECK(extended && extended->find({7}) && extended->find({8}));
+  HDRSHOT_CHECK(extended->find({7})->source_px==(PixelRect{280,15,220,265}));
+  HDRSHOT_CHECK(extended->find({8})->source_px==original->find({8})->source_px);
+}
+
+void restored_mask_does_not_accept_invisible_strokes() {
+  for (bool windows : {false,true}) for (auto tool : {Qt::Key_3,Qt::Key_6}) {
+    DesktopFixture f(windows,true,DesktopFixture::History::shifted);
+    f.drag(0,{140,4},{710,294});
+    f.key(1,Qt::Key_R);
+    f.key(1,tool);
+    QApplication::processEvents();
+    const auto plan=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(plan && plan->find({8}) && plan->find({8})->source_px.y>8);
+    f.drag(1,{70,3},{120,6});
+    QApplication::processEvents();
+    HDRSHOT_CHECK(f.editors[1]->annotations().objects.empty());
+    HDRSHOT_CHECK(!f.editors[1]->annotations().undo_available);
+    f.key(1,Qt::Key_R,Qt::ShiftModifier);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()!=plan);
+    HDRSHOT_CHECK(f.editors[1]->annotations().objects.empty());
+    f.key(1,Qt::Key_R);
+    f.key(1,tool);
+    f.drag(1,{70,40},{120,43});
+    HDRSHOT_CHECK(f.editors[1]->annotations().objects.size()==1);
+    HDRSHOT_CHECK(f.editors[1]->annotations().undo_available);
+  }
+}
+void ungrab_on_host_cancels_the_active_editor() {
+  for (bool cross : {false,true}) for (auto tool : {Qt::Key_1,Qt::Key_6})
+  for (bool late : {false,true}) {
+    DesktopFixture f(true);
+    f.drag(0,{150,20},cross ? QPointF{780,240} : QPointF{480,240});
+    f.key(0,tool);
+    f.pointer(0,QEvent::MouseButtonPress,{220,70});
+    f.pointer(0,QEvent::MouseMove,{410,170});
+    QApplication::processEvents();
+    const auto original=f.left.current_desktop_plan();
+    QEvent event(QEvent::UngrabMouse);
+    QApplication::sendEvent(&f.left,&event);
+    if (late) f.pointer(0,QEvent::MouseButtonRelease,{410,170});
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+    f.key(1,Qt::Key_R);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()!=original);
+  }
+}
+void desktop_disconnected_history_keeps_current_selection() {
+  DesktopFixture f(false,false,DesktopFixture::History::corner);
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(!f.left.current_desktop_plan());
+  f.drag(0,{200,20},{400,240});
+  f.key(0,Qt::Key_1);
+  f.drag(0,{230,80},{320,150});
+  const auto original=f.left.current_desktop_plan();
+  const auto drawn=f.editors[0]->annotations();
+  HDRSHOT_CHECK(original && drawn.objects.size()==1);
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(f.left.current_desktop_plan()==original);
+  f.key(0,Qt::Key_R,Qt::ShiftModifier);
+  HDRSHOT_CHECK(f.left.current_desktop_plan()==original && f.editors[0]->annotations().objects==drawn.objects);
+}
+
+void desktop_resize_restores_hidden_annotations() {
+  DesktopFixture f(false,false,DesktopFixture::History::shifted);
+  f.drag(0,{45,5},{490,299});
+  f.key(0,Qt::Key_1);
+  f.drag(0,{128,75},{212,155});   // Revealed by expanding left.
+  f.drag(0,{371,245},{424,291});  // Crosses the masked strip below the left piece.
+  f.key(0,Qt::Key_A);
+  const auto drawn=f.editors[0]->annotations();
+  HDRSHOT_CHECK(drawn.objects.size()==2);
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+  f.pointer(0,QEvent::MouseButtonPress,{300,105});
+  f.pointer(0,QEvent::MouseMove,{100,105});
+  const auto& visible=f.editors[0]->annotations().objects;
+  HDRSHOT_CHECK(visible.size()==1 && visible[0].id==drawn.objects[0].id);
+  f.pointer(0,QEvent::MouseButtonRelease,{300,105});
+  HDRSHOT_CHECK(f.left.current_desktop_plan()->bounds.x==-200);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+  f.drag(0,{300,105},{301,105});
+  HDRSHOT_CHECK(f.left.current_desktop_plan()->bounds.x==-199);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+  f.key(0,Qt::Key_Return);
+  HDRSHOT_CHECK(f.exported && f.exported->annotations.objects.empty());
+  HDRSHOT_CHECK(f.exported->annotation_render_plan->ordered_layers.empty());
+  f.key(0,Qt::Key_R,Qt::ShiftModifier);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects==drawn.objects);
+}
+
+void desktop_resize_distinguishes_history_from_manual() {
+  DesktopFixture f(false,false,DesktopFixture::History::bridge);
+  f.drag(0,{320,20},{1150,180});
+  const auto manual=f.left.current_desktop_plan();
+  HDRSHOT_CHECK(manual && manual->pieces.size()==3);
+  f.key(0,Qt::Key_R);
+  f.key(0,Qt::Key_R);
+  f.key(0,Qt::Key_R,Qt::ShiftModifier);  // Back to a historical selection.
+  const auto restored=f.left.current_desktop_plan();
+  HDRSHOT_CHECK(restored && restored->pieces==manual->pieces && restored->revision>manual->revision);
+  f.drag(0,{370,180},{370,45});
+  // Taking focus on the other display can republish an identical plan.
+  HDRSHOT_CHECK(*f.left.current_desktop_plan()==*restored);
+  f.key(0,Qt::Key_R,Qt::ShiftModifier);  // Back to the original manual selection.
+  f.drag(0,{370,180},{370,45});
+  const auto adjusted=f.left.current_desktop_plan();
+  const auto fresh=DesktopLayout::from(*f.frame).value().select({-180,20},{650,45}).value();
+  HDRSHOT_CHECK(adjusted && adjusted->pieces.size()==2 && adjusted->pieces==fresh.pieces);
+}
+
+void desktop_rotation_band_outside_selection() {
+  for (bool spanning : {false,true}) {
+    DesktopFixture f;
+    if (spanning) f.drag(0,{400,10},{920,282});
+    else f.drag(1,{50,10},{420,282});
+    f.key(1,Qt::Key_1);
+    f.drag(1,{160,80},{400,150});
+    f.key(1,Qt::Key_A);
+    auto* editor=f.editors[1];
+    HDRSHOT_CHECK(editor->annotations().objects.size()==1);
+    f.pointer(1,QEvent::MouseMove,{475,115});
+    HDRSHOT_CHECK(editor->cursor().shape()!=Qt::BitmapCursor);
+    f.pointer(1,QEvent::MouseMove,{430,115});
+    HDRSHOT_CHECK(editor->cursor().shape()==Qt::BitmapCursor);
+    f.drag(1,{430,115},{410,135});
+    const auto angle=editor->annotations().objects.front().transform.rotation_radians;
+    HDRSHOT_CHECK(angle>0.15 && angle<0.16);
+  }
+}
+
+void desktop_passive_annotation_handles() {
+  const auto handle_drawn=[](QWidget* editor,QPoint point) {
+    QImage image(editor->size(),QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    editor->render(&image,QPoint(),QRegion(),QWidget::DrawWindowBackground);
+    int light=0;
+    for (int y=point.y()-4;y<=point.y()+4;++y) for (int x=point.x()-4;x<=point.x()+4;++x) {
+      const auto p=image.pixelColor(x,y);
+      if (p.alpha()>220 && p.red()>220 && p.green()>225 && p.blue()>230) ++light;
+    }
+    return light>6;
+  };
+  for (bool windows : {false,true}) {
+    DesktopFixture f(windows);
+    f.drag(0,{200,20},{750,220});
+    f.key(1,Qt::Key_4);
+    const QPoint start{120,120}, end=windows ? QPoint{-120,120} : QPoint{-100,100};
+    const QPoint on_left{400,100};
+    f.drag(1,start,end);
+    f.key(1,Qt::Key_A);
+    const auto& drawn=f.editors[1]->annotations();
+    HDRSHOT_CHECK(drawn.objects.size()==1 && drawn.selected_object_id==drawn.objects[0].id);
+    const auto id=drawn.objects[0].id;
+    const auto original=drawn.objects[0];
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+    HDRSHOT_CHECK(handle_drawn(f.editors[1],start));
+    HDRSHOT_CHECK(handle_drawn(f.editors[0],on_left));
+    HDRSHOT_CHECK(!f.left.findChild<QToolButton*>("deleteSelectedAnnotation")->isVisible());
+    f.pointer(0,QEvent::MouseMove,on_left);
+    HDRSHOT_CHECK(f.editors[0]->cursor().shape()==Qt::CrossCursor);
+    // A pending transform must update the far end before the mouse is up.
+    f.pointer(1,QEvent::MouseButtonPress,start);
+    f.pointer(1,QEvent::MouseMove,{-48,180});
+    HDRSHOT_CHECK(handle_drawn(f.editors[0],windows ? QPoint{460,150} : QPoint{452,180}));
+    f.pointer(1,QEvent::MouseMove,{170,180});
+    HDRSHOT_CHECK(handle_drawn(f.editors[0],on_left));
+    HDRSHOT_CHECK(!handle_drawn(f.editors[0],windows ? QPoint{460,150} : QPoint{452,180}));
+    f.pointer(1,QEvent::MouseButtonRelease,{170,180});
+    f.drag(0,on_left,{360,140});
+    const auto& edited=f.editors[0]->annotations();
+    HDRSHOT_CHECK(edited.objects.size()==1 && edited.objects[0].id==id);
+    HDRSHOT_CHECK(edited.objects[0].arrow_geometry->end!=original.arrow_geometry->end);
+    HDRSHOT_CHECK(f.editors[1]->annotations().objects.empty());
+    HDRSHOT_CHECK(handle_drawn(f.editors[1],{170,180}));
+    HDRSHOT_CHECK(!f.right.findChild<QToolButton*>("actionCopy")->isVisible());
+    f.key(1,Qt::Key_R);
+    HDRSHOT_CHECK(!handle_drawn(f.editors[1],{170,180}));
+    f.key(1,Qt::Key_R,Qt::ShiftModifier);
+    HDRSHOT_CHECK(handle_drawn(f.editors[1],{170,180}));
+    f.key(0,Qt::Key_Return);
+    HDRSHOT_CHECK(f.exported && f.exported->annotations.objects.size()==1 &&
+                  f.exported->annotations.objects[0].id==id);
+  }
+}
+
+void desktop_passive_rotation_and_occlusion() {
+  DesktopFixture f;
+  f.drag(0,{185,10},{840,262});
+  f.key(1,Qt::Key_1);
+  f.drag(1,{130,80},{-130,180});
+  f.drag(1,{-180,105},{-142,155});
+  f.key(1,Qt::Key_A);
+  f.drag(1,{90,110},{90,110});
+  HDRSHOT_CHECK(f.editors[1]->annotations().selected_object_id==ObjectId{1});
+  f.pointer(0,QEvent::MouseMove,{366,130});
+  HDRSHOT_CHECK(f.editors[0]->cursor().shape()==Qt::SizeHorCursor);
+  f.pointer(0,QEvent::MouseMove,{346,95});
+  HDRSHOT_CHECK(f.editors[0]->cursor().shape()==Qt::BitmapCursor);
+  f.pointer(0,QEvent::MouseMove,{346,130});
+  HDRSHOT_CHECK(f.editors[0]->cursor().shape()!=Qt::BitmapCursor);
+  f.drag(0,{346,130},{346,130});
+  HDRSHOT_CHECK(f.editors[0]->annotations().selected_object_id==ObjectId{2});
+}
+
+void desktop_brush_reuse_and_hidden_undo() {
+  DesktopFixture f;
+  f.drag(1,{10,20},{210,220});
+  f.key(1,Qt::Key_6);
+  f.drag(1,{30,60},{130,100});
+  HDRSHOT_CHECK(f.editors[1]->annotations().objects.size()==1);
+  f.key(1,Qt::Key_R);
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty());
+  f.left.findChild<QToolButton*>("actionUndo")->click();
+  f.key(0,Qt::Key_R,Qt::ShiftModifier);
+  HDRSHOT_CHECK(f.editors[1]->annotations().objects.empty());
+  f.right.findChild<QToolButton*>("actionRedo")->click();
+  HDRSHOT_CHECK(f.editors[1]->annotations().objects.size()==1);
+  // A fresh stroke reaching the right edge is clipped, not hidden.
+  f.key(1,Qt::Key_6);
+  f.drag(1,{140,100},{240,165});
+  HDRSHOT_CHECK(f.editors[1]->annotations().objects.size()==2);
+}
+void desktop_native_linear_preview_and_masked_double_click() {
+  DesktopFixture f(false,true);
+  f.drag(0,{400,30},{600,230});
+  f.key(1,Qt::Key_6);
+  QMouseEvent outside(QEvent::MouseMove,{350,220},{350,220},Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+  QApplication::sendEvent(f.editors[1],&outside);
+  HDRSHOT_CHECK(f.editors[1]->cursor().shape()==Qt::ArrowCursor);
+  f.drag(1,{60,100},{-80,100});
+  HDRSHOT_CHECK(f.editors[1]->annotations().objects.size()==1);
+  for (int i=0;i<2;++i) {
+    const auto& preview=f.views[i]->last->model;
+    HDRSHOT_CHECK(preview.clean_content && preview.clean_content->display_id==DisplayId{std::uint64_t(7+i)});
+    HDRSHOT_CHECK(!preview.clean_content->owned.empty());
+    HDRSHOT_CHECK(preview.overlay_style.selection_border_width_px==0);
+  }
+  f.key(1,Qt::Key_A);
+  f.pointer(1,QEvent::MouseButtonDblClick,{300,260});
+  HDRSHOT_CHECK(!f.exported);
+  f.pointer(1,QEvent::MouseButtonDblClick,{30,80});
+  HDRSHOT_CHECK(f.exported && f.exported->selection_plan && !f.exported->clean_content);
+}
+void desktop_shortcuts_during_pointer_gestures() {
+  for (const int screen : {0,1}) {
+    DesktopFixture f(true);
+    f.drag(0,{200,10},{430,200});
+    auto original=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(original && original->bounds.x==-450.);
+    // Either blank space inside the selection or an unrelated monitor.
+    f.pointer(screen,QEvent::MouseButtonPress,{285,85});
+    f.pointer(screen,QEvent::MouseMove,{295,95});
+    f.key(1-screen,Qt::Key_R);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()==original);
+    f.pointer(screen,QEvent::MouseButtonRelease,{295,95});
+    f.key(screen,Qt::Key_R);
+    auto recalled=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(recalled && recalled->bounds.x==-300.);
+    f.pointer(screen,QEvent::MouseButtonPress,{285,85});
+    f.key(screen,Qt::Key_R,Qt::ShiftModifier);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()==recalled);
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(f.editors[screen],&ungrab);
+    f.key(1-screen,Qt::Key_R,Qt::ShiftModifier);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()->bounds==original->bounds);
+  }
+}
+
+void desktop_toolbar_holds_current_selection() {
+  enum class End { release, lost_button, lost_editor, deactivate };
+  for (auto end : {End::release,End::lost_button,End::lost_editor,End::deactivate}) {
+    DesktopFixture f(true,false,DesktopFixture::History::single,nullptr,{},{1280,720});
+    f.left.activateWindow();
+    f.left.setFocus();
+    QApplication::processEvents();
+    f.drag(0,{980,10},{1210,100./1.5});
+    const auto original=f.left.current_desktop_plan();
+    HDRSHOT_CHECK(original && original->pieces.front().source_px.x==1470);
+    auto* copy=f.left.findChild<QToolButton*>("actionCopy");
+    auto* rectangle=f.left.findChild<QToolButton*>("toolRectangle");
+    HDRSHOT_CHECK(copy && copy->isVisible() && rectangle && !rectangle->isChecked());
+    copy->setFocus(Qt::MouseFocusReason);
+    const auto point=copy->mapToGlobal(copy->rect().center());
+    HDRSHOT_CHECK(f.left.childAt(f.left.mapFromGlobal(point))==copy);
+    auto pointer=[&](QEvent::Type type) {
+      QMouseEvent mouse(type,copy->mapFromGlobal(point),f.left.mapFromGlobal(point),point,
+                        type==QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                        type==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                        Qt::NoModifier);
+      QApplication::sendEvent(copy,&mouse);
+    };
+    pointer(QEvent::MouseButtonPress);
+    HDRSHOT_CHECK(copy->isDown());
+    QKeyEvent history(QEvent::KeyPress,Qt::Key_R,Qt::NoModifier);
+    QApplication::sendEvent(copy,&history);
+    f.key(1,Qt::Key_1);
+    QApplication::processEvents();
+    HDRSHOT_CHECK(f.left.current_desktop_plan()==original && !rectangle->isChecked());
+    if (end==End::deactivate) {
+      QEvent interrupted(QEvent::ApplicationDeactivate);
+      QApplication::sendEvent(qApp,&interrupted);
+      HDRSHOT_CHECK(!copy->isDown() && f.recovery->pending());
+      f.key(1,Qt::Key_R);
+      pointer(QEvent::MouseButtonRelease);
+      HDRSHOT_CHECK(!f.exported && f.left.current_desktop_plan()==original);
+      f.pointer(1,QEvent::MouseButtonPress,{80,80});
+      f.pointer(1,QEvent::MouseButtonRelease,{80,80});
+      HDRSHOT_CHECK(!f.recovery->pending() && !f.recovery->swallowing());
+    } else if (end!=End::release) {
+      QEvent ungrab(QEvent::UngrabMouse);
+      if (end==End::lost_button) QApplication::sendEvent(copy,&ungrab);
+      else QApplication::sendEvent(f.editors[0],&ungrab);
+      HDRSHOT_CHECK(!copy->isDown() && !f.exported);
+    } else {
+      pointer(QEvent::MouseButtonRelease);
+      HDRSHOT_CHECK(f.exported && f.exported->selection.desktop_rect==original->pieces.front().source_px);
+    }
+    f.key(1,Qt::Key_R);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()->bounds.x==-300.);
+    if (end==End::lost_button || end==End::lost_editor) {
+      // Some platforms still deliver the tail of the cancelled gesture.
+      pointer(QEvent::MouseMove);
+      pointer(QEvent::MouseButtonRelease);
+      HDRSHOT_CHECK(!f.exported && !copy->isDown());
+    }
+    f.key(0,Qt::Key_R,Qt::ShiftModifier);
+    HDRSHOT_CHECK(f.left.current_desktop_plan()->bounds==original->bounds);
+  }
+}
+
+void desktop_popup_release_does_not_block_history() {
+  DesktopFixture f(true,false,DesktopFixture::History::single,nullptr,{},{1280,720});
+  f.left.activateWindow();
+  f.editors[0]->setFocus();
+  QApplication::processEvents();
+  f.drag(0,{980,10},{1210,100./1.5});
+  f.key(0,Qt::Key_1);
+  auto* sizes=f.left.findChild<QComboBox*>();
+  HDRSHOT_CHECK(sizes && sizes->isVisible() && sizes->count()>1);
+  const auto dispatch=[](QWidget* target,QEvent::Type type,QPoint local) {
+    QMouseEvent mouse(type,local,target->mapTo(target->window(),local),target->mapToGlobal(local),
+                      Qt::LeftButton,type==QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                      Qt::NoModifier);
+    QApplication::sendEvent(target,&mouse);
+  };
+  sizes->setFocus();
+  dispatch(sizes,QEvent::MouseButtonPress,sizes->rect().center());
+  QApplication::processEvents();
+  auto* popup=QApplication::activePopupWidget();
+  HDRSHOT_CHECK(popup && popup->objectName()=="annotationSizePopup");
+  auto* list=popup->findChild<QListView*>();
+  HDRSHOT_CHECK(list);
+  // The top-level popup takes the opening release from the combo box.
+  const int row=(sizes->currentIndex()+1)%sizes->count();
+  const auto point=list->visualRect(list->model()->index(row,0)).center();
+  dispatch(list->viewport(),QEvent::MouseButtonRelease,point);
+  dispatch(list->viewport(),QEvent::MouseButtonPress,point);
+  dispatch(list->viewport(),QEvent::MouseButtonRelease,point);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(sizes->currentIndex()==row && !QApplication::activePopupWidget());
+  f.left.activateWindow();
+  f.editors[0]->setFocus();
+  QApplication::processEvents();
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(f.left.current_desktop_plan()->bounds.x==-300.);
+}
+
+void desktop_completion_from_host_focus() {
+  for (const bool save : {false,true}) {
+    DesktopFixture f(true);
+    f.right.activateWindow();
+    f.right.setFocus();
+    QApplication::processEvents();
+    HDRSHOT_CHECK(QApplication::focusWidget()==&f.right);
+    int attempts=0;
+    f.left.set_export_requested([&](UiCommand command,ExportSnapshot snapshot,auto,QWidget*){
+      ++attempts;
+      HDRSHOT_CHECK(command==(save ? UiCommand::save_default : UiCommand::copy_and_close));
+      f.exported=std::move(snapshot);
+      return false;
+    },{});
+    QKeyEvent history(QEvent::KeyPress,Qt::Key_R,Qt::NoModifier);
+    QApplication::sendEvent(&f.right,&history);
+    HDRSHOT_CHECK(f.left.current_desktop_plan() && !f.exported);
+    QKeyEvent unmapped(QEvent::KeyPress,Qt::Key_P,Qt::NoModifier);
+    QApplication::sendEvent(&f.right,&unmapped);
+    HDRSHOT_CHECK(!f.exported && !unmapped.isAccepted());
+    QKeyEvent complete(QEvent::KeyPress,save ? Qt::Key_S : Qt::Key_Return,
+                       save ? Qt::ControlModifier : Qt::NoModifier);
+    QApplication::sendEvent(&f.right,&complete);
+    HDRSHOT_CHECK(f.exported && attempts==1);
+    HDRSHOT_CHECK(f.exported->target_display_id==DisplayId{7});
+  }
+}
+
+void windows_seam_at_manual_threshold() {
+  // The straight line is split 1/8 + 7/8 by the seam. In doubles,
+  // 10 * (.125 / 1.25 + .875 / 1.25) may be 7.999999999999999.
+  for (bool reverse : {false,true}) for (bool candidate : {false,true})
+  for (double dy : {5., 5.99999, 6., 7.}) {
+    test::TestInputPlatformAdapter input;
+    QtOverlayHost left{std::make_unique<Window>(),{7},{1,{}},input};
+    QtOverlayHost right{std::make_unique<Window>(),{8},{1,{}},input};
+    auto frame=std::make_shared<FrozenDesktop>();
+    frame->frame_id={30};
+    frame->display_generation=9;
+    for (int i : {0,1}) {
+      CanonicalFrameSegment s;
+      s.display_id={std::uint64_t(7+i)};
+      s.desktop_origin_in_pixels=true;
+      s.point_pixel_scale=1.25;
+      s.desktop_frame_points={i ? 0. : -625.,0.,500.,300.};
+      s.size_px={625,375};
+      frame->canonical_segments.push_back(s);
+    }
+    const auto sequence=std::make_shared<std::atomic<std::uint64_t>>(2);
+    const auto windows=std::make_shared<const WindowSnapshot>(WindowSnapshot{
+        {1},{1},9,{{1,{7},{325,40,300,210},0},{2,{8},{0,40,300,210},1}}});
+    for (auto *h : {&left,&right}) {
+      h->resize(500,300);
+      h->activate_capture({frame,{{1},{1},{30},9,1,0},candidate ? windows : nullptr},
+                          std::make_shared<Presenter>(),sequence);
+    }
+    HDRSHOT_CHECK(DesktopOverlaySession::attach({&left,&right}));
+    auto *source=(reverse ? right : left).findChild<QWidget*>("overlayEditor");
+    auto mouse=[&](QEvent::Type type,QPointF point) {
+      const auto dip=point/1.25;
+      QMouseEvent event(type,dip,dip,Qt::LeftButton,
+          type==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,Qt::NoModifier);
+      QApplication::sendEvent(source,&event);
+    };
+    QPointF start{reverse ? -1. : 624.,125.};
+    QPointF finish=start+QPointF{8.,dy};
+    if (reverse) std::swap(start,finish);
+    mouse(QEvent::MouseButtonPress,start);
+    mouse(QEvent::MouseButtonRelease,finish);
+    const auto plan=left.current_desktop_plan();
+    if (dy>=6.) {
+      HDRSHOT_CHECK(plan && plan->pieces.size()==2);
+      HDRSHOT_CHECK(plan->size_px==(PixelSize{8,int(dy)}));
+    } else if (candidate) {
+      HDRSHOT_CHECK(plan && plan->size_px==(PixelSize{300,210}));
+    } else HDRSHOT_CHECK(!plan);
+  }
+}
+
+void windows_toolbar_last_pixel_does_not_draw() {
+  for (double scale : {1.,1.25,1.5,1.75,2.}) {
+    test::TestInputPlatformAdapter input;
+    QtOverlayHost host{std::make_unique<Window>(),{7},{1,{}},input};
+    auto frame=std::make_shared<FrozenDesktop>();
+    frame->frame_id={30};
+    frame->display_generation=9;
+    CanonicalFrameSegment segment;
+    segment.display_id={7};
+    segment.desktop_origin_in_pixels=true;
+    segment.point_pixel_scale=scale;
+    segment.desktop_frame_points={-1280.*scale,0.,1280.,720.};
+    segment.size_px={int(1280*scale),int(720*scale)};
+    frame->canonical_segments.push_back(segment);
+    int copies=0;
+    host.set_export_requested([&](UiCommand command,ExportSnapshot,auto,QWidget*) {
+      if (command==UiCommand::copy_and_close) ++copies;
+      return false;
+    },{});
+    host.resize(1280,720);
+    host.activate_capture({frame,{{1},{1},{30},9,1,0},{}},std::make_shared<Presenter>(),
+                          std::make_shared<std::atomic<std::uint64_t>>(2));
+    HDRSHOT_CHECK(DesktopOverlaySession::attach({&host}));
+    QApplication::processEvents();
+    auto *editor=dynamic_cast<OverlayEditorWidget*>(host.findChild<QWidget*>("overlayEditor"));
+    HDRSHOT_CHECK(editor);
+    auto send=[&](QWidget *target,QEvent::Type type,QPointF point) {
+      const auto local=windows_overlay_target_position(host,*target,point,true);
+      QMouseEvent event(type,local,point,host.mapToGlobal(point),Qt::LeftButton,
+          type==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,Qt::NoModifier);
+      QApplication::sendEvent(target,&event);
+    };
+    send(editor,QEvent::MouseButtonPress,{4,4});
+    send(editor,QEvent::MouseButtonRelease,{1276,716});
+    QKeyEvent key(QEvent::KeyPress,Qt::Key_6,Qt::NoModifier);
+    QApplication::sendEvent(editor,&key);
+    QApplication::processEvents();
+    for (const auto *name : {"editorToolbar","propertyBar"}) {
+      auto *bar=host.findChild<QWidget*>(name);
+      HDRSHOT_CHECK(bar && bar->isVisible());
+      const auto margin=bar->mapTo(&host,QPointF{1.,1.});
+      send(bar,QEvent::MouseButtonPress,margin);
+      send(bar,QEvent::MouseButtonRelease,margin);
+      HDRSHOT_CHECK(editor->annotations().objects.empty());
+    }
+    auto *button=host.findChild<QToolButton*>("actionCopy");
+    HDRSHOT_CHECK(button && button->isVisible());
+    const QRect r(button->mapTo(&host,QPoint{}),button->size());
+    const QPointF point{(qCeil((r.right()+1.)*scale)-1)/scale,
+                        (qCeil((r.bottom()+1.)*scale)-1)/scale};
+    auto *target=windows_overlay_input_target(host,nullptr,point,true);
+    HDRSHOT_CHECK(target==button);
+    target->setFocus(Qt::MouseFocusReason);
+    send(target,QEvent::MouseButtonPress,point);
+    HDRSHOT_CHECK(button->isDown());
+    send(target,QEvent::MouseButtonRelease,point);
+    HDRSHOT_CHECK(copies==1 && editor->annotations().objects.empty());
+  }
+}
+
+void windows_offset_seam_uses_exact_release_display() {
+  // At 175%, 460 / DPR * DPR is just below 460. With a -560 px
+  // origin that would wrongly put the cursor outside the second display.
+  for (bool stacked : {false,true}) for (bool at_edge : {false,true}) {
+    test::TestInputPlatformAdapter input;
+    QtOverlayHost first{std::make_unique<Window>(),{7},{1,{}},input};
+    QtOverlayHost second{std::make_unique<Window>(),{8},{1,{}},input};
+    auto frame=std::make_shared<FrozenDesktop>();
+    frame->frame_id={30};
+    frame->display_generation=9;
+    const auto transpose=[&](double x,double y) { return stacked ? QPointF{x,y} : QPointF{y,x}; };
+    const auto add=[&](DisplayId id,double dpr,QPointF origin,QPoint extent) {
+      CanonicalFrameSegment s;
+      s.display_id=id;
+      s.desktop_origin_in_pixels=true;
+      s.size_px={extent.x(),extent.y()};
+      s.point_pixel_scale=dpr;
+      s.desktop_frame_points={origin.x(),origin.y(),extent.x()/dpr,extent.y()/dpr};
+      frame->canonical_segments.push_back(s);
+    };
+    add({7},1.75,transpose(-560,-315),transpose(560,315).toPoint());
+    add({8},1.25,transpose(-100,0),transpose(320,180).toPoint());
+    const auto sequence=std::make_shared<std::atomic<std::uint64_t>>(2);
+    std::optional<ExportSnapshot> exported;
+    for (auto* host : {&first,&second}) {
+      const auto& segment=frame->canonical_segments[host==&first ? 0 : 1];
+      host->resize(int(segment.desktop_frame_points.width),int(segment.desktop_frame_points.height));
+      host->set_export_requested([&](UiCommand,ExportSnapshot snapshot,auto,QWidget*) {
+        exported=std::move(snapshot);
+        return false;
+      },{});
+      host->activate_capture({frame,{{1},{1},{30},9,1,0}},std::make_shared<Presenter>(),sequence);
+    }
+    HDRSHOT_CHECK(DesktopOverlaySession::attach({&first,&second}));
+    auto* editor=first.findChild<QWidget*>("overlayEditor");
+    const auto send=[&](QEvent::Type type,QPointF offset) {
+      const auto dip=offset/1.75;
+      QMouseEvent event(type,dip,dip,type==QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                        type==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,Qt::NoModifier);
+      QApplication::sendEvent(editor,&event);
+    };
+    send(QEvent::MouseButtonPress,transpose(540,210));
+    const auto end=transpose(at_edge ? 460. : 459.75,415);
+    send(QEvent::MouseMove,end);
+    HDRSHOT_CHECK(second.magnifier_preview().visible==at_edge);
+    send(QEvent::MouseButtonRelease,end);
+    const auto plan=first.current_desktop_plan();
+    HDRSHOT_CHECK(plan && plan->pieces.size()==2);
+    HDRSHOT_CHECK(second.findChild<QToolButton*>("actionCopy")->isVisible()==at_edge);
+    QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+    QApplication::sendEvent(editor,&enter);
+    HDRSHOT_CHECK(exported && exported->selection_plan==plan);
+    HDRSHOT_CHECK(exported->target_display_id==(at_edge ? DisplayId{8} : DisplayId{7}));
+  }
+}
+
+void windows_candidate_uses_native_pixel_boundaries() {
+  for (const double scale : {1.,1.25,1.5,1.75,2.}) {
+    hdrshot::test::TestInputPlatformAdapter input;
+    QtOverlayHost host{std::make_unique<Window>(),{7},{1,{}},input};
+    auto frame=std::make_shared<FrozenDesktop>();
+    frame->frame_id={30};
+    frame->display_generation=9;
+    CanonicalFrameSegment s;
+    s.display_id={7};
+    s.point_pixel_scale=scale;
+    s.desktop_frame_points={-2560.,0.,2560/scale,1440/scale};
+    s.desktop_origin_in_pixels=true;
+    s.size_px={2560,1440};
+    frame->canonical_segments.push_back(s);
+    host.resize(qRound(2560/scale),qRound(1440/scale));
+    const PixelRect bounds{100,100,300,200};
+    auto windows=std::make_shared<const WindowSnapshot>(
+        WindowSnapshot{{1},{1},9,{{1,{7},bounds,0}}});
+    host.activate_capture({frame,{{1},{1},{30},9,1,0},windows},std::make_shared<Presenter>(),
+                          std::make_shared<std::atomic<std::uint64_t>>(2));
+    HDRSHOT_CHECK(DesktopOverlaySession::attach({&host}));
+    auto* editor=dynamic_cast<OverlayEditorWidget*>(host.findChild<QWidget*>("overlayEditor"));
+    HDRSHOT_CHECK(editor);
+    for (int x : {99,100,399,400}) for (int y : {99,100,299,300}) {
+      editor->refresh_window_candidate({x/scale,y/scale});
+      const bool inside=x>=100 && x<400 && y>=100 && y<300;
+      HDRSHOT_CHECK(editor->initial_highlight().rect==(inside ? bounds : PixelRect{}));
+    }
+  }
+}
+
+void desktop_shortcuts_and_mixed_dpi() {
+  DesktopFixture f(true);
+  f.editors[0]->refresh_window_candidate({105,90});
+  f.key(0,Qt::Key_R);
+  HDRSHOT_CHECK(f.left.current_desktop_plan() && f.left.current_desktop_plan()->size_px==(PixelSize{120,80}));
+  DesktopFixture g(true);
+  g.drag(0,{300,40},{700,240});
+  auto plan=g.right.current_desktop_plan();
+  HDRSHOT_CHECK(plan && plan->size_px==(PixelSize{600,300}) && plan->scale==1);
+  g.key(1,Qt::Key_1);
+  g.drag(1,{50,100},{150,180});
+  g.drag(0,{340,90},{440,160});
+  const auto& objects=g.editors[0]->annotations().objects;
+  HDRSHOT_CHECK(objects.size()==2);
+  HDRSHOT_CHECK(objects[0].fixed_pixels_per_dip==1.25 && objects[1].fixed_pixels_per_dip==1.5);
+  g.key(0,Qt::Key_A);
+  g.key(0,Qt::Key_R);
+  g.key(0,Qt::Key_R,Qt::ShiftModifier);
+  HDRSHOT_CHECK(g.editors[0]->annotations().objects.size()==2);
+}
+
 struct RecoveryFixture {
   hdrshot::test::TestInputPlatformAdapter input;
   Window* native{};
@@ -1127,6 +2078,28 @@ class CountingText final : public TextRasterizerPort {
         std::vector<std::uint8_t>(static_cast<std::size_t>(r.mask_size_px.width*r.mask_size_px.height),128),"fixture"});
   }
 };
+void desktop_text_input_stays_visible_at_seam() {
+  auto text=std::make_shared<CountingText>();
+  DesktopFixture f(true,false,DesktopFixture::History::single,nullptr,text);
+  f.drag(0,{200,10},{890,220});
+  f.key(0,Qt::Key_5);
+  const QPointF near_seam(749./1.5,99./1.5);
+  f.drag(0,near_seam,near_seam);
+  auto* edit=f.left.findChild<QLineEdit*>("annotationTextEditor");
+  HDRSHOT_CHECK(edit && edit->isVisible() && edit->width()==320);
+  HDRSHOT_CHECK(f.editors[0]->rect().contains(edit->geometry()));
+  const auto before=f.left.current_desktop_plan();
+  QKeyEvent type(QEvent::KeyPress,Qt::Key_R,Qt::NoModifier,QStringLiteral("r"));
+  QApplication::sendEvent(edit,&type);
+  HDRSHOT_CHECK(edit->text()==QStringLiteral("r") && f.left.current_desktop_plan()==before);
+  QKeyEvent accept(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+  QApplication::sendEvent(edit,&accept);
+  const auto& items=f.editors[0]->annotations().objects;
+  HDRSHOT_CHECK(items.size()==1 && items.front().text=="r" && !f.exported);
+  // The original click was one native pixel before the seam (450,0).
+  HDRSHOT_CHECK(items.front().bounds.x==449 && items.front().bounds.y==84);
+}
+
 struct CleanTasks final : ExportTaskExecutorPort {
   std::vector<std::function<void()>> builds,callbacks;
   int build_count{}, callback_count{};
@@ -1143,12 +2116,384 @@ struct CleanTasks final : ExportTaskExecutorPort {
 class HoverCard final : public MagnifierCardPresenterPort {
  public:
   std::vector<MagnifierCardFrame> frames;
+  std::uint64_t invalidated{};
   void present_card(MagnifierCardFrame frame, Completion done) override {
     frames.push_back(std::move(frame));
     done(Result<std::uint64_t, Error>::success(frames.back().revision));
   }
-  void invalidate_card(std::uint64_t) override {}
+  void invalidate_card(std::uint64_t generation) override { invalidated=generation; }
 };
+
+void desktop_drag_owns_delayed_hover_callbacks() {
+  // Queue real clean-cache completions before the press, then deliver them in
+  // reverse order with and without a valid rectangle on the desktop.
+  enum class Arrival { pressed, outside, dragging, empty, released, interrupted };
+  for (auto when : {Arrival::pressed, Arrival::outside, Arrival::dragging, Arrival::empty,
+                    Arrival::released, Arrival::interrupted}) {
+    for (bool fail : {false,true}) {
+      CleanTasks tasks;
+      DesktopFixture f(true,true,DesktopFixture::History::single,&tasks);
+      f.editors[0]->refresh_window_candidate({100,90});
+      HDRSHOT_CHECK(f.editors[0]->initial_highlight().kind==PreviewHighlightKind::window_candidate);
+      auto builds=std::move(tasks.builds);
+      tasks.builds.clear();
+      HDRSHOT_CHECK(builds.size()==2);
+      for (auto& build:builds) {
+        if (fail) annotation_allocation_failure=AnnotationAllocationStage::clean_snapshot;
+        build();
+        HDRSHOT_CHECK(annotation_allocation_failure==AnnotationAllocationStage::none);
+      }
+      auto callbacks=std::move(tasks.callbacks);
+      tasks.callbacks.clear();
+      HDRSHOT_CHECK(callbacks.size()>=2);
+      const auto x=when==Arrival::pressed ? 100. : when==Arrival::outside ? -40. : 300.;
+      f.pointer(0,QEvent::MouseButtonPress,{x,40});
+      if (when!=Arrival::pressed && when!=Arrival::outside)
+        f.pointer(0,QEvent::MouseMove,{700,240});
+      if (when==Arrival::empty || when==Arrival::released)
+        f.pointer(0,QEvent::MouseMove,{700,40});
+      if (when==Arrival::released) f.pointer(0,QEvent::MouseButtonRelease,{700,40});
+      if (when==Arrival::interrupted) {
+        QEvent ungrab(QEvent::UngrabMouse);
+        QApplication::sendEvent(f.editors[0],&ungrab);
+      }
+      const int frames[]={f.views[0]->frames,f.views[1]->frames};
+      std::reverse(callbacks.begin(),callbacks.end());
+      for (auto& callback:callbacks) callback();
+      for (int i=0;i<2;++i) {
+        HDRSHOT_CHECK(f.views[i]->frames==frames[i]);
+        HDRSHOT_CHECK(!f.editors[i]->findChild<QLabel*>("exportStatus")->isVisible());
+        HDRSHOT_CHECK(f.views[i]->last.has_value());
+        const auto& model=f.views[i]->last->model;
+        HDRSHOT_CHECK(model.selection.desktop_rect.empty());
+        if (when==Arrival::pressed && i==0) {
+          HDRSHOT_CHECK(model.initial_highlight.kind==PreviewHighlightKind::window_candidate);
+          HDRSHOT_CHECK(preview_selection_rect(model)==(PixelRect{50,40,300,140}));
+        } else if (when==Arrival::dragging) {
+          HDRSHOT_CHECK(preview_selection_rect(model)==(PixelRect{i ? 0 : 450,60,300,300}));
+          HDRSHOT_CHECK(model.overlay_style.selection_border_width_px==0);
+        } else HDRSHOT_CHECK(preview_selection_rect(model).empty());
+      }
+      HDRSHOT_CHECK(!f.left.current_desktop_plan());
+      if (when!=Arrival::released && when!=Arrival::interrupted)
+        f.pointer(0,QEvent::MouseButtonRelease,{700,40});
+      QApplication::processEvents();
+      tasks.drain();
+      HDRSHOT_CHECK(!f.left.magnifier_preview().visible && !f.right.magnifier_preview().visible);
+      HDRSHOT_CHECK(!f.left.current_desktop_plan());
+      f.editors[0]->refresh_window_candidate({100,90});
+      tasks.drain();
+      HDRSHOT_CHECK(f.views[0]->last->model.initial_highlight.rect==(PixelRect{50,40,300,140}));
+      f.pointer(0,QEvent::MouseButtonPress,{100,90});
+      f.pointer(0,QEvent::MouseButtonRelease,{100,90});
+      tasks.drain();
+      HDRSHOT_CHECK(f.left.current_desktop_plan() &&
+                    f.views[0]->last->model.selection.desktop_rect==(PixelRect{50,40,300,140}));
+    }
+  }
+}
+
+void desktop_async_preview_tracks_the_current_gesture() {
+  for (bool windows : {false,true}) for (auto tool : {Qt::Key_1,Qt::Key_3,Qt::Key_6}) {
+    CleanTasks tasks;
+    DesktopFixture f(windows,true,DesktopFixture::History::single,&tasks);
+    tasks.drain();
+    f.drag(0,{150,20},{780,240});
+    tasks.drain();
+    f.key(0,tool);
+    const auto move=[&](QPointF to) {
+      f.pointer(0,QEvent::MouseMove,to);
+      QApplication::processEvents();
+    };
+    const auto build=[&] {
+      HDRSHOT_CHECK(tasks.builds.size()==2);
+      for (auto& job:std::exchange(tasks.builds,{})) job();
+    };
+    const auto publish=[&](int expected) {
+      const int before[]={f.views[0]->frames,f.views[1]->frames};
+      HDRSHOT_CHECK(tasks.callbacks.size()>=2);
+      for (auto& done:std::exchange(tasks.callbacks,{})) done();
+      for (int i : {0,1}) HDRSHOT_CHECK(f.views[i]->frames==before[i]+expected);
+    };
+    f.pointer(0,QEvent::MouseButtonPress,{220,70});
+    move({555,85});
+    std::uint64_t last[2]{};
+    for (int k=1;k<=8;++k) {
+      build();
+      // The next move reaches the UI before either completed frame.
+      move({double(555+k*15),double(85+k*10)});
+      publish(1);
+      for (int i : {0,1}) {
+        const auto clean=f.views[i]->last->model.clean_content;
+        HDRSHOT_CHECK(clean && !clean->owned.empty());
+        // After crossing the seam a growing brush can reuse the left half.
+        if (i || tool!=Qt::Key_6) HDRSHOT_CHECK(clean->content_revision>last[i]);
+        last[i]=clean->content_revision;
+      }
+    }
+    build();
+    move({685,175});
+    build();
+    std::reverse(tasks.callbacks.begin(),tasks.callbacks.end());
+    publish(1);
+
+    // Cancel without committing the stroke, then start another gesture.
+    move({690,180});
+    build();
+    const auto revision=f.editors[0]->annotations().revision;
+    f.editors[0]->interrupt_pointer_gesture();
+    HDRSHOT_CHECK(f.editors[0]->annotations().revision==revision);
+    for (int i : {0,1}) HDRSHOT_CHECK(!f.views[i]->last->model.clean_content);
+    f.pointer(0,QEvent::MouseButtonPress,{230,80});
+    move({640,160});
+    // Brush explicitly clears selection on press. Shapes keep the same revision.
+    HDRSHOT_CHECK(f.editors[0]->annotations().revision==revision+(tool==Qt::Key_6 ? 1U : 0U));
+    publish(0);
+    build();
+    if (tool==Qt::Key_3) {
+      // A repeated press advances the epoch without an intervening clear.
+      f.pointer(0,QEvent::MouseButtonPress,{240,90});
+      move({625,150});
+      publish(0);
+      build();
+      // An empty projection retires earlier ink on just that display.
+      move({410,145});
+      HDRSHOT_CHECK(!f.views[1]->last->model.clean_content);
+      move({645,165});
+      const auto before=f.views[1]->frames;
+      for (auto& done:std::exchange(tasks.callbacks,{})) done();
+      HDRSHOT_CHECK(f.views[1]->frames==before && !f.views[1]->last->model.clean_content);
+      build();
+    }
+    f.pointer(0,QEvent::MouseButtonRelease,{690,180});
+    publish(0);
+    tasks.drain();
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.size()==1);
+    for (int i : {0,1}) {
+      const auto clean=f.views[i]->last->model.clean_content;
+      HDRSHOT_CHECK(clean && !clean->owned.empty());
+    }
+  }
+}
+
+void desktop_async_preview_orders_failures_with_successes() {
+  QTemporaryDir directory;
+  HDRSHOT_CHECK(directory.isValid());
+  auto log=std::make_shared<QtSessionDiagnosticsPort>(directory.path().toStdString());
+  HDRSHOT_CHECK(log->start("fixture","offscreen").has_value());
+  CleanTasks tasks;
+  DesktopFixture f(true,true,DesktopFixture::History::single,&tasks);
+  f.left.set_diagnostics(log);
+  f.right.set_diagnostics(log);
+  tasks.drain();
+  f.drag(0,{150,20},{780,240});
+  tasks.drain();
+  f.key(0,Qt::Key_3);
+  f.pointer(0,QEvent::MouseButtonPress,{220,70});
+  const auto compose=[&](QPointF to,bool fail) {
+    f.pointer(0,QEvent::MouseMove,to);
+    QApplication::processEvents();
+    HDRSHOT_CHECK(tasks.builds.size()==2);
+    for (auto& build:std::exchange(tasks.builds,{})) {
+      if (fail) annotation_allocation_failure=AnnotationAllocationStage::clean_snapshot;
+      build();
+      HDRSHOT_CHECK(annotation_allocation_failure==AnnotationAllocationStage::none);
+    }
+    return std::exchange(tasks.callbacks,{});
+  };
+  const auto expect_ignored=[&](auto& pending) {
+    const int before[]={f.views[0]->frames,f.views[1]->frames};
+    for (auto& done:pending) done();
+    for (int i : {0,1}) HDRSHOT_CHECK(f.views[i]->frames==before[i]);
+  };
+  auto stale_success=compose({560,95},false);
+  const auto epoch=f.editors[0]->annotation_preview_epoch();
+  for (auto& done:compose({590,120},true)) done();
+  expect_ignored(stale_success);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(f.editors[0]->annotation_preview_epoch()==epoch);
+  HDRSHOT_CHECK(f.editors[0]->findChild<QLabel*>("exportStatus")->isVisible());
+  HDRSHOT_CHECK(!f.editors[1]->findChild<QLabel*>("exportStatus")->isVisible());
+  for (int i : {0,1}) HDRSHOT_CHECK(!f.views[i]->last->model.clean_content);
+  HDRSHOT_CHECK(tasks.builds.size()==2);
+  tasks.drain();
+  for (int i : {0,1}) HDRSHOT_CHECK(f.views[i]->last->model.clean_content!=nullptr);
+  auto stale_failure=compose({630,150},true);
+  auto newer=compose({665,190},false);
+  expect_ignored(stale_failure);
+  HDRSHOT_CHECK(tasks.builds.empty());
+  for (auto& done:newer) done();
+  QFile file(QString::fromStdString(log->exact_path()));
+  HDRSHOT_CHECK(file.open(QIODevice::ReadOnly));
+  HDRSHOT_CHECK(file.readAll().count("overlay.clean_content failure code=state_inconsistent reason=allocation_failed")==2);
+  f.pointer(0,QEvent::MouseButtonRelease,{680,195});
+  tasks.drain();
+  HDRSHOT_CHECK(f.editors[0]->annotations().objects.size()==1);
+}
+
+void desktop_async_preview_retries_only_the_failed_piece() {
+  enum class Outcome { recovered, persistent, reselected, edited, closed };
+  for (bool windows : {false,true}) for (int failed : {0,1}) {
+    for (auto outcome : {Outcome::recovered,Outcome::persistent,Outcome::reselected,
+                         Outcome::edited,Outcome::closed}) {
+      CleanTasks tasks;
+      DesktopFixture f(windows,true,DesktopFixture::History::single,&tasks);
+      tasks.drain();
+      f.drag(0,{150,20},{780,240});
+      tasks.drain();
+      f.key(0,Qt::Key_3);
+      f.drag(0,{220,70},{680,180});
+      QApplication::processEvents();
+      const auto plan=f.left.current_desktop_plan();
+      HDRSHOT_CHECK(plan && plan->pieces.size()==2 && f.editors[0]->annotations().objects.size()==1);
+      auto jobs=std::exchange(tasks.builds,{});
+      HDRSHOT_CHECK(jobs.size()==2);
+      for (std::size_t i=0;i<jobs.size();++i) {
+        if (i==std::size_t(failed)) annotation_allocation_failure=AnnotationAllocationStage::clean_snapshot;
+        jobs[i]();
+        HDRSHOT_CHECK(annotation_allocation_failure==AnnotationAllocationStage::none);
+      }
+      for (auto& done:std::exchange(tasks.callbacks,{})) done();
+      const auto& bad=*f.views[failed];
+      const auto& good=*f.views[1-failed];
+      const auto original=good.last->model.clean_content;
+      HDRSHOT_CHECK(original && !original->owned.empty());
+      HDRSHOT_CHECK(!bad.last->model.clean_content);
+      HDRSHOT_CHECK(bad.last->model.selection.desktop_rect==plan->find(DisplayId{std::uint64_t(7+failed)})->source_px);
+      HDRSHOT_CHECK(tasks.builds.size()==1);
+      // Inspect the editor layer alone, away from handles and the crop outline.
+      // Check the submitted underlay and the retry queue before any repaint.
+      const auto temporary_ink=[&] {
+        auto* editor=f.editors[failed];
+        const QPoint at=failed ? (windows ? QPoint{108,190} : QPoint{90,158}) : QPoint{360,103};
+        QImage image(editor->size(),QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        editor->render(&image,QPoint(),QRegion(),QWidget::DrawWindowBackground);
+        for (int y=at.y()-5;y<=at.y()+5;++y) for (int x=at.x()-5;x<=at.x()+5;++x)
+          if (qAlpha(image.pixel(x,y))) return true;
+        return false;
+      };
+      HDRSHOT_CHECK(temporary_ink());
+      if (outcome==Outcome::persistent) annotation_allocation_failure=AnnotationAllocationStage::clean_snapshot;
+      for (auto& retry:std::exchange(tasks.builds,{})) retry();
+      HDRSHOT_CHECK(annotation_allocation_failure==AnnotationAllocationStage::none);
+      auto pending=std::exchange(tasks.callbacks,{});
+      HDRSHOT_CHECK(pending.size()==1);
+      if (outcome==Outcome::reselected) {
+        f.key(0,Qt::Key_R);
+        HDRSHOT_CHECK(f.left.current_desktop_plan()!=plan && f.left.current_desktop_plan()->pieces.size()==1);
+      } else if (outcome==Outcome::edited) {
+        f.left.findChild<QToolButton*>("actionUndo")->click();
+        HDRSHOT_CHECK(f.left.current_desktop_plan()==plan && f.editors[0]->annotations().objects.empty());
+      } else if (outcome==Outcome::closed) {
+        f.key(0,Qt::Key_Escape);
+        HDRSHOT_CHECK(!f.left.isVisible());
+      }
+      const int before=bad.frames;
+      pending.front()();
+      if (outcome==Outcome::reselected || outcome==Outcome::edited || outcome==Outcome::closed) {
+        HDRSHOT_CHECK(bad.frames==before);
+        tasks.drain();
+        continue;
+      }
+      QApplication::processEvents();
+      HDRSHOT_CHECK(tasks.builds.empty() && tasks.callbacks.empty());
+      HDRSHOT_CHECK(good.last->model.clean_content==original);
+      const auto clean=bad.last->model.clean_content;
+      if (outcome==Outcome::persistent) {
+        HDRSHOT_CHECK(!clean && temporary_ink());
+      } else {
+        HDRSHOT_CHECK(clean && clean->display_id==DisplayId{std::uint64_t(7+failed)} && !clean->owned.empty());
+        HDRSHOT_CHECK(!temporary_ink());
+      }
+    }
+  }
+}
+
+void desktop_resize_ends_magnifier_on_all_displays() {
+  enum class Mode { ready, delayed, failed, card, failed_card, persistent };
+  for (bool interrupted : {false,true}) for (auto mode : {Mode::ready,Mode::delayed,Mode::failed,
+                                                         Mode::card,Mode::failed_card,Mode::persistent}) {
+    CleanTasks tasks;
+    DesktopFixture f(true,true,DesktopFixture::History::single,&tasks);
+    const auto card=std::make_shared<HoverCard>();
+    const bool use_card=mode==Mode::card || mode==Mode::failed_card || mode==Mode::persistent;
+    if (use_card) {
+      f.left.set_magnifier_card(std::make_shared<HoverCard>());
+      f.right.set_magnifier_card(card);
+    }
+    tasks.drain();
+    f.drag(0,{300,40},{700,240});
+    f.key(1,Qt::Key_1);
+    f.drag(1,{100,110},{170,180});
+    f.key(1,Qt::Key_A);
+    tasks.drain();
+    const auto marks=f.editors[1]->annotations();
+    HDRSHOT_CHECK(marks.objects.size()==1);
+    f.pointer(0,QEvent::MouseButtonPress,{300,100});
+    tasks.drain();
+    f.pointer(0,QEvent::MouseMove,{560,100});
+    if (mode==Mode::ready) tasks.drain();
+    HDRSHOT_CHECK(!f.left.magnifier_preview().visible && f.right.magnifier_preview().visible);
+    if (use_card) HDRSHOT_CHECK(!card->frames.empty());
+    else HDRSHOT_CHECK(f.views[1]->last->model.magnifier.visible);
+    const auto resized=f.right.current_desktop_plan();
+    HDRSHOT_CHECK(resized && resized->pieces.size()==1);
+    if (interrupted) {
+      QEvent ungrab(QEvent::UngrabMouse);
+      QApplication::sendEvent(f.editors[0],&ungrab);
+    } else {
+      // Same endpoint as the move. No further layout change is needed.
+      f.pointer(0,QEvent::MouseButtonRelease,{560,100});
+    }
+    HDRSHOT_CHECK(!f.views[1]->last->model.magnifier.visible);
+    if (use_card) HDRSHOT_CHECK(card->invalidated>card->frames.back().generation);
+    if (mode==Mode::failed || mode==Mode::failed_card || mode==Mode::persistent) {
+      QApplication::processEvents();
+      const auto fail_one_build=[&] {
+        HDRSHOT_CHECK(tasks.builds.size()==1);
+        annotation_allocation_failure=AnnotationAllocationStage::clean_snapshot;
+        auto job=std::move(tasks.builds.front());
+        tasks.builds.clear();
+        job();
+        HDRSHOT_CHECK(annotation_allocation_failure==AnnotationAllocationStage::none);
+        auto callbacks=std::move(tasks.callbacks);
+        tasks.callbacks.clear();
+        for (auto& callback:callbacks) callback();
+      };
+      fail_one_build();
+      if (mode==Mode::persistent) {
+        fail_one_build();
+        HDRSHOT_CHECK(tasks.builds.empty());
+      }
+      tasks.drain();
+      HDRSHOT_CHECK(f.editors[1]->findChild<QLabel*>("exportStatus")->isVisible());
+      HDRSHOT_CHECK(!f.views[1]->last->model.magnifier.visible);
+    }
+    QApplication::processEvents();
+    tasks.drain();
+    HDRSHOT_CHECK(!f.left.magnifier_preview().visible && !f.right.magnifier_preview().visible);
+    HDRSHOT_CHECK(!f.views[0]->last->model.magnifier.visible && !f.views[1]->last->model.magnifier.visible);
+    HDRSHOT_CHECK(f.right.current_desktop_plan()==resized);
+    const auto& model=f.views[1]->last->model;
+    HDRSHOT_CHECK(resized->pieces.front().source_px==(PixelRect{90,60,210,300}));
+    HDRSHOT_CHECK(model.selection.desktop_rect==resized->pieces.front().source_px);
+    if (mode==Mode::persistent) HDRSHOT_CHECK(!model.clean_content);
+    else HDRSHOT_CHECK(model.clean_content && !model.clean_content->owned.empty());
+    HDRSHOT_CHECK(f.editors[1]->annotations().objects.size()==1 &&
+                  f.editors[1]->annotations().objects[0].id==marks.objects[0].id);
+    const auto visible=model.selection.desktop_rect;
+    f.key(0,Qt::Key_Return);
+    tasks.drain();
+    HDRSHOT_CHECK(f.exported && f.exported->selection.desktop_rect==visible);
+    HDRSHOT_CHECK(f.exported->clean_content && !f.exported->clean_content->owned.empty());
+    // Grab the west edge below the selected rectangle's rotation band.
+    f.drag(1,{72,249},{40,249});
+    tasks.drain();
+    HDRSHOT_CHECK(f.right.current_desktop_plan()->bounds.x==50);
+    HDRSHOT_CHECK(f.views[1]->last->model.selection.desktop_rect==(PixelRect{50,60,250,300}));
+  }
+}
 
 // Match the native underlay's physical -> global -> target-local forwarding.
 // A coordinate ramp in GatedPixelSource makes the readback independently
@@ -1804,7 +3149,39 @@ int main(int argc, char** argv) {
     HDRSHOT_CHECK(pixels.save(screenshot));return 0;
   }
   return hdrshot::test::run(
-      {{"async clean publishes latest window hover", async_clean_uses_latest_window_hover},
+      {{"shared desktop exports restored annotations",cross_screen_history_and_export},
+       {"desktop release without move and adjustments",desktop_release_without_move_and_edge_adjustment},
+       {"desktop offset history keeps masked strips when resized",desktop_resize_offset_history},
+       {"history excludes masked rows after separate drags",[]{desktop_history_top_edge_across_gestures(false);}},
+       {"history restores adjusted frame and original mask on Shift+R",[]{desktop_history_top_edge_across_gestures(true);}},
+       {"history preserves masked rows when a whole piece returns",desktop_history_restores_removed_piece},
+       {"desktop disconnected history keeps current selection",desktop_disconnected_history_keeps_current_selection},
+       {"desktop resize rechecks hidden marks on each proposal",desktop_resize_restores_hidden_annotations},
+       {"passive views paint selected arrow handles and hand over editing",desktop_passive_annotation_handles},
+       {"passive views honor rotation handles and occluding objects",desktop_passive_rotation_and_occlusion},
+       {"invalid display groups record a reason and keep single-screen export",desktop_attachment_is_atomic_and_diagnosed},
+       {"desktop adjustment follows origin across R and Shift+R",desktop_resize_distinguishes_history_from_manual},
+       {"rotation outside single and spanning crops",desktop_rotation_band_outside_selection},
+       {"Retina brush, hidden undo and clipped caps",desktop_brush_reuse_and_hidden_undo},
+       {"per-display linear preview and masked double click",desktop_native_linear_preview_and_masked_double_click},
+       {"history from hover and Windows stroke origins",desktop_shortcuts_and_mixed_dpi},
+       {"history waits for release or ungrab on every monitor",desktop_shortcuts_during_pointer_gestures},
+       {"history masks reject invisible strokes",restored_mask_does_not_accept_invisible_strokes},
+       {"host capture loss cancels strokes before a late release",ungrab_on_host_cancels_the_active_editor},
+       {"held toolbar actions cannot switch the copy target or tool",desktop_toolbar_holds_current_selection},
+       {"size popup takes release without locking history",desktop_popup_release_does_not_block_history},
+       {"history then completion when the host has focus",desktop_completion_from_host_focus},
+       {"Windows candidates retain exact native edges",windows_candidate_uses_native_pixel_boundaries},
+       {"Windows 175% negative origins retain first-row and first-column hits",windows_offset_seam_uses_exact_release_display},
+       {"Windows 125% seam respects the exact 8 DIP threshold",windows_seam_at_manual_threshold},
+       {"Windows toolbar boundary pixels cannot draw on the canvas",windows_toolbar_last_pixel_does_not_draw},
+       {"temporary text input fits without moving the annotation",desktop_text_input_stays_visible_at_seam},
+       {"desktop drag rejects late hover success and failure",desktop_drag_owns_delayed_hover_callbacks},
+       {"cross-screen previews keep up with motion within one gesture",desktop_async_preview_tracks_the_current_gesture},
+       {"cross-screen composition failures cannot resurrect older previews",desktop_async_preview_orders_failures_with_successes},
+       {"cross-screen preview retries one failed piece and drops stale results",desktop_async_preview_retries_only_the_failed_piece},
+       {"desktop resize clears both magnifiers with delayed annotations",desktop_resize_ends_magnifier_on_all_displays},
+       {"async clean publishes latest window hover", async_clean_uses_latest_window_hover},
        {"pending readings retain briefly, expire through motion, "
         "replace/fail/hide safely (panel)",
         [] { host_pending_readings_have_one_bounded_grace(false); }},

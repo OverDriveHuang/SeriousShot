@@ -1,7 +1,9 @@
 #include "platform/qt/qt_pinned_screenshot_controller.hpp"
+#include "platform/qt/qt_export_delivery.hpp"
 #include <QGuiApplication>
 #include "ui/qt/pinned_screenshot_preview.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
+#include "ui/qt/export_preflight.hpp"
 #include <QPointer>
 #include <QScreen>
 #include <exception>
@@ -189,20 +191,24 @@ void QtPinnedScreenshotController::action(std::shared_ptr<Window> runtime,UiComm
   snapshot.pq_diffuse_white=settings.pq_diffuse_white;
   snapshot.hdr_pq_precision=settings.hdr_pq_precision;
   snapshot.ultra_hdr_jpeg_quality=settings.ultra_hdr_jpeg_quality;
+  if(snapshot.composed_hdr.has_value()) {
+    const auto error=export_preflight_error(snapshot,command,diagnostics_.get(),"pin.export_preflight");
+    runtime->widget->set_preflight_error(error.value_or(QString{}));
+    if(error) return;
+  }
   runtime->widget->set_busy(true);
   if(command==UiCommand::analyze) {
     analyze_(std::move(snapshot),[runtime](Result<bool,Error> result) {
       if(!runtime->widget || runtime->widget->is_closed()) return;
-      runtime->widget->set_busy(false);
-      if(!result) runtime->widget->show_error(readable(result.error()));
+      runtime->widget->finish_analysis(result ? QString{} : readable(result.error()));
     });
   } else {
     const bool submitted=export_(command,std::move(snapshot),[runtime](auto result) {
       if(!runtime->widget || runtime->widget->is_closed()) return;
-      runtime->widget->set_busy(false);
-      if(!result) runtime->widget->show_error(readable(result.error()));
+      runtime->widget->finish_export(export_was_delivered(result));
+      if(!result) runtime->widget->show_delivery_error(readable(result.error()));
     }, runtime->widget);
-    if(!submitted && runtime->widget && !runtime->widget->is_closed()) runtime->widget->set_busy(false);
+    if(!submitted && runtime->widget && !runtime->widget->is_closed()) runtime->widget->finish_export(false);
   }
 }
 bool QtPinnedScreenshotController::has_windows() const {

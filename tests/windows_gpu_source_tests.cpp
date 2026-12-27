@@ -2,6 +2,7 @@
 #include "platform/windows/windows_capture_policy.hpp"
 #include "platform/windows/windows_color.hpp"
 #include "domain/color/extended_p3_mapper.hpp"
+#include "physical_desktop_composite_contract.hpp"
 #include "test_support.hpp"
 #include <cmath>
 #include <limits>
@@ -117,9 +118,22 @@ void bounded_single_pixel_readback_matches_full_float_source() {
       PixelRect{16,8,1,2},PixelRect{1,0,std::numeric_limits<int>::max(),1}})
     HDRSHOT_CHECK(!source.value()->read_region(invalid));
 }
+void physical_desktop_gpu_crop() {
+  test::check_physical_desktop_crop([](CanonicalFrameSegment& segment) {
+    std::vector<std::uint16_t> scrgb;
+    scrgb.reserve(segment.rgba_float.size());
+    for (const float v : segment.rgba_float)
+      scrgb.push_back(ExtendedP3Mapper::encode_binary16(v));
+    auto native = windows_normalize_scrgb_source(segment.size_px, std::move(scrgb), 1.F, 1.);
+    HDRSHOT_CHECK(native.has_value());
+    segment.rgba_float.clear();
+    segment.linear_source = std::move(native.value());
+  });
+}
 } // namespace
 int main() {
   return test::run({{"capture compatibility options reach GPU once", compatibility_options_reach_gpu_once},
+                    {"two D3D sources, physical desktop crop and HDR band edge", physical_desktop_gpu_crop},
                     {"GPU source gain vectors", gain_vectors_and_alpha},
                     {"GPU source input validation", invalid_source_and_gain},
                     {"GPU source retains negative linear input",

@@ -4,6 +4,7 @@
 #include "domain/color/pq_reference_white_mapper.hpp"
 #include "platform/cpu/cpu_analysis_port.hpp"
 #include "test_support.hpp"
+#include "tiled_analysis_contract.hpp"
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -686,6 +687,22 @@ int main() {
         hue_false_color_and_projection},
        {"stable full-domain histograms and CPU adapter",
         stable_histogram_and_cpu_adapter},
+       {"oversized sources preserve statistics, samples and report pixels", [] {
+          test::check_tiled_analysis(*make_cpu_analysis_port());
+        }},
+       {"oversized sources resolve just the viewport and defer native marks", [] {
+          test::check_tiled_viewport([](const Input &input, const SourceView &view) {
+            auto rendered = render_tiled_viewport(input, view);
+            HDRSHOT_CHECK(rendered.has_value());
+            const auto &resolved = rendered.value();
+            HDRSHOT_CHECK(resolved.view.target_size == view.target_size);
+            HDRSHOT_CHECK(resolved.view.scale == 1 && resolved.view.offset_x == 0 &&
+                          resolved.view.offset_y == 0 && !resolved.view.false_color &&
+                          !resolved.view.mask.enabled);
+            HDRSHOT_CHECK(resolved.view.operation_overlay == view.operation_overlay);
+            return Result<LinearSourceRef, Error>::success(resolved.input.source);
+          }, test::TiledMarks::pending_native_pass);
+        }},
        {"moving an existing sample updates its pair and preserves the mask mean", [] {
           hdrshot::test::check_moving_picker(*make_cpu_analysis_port());
         }},

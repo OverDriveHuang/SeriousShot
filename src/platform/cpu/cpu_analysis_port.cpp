@@ -47,6 +47,14 @@ public:
     auto plan = materialize_annotation_plan(annotations);
     if (!plan)
       return Out::failure(plan.error());
+    if (needs_tiled_analysis(source.size_px)) {
+      // Only the fully composed selection may be adopted without a copy.
+      if (!source.linear_source || source.first_sample_offset != 0 ||
+          source.linear_source->size_px() != source.size_px ||
+          !annotations.annotation_owned_spans.empty())
+        return Out::failure(analysis_error("expected_composited_large_source"));
+      return Out::success(source.linear_source);
+    }
     auto frame = FrameCropper::read_cpu_region(source);
     if (!frame)
       return Out::failure(frame.error());
@@ -90,6 +98,16 @@ public:
     using Out = Result<ResultRef, Error>;
     if (!input.source || !valid_request(request))
       return Out::failure(analysis_error("invalid_analysis_request"));
+    if (needs_tiled_analysis(input.source->size_px())) {
+      const bool reuse = last_result_ && last_source_ == input.source && last_request_ &&
+          same_statistics_request(*last_request_, request) && same_detail_request(*last_request_, request);
+      auto result = analyze_tiled_cpu(*input.source, request, reuse ? last_result_.get() : nullptr);
+      if (!result) return Out::failure(result.error());
+      last_source_ = input.source;
+      last_request_ = request;
+      last_result_ = std::make_shared<ResultData>(std::move(result.value()));
+      return Out::success(last_result_);
+    }
     auto work = prepare_cached(input, request.settings);
     if (!work)
       return Out::failure(work.error());
@@ -138,6 +156,13 @@ public:
     using Out = Result<LinearSourceRef, Error>;
     if (!input.source || !valid_report_plan(plan))
       return Out::failure(analysis_error("invalid_report_plan"));
+    if (needs_tiled_analysis(input.source->size_px())) {
+      auto viewport = render_tiled_viewport(input, plan.source_view);
+      if (!viewport) return Out::failure(viewport.error());
+      auto bounded = plan;
+      bounded.source_view = viewport.value().view;
+      return compose_report(viewport.value().input, bounded);
+    }
     auto prepared = prepare_cached(input, plan.source_view.settings);
     if (!prepared)
       return Out::failure(prepared.error());

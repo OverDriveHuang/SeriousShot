@@ -3,7 +3,7 @@ add_library(hdrshot_windows_analysis STATIC
     src/platform/windows/windows_analysis_presenter.cpp)
 target_link_libraries(hdrshot_windows_analysis PUBLIC hdrshot_analysis_core
     hdrshot_windows_capture hdrshot_export_workflow
-    PRIVATE d3d11 dxgi d3dcompiler dcomp windowsapp)
+    PRIVATE hdrshot_analysis_cpu d3d11 dxgi d3dcompiler dcomp windowsapp)
 target_compile_definitions(hdrshot_windows_analysis PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 hdrshot_enable_warnings(hdrshot_windows_analysis)
 if(BUILD_TESTING)

@@ -134,6 +134,8 @@ Result<CanonicalFrameSegment, Error> SourceColorInterpreter::interpret(
       std::move(native_linear),
       capture_sdr_tolerance,
       frame.capture_frozen_sdr,
+      display.desktop_origin_in_pixels,
+      display.display_identity,
   });
 }
 
@@ -154,7 +156,9 @@ Result<FrozenDesktop, Error> DisplayFrameAssembler::assemble(
   for (const auto& segment : segments) {
     const auto* display = find_display(displays, segment.display_id);
     if (display == nullptr || segment.desktop_frame_points != display->desktop_frame_points ||
-        segment.point_pixel_scale != display->point_pixel_scale) {
+        segment.point_pixel_scale != display->point_pixel_scale ||
+        segment.desktop_origin_in_pixels != display->desktop_origin_in_pixels ||
+        segment.display_identity != display->display_identity) {
       return Result<FrozenDesktop, Error>::failure(frame_error(
           ErrorCode::display_configuration_changed, "DisplayFrameAssembler", segment.display_id));
     }

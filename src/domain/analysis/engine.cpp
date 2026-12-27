@@ -1,6 +1,7 @@
 #include "domain/analysis/engine.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <numeric>
 
@@ -37,13 +38,31 @@ struct Sum {
     return make_readout(s, w, n, invalid, settings);
   }
 };
-void density_add(DensityGrid &grid, std::uint32_t x, std::uint32_t y,
-                 std::array<float, 3> color) {
+// At high occupancy a plain FP32 sum can stop changing long before the
+// last tile. Preserve the existing RGB-sum format with one correction per bin.
+using Color = std::array<float, 3>;
+using Corrections = std::vector<Color>;
+void add_color(SharedSamples<Color>& sums, Corrections& errors, std::size_t i, Color color) {
+  auto& sum = sums[i];
+  if (errors.empty()) {
+    for (std::size_t c = 0; c < 3; ++c) sum[c] += color[c];
+    return;
+  }
+  for (std::size_t c = 0; c < 3; ++c) {
+    const float corrected = color[c] - errors[i][c];
+    const float next = sum[c] + corrected;
+    errors[i][c] = (next - sum[c]) - corrected;
+    sum[c] = next;
+  }
+}
+void density_add(DensityGrid &grid, Corrections& errors, std::uint32_t x, std::uint32_t y,
+                 Color color) {
   auto i = std::size_t(y) * grid.width + x;
   grid.maximum = std::max(grid.maximum, ++grid.counts[i]);
-  if (!grid.color_sums.empty())
-    for (std::size_t c = 0; c < 3; ++c)
-      grid.color_sums[i][c] += color[c];
+  if (!grid.color_sums.empty()) add_color(grid.color_sums, errors, i, color);
+}
+std::uint32_t wave_bin(std::uint32_t x, std::uint32_t width, std::uint32_t bins) {
+  return std::uint32_t(((2ULL * x + 1) * bins) / (2ULL * width));
 }
 DensityGrid grid(std::uint32_t w, std::uint32_t h, bool colors) {
   DensityGrid g;
@@ -174,137 +193,255 @@ void refresh_result_projection(ResultData &result, const Request &request) {
       request.settings, request.scopes.vector_mode, request.scopes.vector_width,
       request.scopes.vector_height, request.scopes.vector_zoom, request.scopes.vector_pan);
 }
-Result<ResultData, Error>
-analyze_cpu(PixelSize size, std::span<const std::array<float, 4>> source,
-            std::span<const std::array<float, 4>> work,
-            const Request &request) {
+Result<WorkTile, Error> read_work_tile(const LinearSource& input, PixelRect rect,
+                                       const Settings& settings) try {
+  using Out = Result<WorkTile, Error>;
+  const auto size = input.size_px();
+  if (!valid_settings(settings) || size.width <= 0 || size.height <= 0 ||
+      rect.empty() || rect.x < 0 || rect.y < 0 || rect.x > size.width - rect.width ||
+      rect.y > size.height - rect.height)
+    return Out::failure(analysis_error("invalid_work_tile"));
+  const int radius = int(gaussian_weights(settings.blur_sigma_px).size() / 2);
+  const int left = std::min(rect.x, radius), top = std::min(rect.y, radius);
+  const PixelRect padded{rect.x - left, rect.y - top,
+      rect.width + left + std::min(size.width - rect.right(), radius),
+      rect.height + top + std::min(size.height - rect.bottom(), radius)};
+  auto source = input.read_region(padded);
+  if (!source) return Out::failure(source.error());
+  FloatImage pixels(std::size_t(padded.width) * std::size_t(padded.height));
+  if (source.value().size() != pixels.size() * 4U)
+    return Out::failure(analysis_error("invalid_tile_storage"));
+  std::memcpy(pixels.data(), source.value().data(), pixels.size() * sizeof(pixels[0]));
+  LinearFloatPixels{}.swap(source.value());
+  auto work = prepare_work({padded.width, padded.height}, pixels, settings);
+  if (!work) return Out::failure(work.error());
+  if (padded != rect) {
+    for (int y = 0; y < rect.height; ++y) {
+      const auto src = std::size_t(y + top) * std::size_t(padded.width) + std::size_t(left);
+      const auto dst = std::size_t(y) * std::size_t(rect.width);
+      for (auto* image : {&pixels, &work.value()})
+        std::memmove(image->data() + dst, image->data() + src, std::size_t(rect.width) * sizeof(pixels[0]));
+    }
+    pixels.resize(std::size_t(rect.width) * std::size_t(rect.height));
+    work.value().resize(pixels.size());
+  }
+  return Out::success({rect, std::move(pixels), std::move(work.value())});
+} catch (const std::bad_alloc&) {
+  return Result<WorkTile, Error>::failure(analysis_error("work_allocation_failed"));
+}
+
+namespace {
+using Samples = std::span<const std::array<float, 4>>;
+// Both reference and tiled paths accumulate in identical image order. A
+// single global grid is allocated, so neither bins nor means are tile-local.
+struct AnalysisPixels {
+  PixelSize size;
+  Samples source, work;
+  const LinearSource* tiled{};
+
+  template<class F>
+  Result<bool, Error> visit(const Settings& settings, F consume) const {
+    using Out = Result<bool, Error>;
+    const int rows = tiled ? std::clamp(1048576 / size.width, 1, 256) : size.height;
+    for (int top = 0; top < size.height;) {
+      const int n = std::min(rows, size.height - top);
+      WorkTile tile;
+      if (tiled) {
+        auto read = read_work_tile(*tiled, {0, top, size.width, n}, settings);
+        if (!read) return Out::failure(read.error());
+        tile = std::move(read.value());
+      }
+      const Samples src = tiled ? Samples(tile.source) : source;
+      const Samples prepared = tiled ? Samples(tile.work) : work;
+      for (int y = 0; y < n; ++y)
+        for (int x = 0; x < size.width; ++x) {
+          auto i = std::size_t(y) * std::size_t(size.width) + std::size_t(x);
+          consume(x, top + y, src[i], prepared[i]);
+        }
+      top += n;
+    }
+    return Out::success(true);
+  }
+};
+Result<bool, Error> refine_pixels(ResultData& result, const AnalysisPixels& pixels,
+                                  const Request& request, bool wave, bool vector);
+
+Result<ResultData, Error> analyze_pixels(const AnalysisPixels& pixels, const Request& request,
+                                         const ResultData* reuse = nullptr) {
   using Out = Result<ResultData, Error>;
-  if (!valid_request(request) || source.size() != work.size() ||
-      size.width <= 0 || size.height <= 0 ||
-      std::uint64_t(size.width) * std::uint64_t(size.height) != source.size())
+  const auto size = pixels.size;
+  if (!valid_request(request) || size.width <= 0 || size.height <= 0 ||
+      (!pixels.tiled && (pixels.source.size() != pixels.work.size() ||
+       std::uint64_t(size.width) * std::uint64_t(size.height) != pixels.source.size())))
     return Out::failure(analysis_error("invalid_analysis_request"));
   try {
     auto start = std::chrono::steady_clock::now();
-    ResultData result;
+    ResultData result = reuse ? *reuse : ResultData{};
     refresh_result_projection(result, request);
-    auto &o = request.scopes;
-    const auto wave_width = std::min(o.wave_width, std::uint32_t(size.width));
-    bool intensity = o.wave_mode == WaveMode::intensity ||
-                     o.wave_mode == WaveMode::parade_intensity_rgb;
-    bool wave_rgb = o.wave_mode != WaveMode::intensity;
-    if (o.waveform_visible)
-      for (int c = 0; c < 4; ++c)
-        if (c == 0 ? intensity : wave_rgb)
-          result.waveform[std::size_t(c)] =
-              grid(wave_width, o.wave_height, c == 0);
-    if (o.vector_visible) {
-      result.vectorscope = grid(o.vector_width, o.vector_height, true);
-      auto base = vector_calibration(request.settings, o.vector_mode, 1, 1, 1);
-      result.vector_grid_x_extent = base.x_extent;
-      result.vector_grid_y_extent = base.y_extent;
-      // Mask/view changes must not move the grid origin or discard unseen
-      // colors. Reduce the full immutable working image, not the current ROI.
-      for (std::size_t i = 0; i < work.size(); ++i) {
-        if (!finite3(triple(source[i])) || work[i][3] == 0)
-          continue;
-        auto signals = signals_from_work(
-            triple(work[i]), unsigned(request.settings.working_space),
-            float(request.settings.reference_white_nits));
-        if (!signals.valid)
-          continue;
-        auto plane = o.vector_mode == VectorMode::ycbcr ? signals.ncl
-                                                        : signals.perceptual;
-        result.vector_grid_x_extent =
-            std::max(result.vector_grid_x_extent, double(std::abs(plane.y)));
-        result.vector_grid_y_extent =
-            std::max(result.vector_grid_y_extent, double(std::abs(plane.z)));
+    if (!reuse) {
+      auto &o = request.scopes;
+      const auto wave_width = std::min(o.wave_width, std::uint32_t(size.width));
+      bool intensity = o.wave_mode == WaveMode::intensity ||
+                       o.wave_mode == WaveMode::parade_intensity_rgb;
+      bool wave_rgb = o.wave_mode != WaveMode::intensity;
+      if (o.waveform_visible)
+        for (int c = 0; c < 4; ++c)
+          if (c == 0 ? intensity : wave_rgb)
+            result.waveform[std::size_t(c)] =
+                grid(wave_width, o.wave_height, c == 0);
+      if (o.vector_visible) {
+        result.vectorscope = grid(o.vector_width, o.vector_height, true);
+        auto base = vector_calibration(request.settings, o.vector_mode, 1, 1, 1);
+        result.vector_grid_x_extent = base.x_extent;
+        result.vector_grid_y_extent = base.y_extent;
+        // Mask/view changes must not move the grid origin or discard unseen
+        // colors. Reduce the full immutable working image, not the current ROI.
+        auto bounds = pixels.visit(request.settings, [&](int, int, const auto& src, const auto& prepared) {
+          if (!finite3(triple(src)) || prepared[3] == 0)
+            return;
+          auto signals = signals_from_work(
+              triple(prepared), unsigned(request.settings.working_space),
+              float(request.settings.reference_white_nits));
+          if (!signals.valid)
+            return;
+          auto plane = o.vector_mode == VectorMode::ycbcr ? signals.ncl
+                                                          : signals.perceptual;
+          result.vector_grid_x_extent =
+              std::max(result.vector_grid_x_extent, double(std::abs(plane.y)));
+          result.vector_grid_y_extent =
+              std::max(result.vector_grid_y_extent, double(std::abs(plane.z)));
+        });
+        if (!bounds) return Out::failure(bounds.error());
       }
+      bool hist_rgb = o.histogram_mode != HistogramMode::intensity &&
+                      o.histogram_mode != HistogramMode::hue;
+      if (o.histogram_visible)
+        for (int c = 0; c < 4; ++c)
+          if (hist_rgb ? c > 0 : c == 0) {
+            result.histograms[std::size_t(c)].counts.resize(o.histogram_bins);
+            result.histograms[std::size_t(c)].color_sums.resize(o.histogram_bins);
+          }
+      Corrections wave_error, vector_error;
+      std::array<Corrections, 4> histogram_error;
+      if (pixels.tiled) {
+        wave_error.resize(result.waveform[0].color_sums.size());
+        vector_error.resize(result.vectorscope.color_sums.size());
+        for (std::size_t c = 0; c < 4; ++c)
+          histogram_error[c].resize(result.histograms[c].color_sums.size());
+      }
+      Sum all;
+      auto totals = pixels.visit(request.settings, [&](int x, int y, const auto& src, const auto& prepared) {
+          if (!contains(request.mask, x + .5, y + .5))
+            return;
+          auto s = signals_from_work(
+              triple(prepared), unsigned(request.settings.working_space),
+              float(request.settings.reference_white_nits));
+          if (!s.valid) {
+            ++all.invalid;
+            return;
+          }
+          auto before = all.n;
+          all.add(src, prepared, (x + .5) / size.width);
+          if (before == all.n)
+            return;
+          result.hue_count += s.hue_valid ? 1u : 0u;
+          auto p = project_sample(rgb(prepared), (x + .5) / size.width,
+                                  request.settings, o);
+          auto color = display_srgb(rgb(prepared), request.settings.working_space);
+          if (o.waveform_visible) {
+            std::array<double, 4> values{p.intensity, p.signal_rgb[0],
+                                         p.signal_rgb[1], p.signal_rgb[2]};
+            for (std::size_t c = 0; c < 4; ++c)
+              if (!result.waveform[c].counts.empty()) {
+                density_add(result.waveform[c], wave_error,
+                            wave_bin(unsigned(x), unsigned(size.width),
+                                              wave_width),
+                            bin(values[c], o.wave_height), color);
+              }
+          }
+          if (o.vector_visible) {
+            const std::array<double, 2> v{
+                .5 + p.vector[0] / (2 * result.vector_grid_x_extent),
+                .5 + p.vector[1] / (2 * result.vector_grid_y_extent)};
+            density_add(result.vectorscope, vector_error, bin(v[0], o.vector_width),
+                        bin(v[1], o.vector_height), color);
+          }
+          if (o.histogram_visible &&
+              (o.histogram_mode != HistogramMode::hue || s.hue_valid))
+            for (std::size_t c = 0; c < 4; ++c)
+              if (!result.histograms[c].counts.empty()) {
+                auto &h = result.histograms[c];
+                auto b = bin(p.histogram[c ? c - 1 : 0], o.histogram_bins);
+                h.maximum = std::max(h.maximum, ++h.counts[b]);
+                add_color(h.color_sums, histogram_error[c], b, color);
+              }
+        });
+      if (!totals) return Out::failure(totals.error());
+      for (auto &wave : result.waveform)
+        set_waveform_column_coverage(wave, std::uint32_t(size.width));
+      result.valid_count = all.n;
+      result.invalid_count = all.invalid;
+      result.mask_mean = all.read(request.settings);
+      if (all.n)
+        result.mask_mean_position =
+            project_sample(result.mask_mean.work_rgb_edr, all.x / double(all.n),
+                           request.settings, o);
+      auto statistics_end = std::chrono::steady_clock::now();
+      result.statistics_ms =
+          std::chrono::duration<double, std::milli>(statistics_end - start)
+              .count();
+      auto detail = refine_pixels(result, pixels, request, true, true);
+      if (!detail) return Out::failure(detail.error());
+    } else {
+      result.prepare_ms = result.statistics_ms = result.detail_ms = 0;
     }
-    bool hist_rgb = o.histogram_mode != HistogramMode::intensity &&
-                    o.histogram_mode != HistogramMode::hue;
-    if (o.histogram_visible)
-      for (int c = 0; c < 4; ++c)
-        if (hist_rgb ? c > 0 : c == 0) {
-          result.histograms[std::size_t(c)].counts.resize(o.histogram_bins);
-          result.histograms[std::size_t(c)].color_sums.resize(o.histogram_bins);
-        }
-    Sum all;
-    for (int y = 0; y < size.height; ++y)
-      for (int x = 0; x < size.width; ++x) {
-        if (!contains(request.mask, x + .5, y + .5))
-          continue;
-        auto i = std::size_t(y) * std::size_t(size.width) + std::size_t(x);
-        auto s = signals_from_work(
-            triple(work[i]), unsigned(request.settings.working_space),
-            float(request.settings.reference_white_nits));
-        if (!s.valid) {
-          ++all.invalid;
-          continue;
-        }
-        auto before = all.n;
-        all.add(source[i], work[i], (x + .5) / size.width);
-        if (before == all.n)
-          continue;
-        result.hue_count += s.hue_valid ? 1u : 0u;
-        auto p = project_sample(rgb(work[i]), (x + .5) / size.width,
-                                request.settings, o);
-        auto color = display_srgb(rgb(work[i]), request.settings.working_space);
-        if (o.waveform_visible) {
-          std::array<double, 4> values{p.intensity, p.signal_rgb[0],
-                                       p.signal_rgb[1], p.signal_rgb[2]};
-          for (std::size_t c = 0; c < 4; ++c)
-            if (!result.waveform[c].counts.empty()) {
-              density_add(result.waveform[c],
-                          source_column_bin(unsigned(x), unsigned(size.width),
-                                            wave_width),
-                          bin(values[c], o.wave_height), color);
-            }
-        }
-        if (o.vector_visible) {
-          const std::array<double, 2> v{
-              .5 + p.vector[0] / (2 * result.vector_grid_x_extent),
-              .5 + p.vector[1] / (2 * result.vector_grid_y_extent)};
-          density_add(result.vectorscope, bin(v[0], o.vector_width),
-                      bin(v[1], o.vector_height), color);
-        }
-        if (o.histogram_visible &&
-            (o.histogram_mode != HistogramMode::hue || s.hue_valid))
-          for (std::size_t c = 0; c < 4; ++c)
-            if (!result.histograms[c].counts.empty()) {
-              auto &h = result.histograms[c];
-              auto b = bin(p.histogram[c ? c - 1 : 0], o.histogram_bins);
-              h.maximum = std::max(h.maximum, ++h.counts[b]);
-              for (std::size_t k = 0; k < 3; ++k)
-                h.color_sums[b][k] += color[k];
-            }
-      }
-    for (auto &wave : result.waveform)
-      set_waveform_column_coverage(wave, std::uint32_t(size.width));
-    result.valid_count = all.n;
-    result.invalid_count = all.invalid;
-    result.mask_mean = all.read(request.settings);
-    if (all.n)
-      result.mask_mean_position =
-          project_sample(result.mask_mean.work_rgb_edr, all.x / double(all.n),
-                         request.settings, o);
-    auto statistics_end = std::chrono::steady_clock::now();
-    result.statistics_ms =
-        std::chrono::duration<double, std::milli>(statistics_end - start)
-            .count();
-    refine_cpu_scopes(result, size, source, work, request);
     auto sample_start = std::chrono::steady_clock::now();
-    refresh_cpu_samples(result, size, source, work, request);
+    if (pixels.tiled) {
+      result.samples.clear();
+      for (const auto& sample : request.samples) {
+        auto bounds = sample_bounds(size, sample);
+        WorkTile tile;
+        if (bounds.width > 0 && bounds.height > 0) {
+          auto read = read_work_tile(*pixels.tiled,
+              {int(bounds.x), int(bounds.y), int(bounds.width), int(bounds.height)}, request.settings);
+          if (!read) return Out::failure(read.error());
+          tile = std::move(read.value());
+        }
+        result.samples.push_back(summarize_sample(size, sample, request, bounds, tile.source, tile.work));
+      }
+    } else {
+      refresh_cpu_samples(result, size, pixels.source, pixels.work, request);
+    }
     result.sampling_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - sample_start)
                              .count();
     result.retained_bytes =
-        result_bytes(result) + source.size_bytes() + work.size_bytes();
+        result_bytes(result) + (pixels.tiled ? pixels.tiled->byte_count() :
+            pixels.source.size_bytes() + pixels.work.size_bytes());
     result.peak_bytes = result.retained_bytes;
+    if (pixels.tiled && !reuse) {
+      const auto rows = std::min(size.height, std::clamp(1048576 / size.width, 1, 256) +
+          int(gaussian_weights(request.settings.blur_sigma_px).size()) - 1);
+      result.peak_bytes += std::size_t(rows) * std::size_t(size.width) * 48U +
+          result_bytes(result); // scratch, halo and color-bin corrections
+    }
     return Out::success(std::move(result));
   } catch (const std::bad_alloc &) {
     return Out::failure(analysis_error("statistics_allocation_failed"));
   }
 }
+} // namespace
+
+Result<ResultData, Error> analyze_cpu(PixelSize size, Samples source, Samples work,
+                                      const Request& request) {
+  return analyze_pixels({size, source, work}, request);
+}
+
+Result<ResultData, Error> analyze_tiled_cpu(const LinearSource& source, const Request& request,
+                                            const ResultData* reuse) {
+  return analyze_pixels({source.size_px(), {}, {}, &source}, request, reuse);
+}
+
 void refresh_cpu_samples(ResultData &result, PixelSize size,
                          std::span<const std::array<float, 4>> source,
                          std::span<const std::array<float, 4>> work,
@@ -386,6 +523,12 @@ void refine_cpu_scopes(ResultData &result, PixelSize size,
                        std::span<const std::array<float, 4>> work,
                        const Request &request, bool refine_wave,
                        bool refine_vector) {
+  (void)refine_pixels(result, {size, source, work}, request, refine_wave, refine_vector);
+}
+namespace {
+Result<bool, Error> refine_pixels(ResultData& result, const AnalysisPixels& pixels,
+                                  const Request& request, bool refine_wave, bool refine_vector) {
+  const auto size = pixels.size;
   const auto &o = request.scopes;
   if (refine_wave)
     result.waveform_detail = {};
@@ -396,7 +539,7 @@ void refine_cpu_scopes(ResultData &result, PixelSize size,
   const bool vector =
       refine_vector && o.vector_visible && o.vector_detail_width;
   if (!wave && !vector)
-    return;
+    return Result<bool, Error>::success(true);
   const auto start = std::chrono::steady_clock::now();
   const auto ww = std::min(o.wave_detail_width, std::uint32_t(size.width));
   if (wave)
@@ -416,19 +559,22 @@ void refine_cpu_scopes(ResultData &result, PixelSize size,
     result.vector_detail_x_extent = extents[0];
     result.vector_detail_y_extent = extents[1];
   }
-  for (int y = 0; y < size.height; ++y)
-    for (int x = 0; x < size.width; ++x) {
-      const auto i = std::size_t(y) * size.width + x;
+  Corrections wave_error, vector_error;
+  if (pixels.tiled) {
+    if (wave) wave_error.resize(result.waveform_detail[0].color_sums.size());
+    if (vector) vector_error.resize(result.vectorscope_detail.color_sums.size());
+  }
+  auto detail = pixels.visit(request.settings, [&](int x, int y, const auto& src, const auto& prepared) {
       if (!contains(request.mask, x + .5, y + .5) ||
-          !finite3(triple(source[i])) || work[i][3] == 0)
-        continue;
+          !finite3(triple(src)) || prepared[3] == 0)
+        return;
       const auto s = signals_from_work(
-          triple(work[i]), unsigned(request.settings.working_space),
+          triple(prepared), unsigned(request.settings.working_space),
           float(request.settings.reference_white_nits));
       if (!s.valid)
-        continue;
+        return;
       const auto color =
-          display_srgb(rgb(work[i]), request.settings.working_space);
+          display_srgb(rgb(prepared), request.settings.working_space);
       if (wave) {
         const std::array<double, 4> values{s.intensity, s.encoded.x,
                                            s.encoded.y, s.encoded.z};
@@ -437,8 +583,8 @@ void refine_cpu_scopes(ResultData &result, PixelSize size,
             const auto v = project_axis(values[c], o.amplitude_view);
             if (v >= 0 && v <= 1)
               density_add(
-                  result.waveform_detail[c],
-                  source_column_bin(unsigned(x), unsigned(size.width), ww),
+                  result.waveform_detail[c], wave_error,
+                  wave_bin(unsigned(x), unsigned(size.width), ww),
                   bin(v, o.wave_detail_height), color);
           }
       }
@@ -448,17 +594,20 @@ void refine_cpu_scopes(ResultData &result, PixelSize size,
         const double vx = .5 + (plane.y - o.vector_pan[0]) / (2 * result.vector_detail_x_extent),
                      vy = .5 + (plane.z - o.vector_pan[1]) / (2 * result.vector_detail_y_extent);
         if (vx >= 0 && vx <= 1 && vy >= 0 && vy <= 1)
-          density_add(result.vectorscope_detail, bin(vx, o.vector_detail_width),
+          density_add(result.vectorscope_detail, vector_error, bin(vx, o.vector_detail_width),
                       bin(vy, o.vector_detail_height), color);
       }
-    }
+    });
+  if (!detail) return detail;
   if (refine_wave)
     for (auto &grid : result.waveform_detail)
       set_waveform_column_coverage(grid, unsigned(size.width));
   result.detail_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - start)
                          .count();
+  return Result<bool, Error>::success(true);
 }
+} // namespace
 std::size_t result_bytes(const ResultData &r) {
   std::size_t n = sizeof(r);
   for (auto &g : r.waveform)
@@ -541,7 +690,7 @@ void set_waveform_column_coverage(DensityGrid &grid,
   grid.column_coverage.clear();
   grid.column_coverage.resize(grid.width);
   for (std::uint32_t x = 0; x < source_width; ++x)
-    ++grid.column_coverage[analysis_math::source_column_bin(x, source_width,
+    ++grid.column_coverage[wave_bin(x, source_width,
                                                             grid.width)];
   grid.maximum_density = 0;
   for (std::uint32_t y = 0; y < grid.height; ++y)

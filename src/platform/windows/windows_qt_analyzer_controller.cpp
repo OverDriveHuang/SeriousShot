@@ -2,12 +2,14 @@
 #include "platform/windows/windows_qt_analyzer_controller.hpp"
 #include "application/analysis_session.hpp"
 #include "application/analysis_workflow.hpp"
+#include "platform/qt/qt_export_delivery.hpp"
 #include "platform/windows/windows_analysis_backend.hpp"
 #include "platform/windows/windows_color.hpp"
 #include "platform/windows/windows_qt_ports.hpp"
 #include "platform/windows/windows_source_display_binding.hpp"
 #include "ui/qt/analyzer_source_view.hpp"
 #include "ui/qt/analyzer_window.hpp"
+#include "ui/qt/export_preflight.hpp"
 #include <QApplication>
 #include <QPointer>
 #include <chrono>
@@ -101,18 +103,17 @@ void WindowsQtAnalyzerController::open(
       if (!prepared)
         return Result<std::shared_ptr<Window>, Error>::failure(
             prepared.error());
-      // Shared analysis compacts original/report snapshots with a generic HDR
-      // marker. Keep Windows' capture-time mode separately for both exports.
-      auto captured_view = snapshot.target_display_id.value == 0
-          ? FrameCropper::view(*snapshot.frozen_desktop, snapshot.selection)
-          : FrameCropper::view_display(*snapshot.frozen_desktop,
-                                      snapshot.target_display_id,
-                                      snapshot.selection);
-      if (!captured_view)
-        return Result<std::shared_ptr<Window>, Error>::failure(
-            captured_view.error());
       auto runtime = std::make_shared<Window>();
-      runtime->captured_range = captured_view.value().display_dynamic_range;
+      if (!prepared.value().original.composed_hdr.has_value()) {
+        auto captured_view = snapshot.target_display_id.value == 0
+            ? FrameCropper::view(*snapshot.frozen_desktop, snapshot.selection)
+            : FrameCropper::view_display(*snapshot.frozen_desktop,
+                                        snapshot.target_display_id,
+                                        snapshot.selection);
+        if (!captured_view)
+          return Result<std::shared_ptr<Window>, Error>::failure(captured_view.error());
+        runtime->captured_range = captured_view.value().display_dynamic_range;
+      }
       runtime->prepared = std::move(prepared.value());
       runtime->backend = std::move(backend.value());
       runtime->session = std::make_shared<AnalysisSession>(
@@ -197,29 +198,24 @@ void WindowsQtAnalyzerController::install(std::shared_ptr<Window> runtime) {
       [window_guard] { if (window_guard) window_guard->refresh_presentation(); },
       [window_guard,diagnostics](Error error) {
         record_diagnostic_failure(diagnostics.get(),"analysis.display_state",error);
-        if (window_guard) window_guard->show_display_error(readable_error(error));
-      }, [window_guard] { if (window_guard) window_guard->clear_display_error(); });
+        if (window_guard) window_guard->set_display_binding_error(readable_error(error));
+      }, [window_guard] { if (window_guard) window_guard->set_display_binding_error({}); },
+      {[weak_runtime, diagnostics](Error error) {
+          const auto current = weak_runtime.lock();
+          if (!current || !current->widget) return;
+          record_diagnostic_failure(diagnostics.get(), "analysis.present.async", error);
+          current->presenter_error_reported = true;
+          current->widget->show_display_error(readable_error(error));
+        }, [weak_runtime] {
+          const auto current = weak_runtime.lock();
+          if (!current || !current->widget) return;
+          current->presenter_error_reported = false;
+          current->widget->clear_display_error();
+        }});
   if (!attached) {
     record_diagnostic_failure(diagnostics.get(),"analysis.display_attach",attached.error());
-    window->show_error(readable_error(attached.error()));
+    window->set_display_binding_error(readable_error(attached.error()));
   }
-  set_windows_analysis_presenter_error_callback(
-      *runtime->backend.presenter, [guard, weak_runtime, gate](Error error) {
-        gate->post([guard, weak_runtime, error] {
-          const auto current = weak_runtime.lock();
-          if (!guard || !current || !current->widget)
-            return;
-          record_diagnostic_failure(guard->diagnostics_.get(),
-                                    "analysis.present.async", error);
-          // Hidden/locked surfaces can exhaust the bounded drawable retry;
-          // preserve the old frame and let exposure retry without a banner.
-          const auto reason = error.safe_context.find("reason");
-          if (reason != error.safe_context.end() &&
-              reason->second == "drawable_retry_exhausted")
-            return;
-          current->widget->show_error(readable_error(error));
-        });
-      });
   window->set_request_handler(
       [runtime, gate, diagnostics](analysis::Request request) {
         const auto revision = request.revision;
@@ -268,9 +264,8 @@ void WindowsQtAnalyzerController::install(std::shared_ptr<Window> runtime) {
       runtime->presenter_error_reported = true;
       record_diagnostic_failure(guard->diagnostics_.get(), "analysis.present",
                                 result.error());
-      runtime->widget->show_error(readable_error(result.error()));
-    } else if (result)
-      runtime->presenter_error_reported = false;
+      runtime->widget->show_display_error(readable_error(result.error()));
+    }
   }, EmptyOverlayPolicy::omit);
   window->set_preferences_changed([guard](std::string json) {
     if (!guard || guard->shutting_down_)
@@ -305,9 +300,16 @@ void WindowsQtAnalyzerController::export_from(
   original.pq_diffuse_white = settings.pq_diffuse_white;
   original.hdr_pq_precision = settings.hdr_pq_precision;
   original.ultra_hdr_jpeg_quality = settings.ultra_hdr_jpeg_quality;
+  const bool export_original = action == analysis::ExportAction::copy_original ||
+                               action == analysis::ExportAction::save_original;
+  if (export_original && original.composed_hdr.has_value()) {
+    const auto command = copy ? UiCommand::copy_and_close : UiCommand::save_default;
+    const auto error = export_preflight_error(original, command, diagnostics_.get(), "analysis.export_preflight");
+    runtime->widget->set_preflight_error(error.value_or(QString{}));
+    if (error) return;
+  }
   runtime->widget->set_export_busy(true);
-  if (action == analysis::ExportAction::copy_original ||
-      action == analysis::ExportAction::save_original) {
+  if (export_original) {
     submit_export(runtime, copy, std::move(original));
     return;
   }
@@ -326,7 +328,7 @@ void WindowsQtAnalyzerController::export_from(
           if (snapshot)
             guard->submit_export(runtime, copy, std::move(snapshot.value()));
           else {
-            runtime->widget->set_export_busy(false);
+            runtime->widget->finish_export(false);
             runtime->widget->show_error(readable_error(snapshot.error()));
             record_diagnostic_failure(guard->diagnostics_.get(),
                                       "analysis.report", snapshot.error());
@@ -334,7 +336,7 @@ void WindowsQtAnalyzerController::export_from(
         });
       });
   if (!queued) {
-    runtime->widget->set_export_busy(false);
+    runtime->widget->finish_export(false);
     runtime->widget->show_error(qtTrId("analyzer.error.queue_analysis"));
   }
 }
@@ -342,10 +344,13 @@ void WindowsQtAnalyzerController::export_from(
 void WindowsQtAnalyzerController::submit_export(
     std::shared_ptr<Window> runtime, bool copy,
     ExportSnapshot snapshot) {
-  auto adapted = windows_snapshot_with_capture_range(snapshot,
-                                                     runtime->captured_range);
+  // A cross-display original retains its per-piece decision. A report from
+  // that original classifies its own composed content.
+  auto adapted = runtime->prepared.original.composed_hdr.has_value()
+      ? Result<ExportSnapshot, Error>::success(std::move(snapshot))
+      : windows_snapshot_with_capture_range(snapshot, runtime->captured_range);
   if (!adapted) {
-    runtime->widget->set_export_busy(false);
+    runtime->widget->finish_export(false);
     runtime->widget->show_error(readable_error(adapted.error()));
     record_diagnostic_failure(diagnostics_.get(), "analysis.export",
                               adapted.error());
@@ -357,16 +362,12 @@ void WindowsQtAnalyzerController::submit_export(
       [runtime](ExportCompletionCoordinator::Outcome result) {
         if (!runtime->widget)
           return;
-        runtime->widget->set_export_busy(false);
+        runtime->widget->finish_export(export_was_delivered(result));
         if (!result)
           runtime->widget->show_error(readable_error(result.error()));
       }, runtime->widget);
-  if (!accepted && runtime->widget) {
-    runtime->widget->set_export_busy(false);
-    runtime->widget->show_error(
-        /*% "Could not queue the export. Try again." */ qtTrId(
-            "analyzer.error.queue_export"));
-  }
+  if (!accepted && runtime->widget)
+    runtime->widget->export_submission_rejected();
 }
 
 void WindowsQtAnalyzerController::flush_preferences() {
@@ -405,8 +406,6 @@ void WindowsQtAnalyzerController::shutdown() {
   prepare_executor_.drain();
   for (const auto &weak : windows_)
     if (auto runtime = weak.lock()) {
-      set_windows_analysis_presenter_error_callback(*runtime->backend.presenter,
-                                                    {});
       runtime->session->stop();
       // Destruction is used only after application-level confirmation, or the
       // process event loop has ended. Never force-close an interactive window.

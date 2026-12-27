@@ -15,6 +15,16 @@ prepare_work(PixelSize size, std::span<const std::array<float, 4>> source,
 Result<ResultData, Error>
 analyze_cpu(PixelSize size, std::span<const std::array<float, 4>> source,
             std::span<const std::array<float, 4>> work, const Request &request);
+struct WorkTile {
+  PixelRect rect;
+  FloatImage source, work;
+};
+// Work samples include the Gaussian support outside rect, but the returned
+// arrays contain only the requested pixels in global row-major order.
+[[nodiscard]] Result<WorkTile, Error> read_work_tile(
+    const LinearSource& source, PixelRect rect, const Settings& settings);
+[[nodiscard]] Result<ResultData, Error> analyze_tiled_cpu(
+    const LinearSource& source, const Request& request, const ResultData* reuse = nullptr);
 // Explicit small ROI result reconstruction for native sample readback.
 SampleResult summarize_sample(PixelSize full_size, const SampleRequest &sample,
                               const Request &request, Rect bounds,

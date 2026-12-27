@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
       "Minimum supported macOS version")
 endif()
 
-project(HDRShot VERSION 0.2.8 LANGUAGES CXX)
+project(HDRShot VERSION 0.2.9 LANGUAGES CXX)
 set(HDRSHOT_UPDATE_TEST_VERSION "" CACHE STRING "Isolated update POC version; requires testing build")
 if(HDRSHOT_UPDATE_TEST_VERSION)
   if(NOT HDRSHOT_UPDATE_TESTING OR NOT HDRSHOT_UPDATE_TEST_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -57,7 +57,7 @@ set(UHDR_ENABLE_GLES OFF CACHE BOOL "" FORCE)
 set(UHDR_ENABLE_HEIF OFF CACHE BOOL "" FORCE)
 set(UHDR_WRITE_XMP ON CACHE BOOL "" FORCE)
 set(UHDR_WRITE_ISO ON CACHE BOOL "" FORCE)
-set(UHDR_MAX_DIMENSION 16384 CACHE STRING "Maximum Ultra HDR image dimension" FORCE)
+set(UHDR_MAX_DIMENSION 24576 CACHE STRING "Maximum Ultra HDR image dimension" FORCE)
 if(MSVC)
   # Upstream's BUILD_FOR_WINUI switch selects the parent's DLL CRT for a
   # static codec. It does not add WinUI; Qt and bundled libjpeg use /MD too.
@@ -239,6 +239,7 @@ hdrshot_enable_warnings(hdrshot_multi_display_preview)
 add_library(hdrshot_export_workflow STATIC
   src/application/clean_content_cache.cpp
   src/application/async_clean_content_cache.cpp
+  src/application/desktop_composite.cpp
   src/application/export_workflow.cpp
   src/application/export_completion_coordinator.cpp
 )
@@ -249,6 +250,8 @@ target_link_libraries(hdrshot_export_workflow
     hdrshot_default_save_workflow
     hdrshot_build_metadata
     hdrshot_frame_cropper
+    hdrshot_geometry
+    hdrshot_ultra_hdr_input
     hdrshot_annotation_renderer
     hdrshot_png
     hdrshot_output_policy
@@ -288,7 +291,8 @@ endif()
 target_link_libraries(hdrshot_analysis_core PUBLIC hdrshot_core hdrshot_color)
 target_include_directories(hdrshot_analysis_core PUBLIC src)
 hdrshot_enable_warnings(hdrshot_analysis_core)
-add_library(hdrshot_analysis_cpu STATIC src/platform/cpu/cpu_analysis_port.cpp)
+add_library(hdrshot_analysis_cpu STATIC src/platform/cpu/cpu_analysis_port.cpp
+  src/platform/cpu/tiled_viewport.cpp)
 target_link_libraries(hdrshot_analysis_cpu PUBLIC hdrshot_analysis_core
   hdrshot_frame_cropper hdrshot_annotation_rasterizer hdrshot_ports)
 target_include_directories(hdrshot_analysis_cpu PUBLIC src)
@@ -343,6 +347,7 @@ target_include_directories(hdrshot_settings_workflow PUBLIC src)
 hdrshot_enable_warnings(hdrshot_settings_workflow)
 
 add_library(hdrshot_geometry STATIC
+  src/domain/geometry/desktop_layout.cpp
   src/domain/geometry/selection_model.cpp
   src/domain/geometry/window_selection.cpp
 )
@@ -358,8 +363,9 @@ add_library(hdrshot_annotation_model STATIC
 target_link_libraries(hdrshot_annotation_model PUBLIC hdrshot_core)
 target_include_directories(hdrshot_annotation_model PUBLIC src)
 hdrshot_enable_warnings(hdrshot_annotation_model)
-add_library(hdrshot_annotation_edit STATIC src/application/annotation_edit_service.cpp)
-target_link_libraries(hdrshot_annotation_edit PUBLIC hdrshot_annotation_model hdrshot_annotation_rasterizer hdrshot_ports hdrshot_core)
+add_library(hdrshot_annotation_edit STATIC src/application/annotation_edit_service.cpp
+  src/application/desktop_annotations.cpp)
+target_link_libraries(hdrshot_annotation_edit PUBLIC hdrshot_geometry hdrshot_annotation_model hdrshot_annotation_rasterizer hdrshot_ports hdrshot_core)
 target_include_directories(hdrshot_annotation_edit PUBLIC src)
 hdrshot_enable_warnings(hdrshot_annotation_edit)
 
@@ -465,12 +471,24 @@ if(HDRSHOT_ENABLE_QT_HOST)
     set_tests_properties(hdrshot_analyzer_scope_regression_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
   endif()
 
+  add_library(hdrshot_qt_export_preflight STATIC src/ui/qt/export_preflight.cpp)
+  target_link_libraries(hdrshot_qt_export_preflight PUBLIC Qt6::Core hdrshot_export_workflow PRIVATE Qt6::Gui)
+  if(APPLE)
+    target_sources(hdrshot_qt_export_preflight PRIVATE src/platform/macos/macos_physical_memory.cpp)
+  elseif(WIN32)
+    target_sources(hdrshot_qt_export_preflight PRIVATE src/platform/windows/windows_physical_memory.cpp)
+  else()
+    target_sources(hdrshot_qt_export_preflight PRIVATE src/platform/unknown_physical_memory.cpp)
+  endif()
+  hdrshot_enable_warnings(hdrshot_qt_export_preflight)
+
   add_library(hdrshot_qt_pinned_screenshot STATIC
     src/ui/qt/pinned_screenshot_window.cpp
     src/ui/qt/pinned_screenshot_preview.cpp
     src/platform/qt/qt_pinned_screenshot_controller.cpp)
   target_link_libraries(hdrshot_qt_pinned_screenshot PUBLIC
-    hdrshot_qt_analyzer_ui hdrshot_analysis_application hdrshot_export_workflow hdrshot_input_mapper)
+    hdrshot_qt_analyzer_ui hdrshot_analysis_application hdrshot_export_workflow hdrshot_input_mapper
+    PRIVATE hdrshot_qt_export_preflight)
   target_include_directories(hdrshot_qt_pinned_screenshot PUBLIC src)
   hdrshot_enable_warnings(hdrshot_qt_pinned_screenshot)
   if(BUILD_TESTING)
@@ -499,13 +517,17 @@ if(HDRSHOT_ENABLE_QT_HOST)
   hdrshot_enable_warnings(hdrshot_freetype_text_rasterizer)
 
   add_library(hdrshot_qt_overlay_ui STATIC
+    src/application/selection_history.cpp
+    src/platform/qt/qt_selection_history.cpp
     src/ui/qt/overlay_editor_widget.cpp
+    src/ui/qt/desktop_overlay_session.cpp
     src/ui/qt/toolbar_combo_box.cpp
     src/ui/qt/save_success_feedback.cpp
     src/ui/qt/recording_overlay.cpp
   )
   target_link_libraries(hdrshot_qt_overlay_ui
     PUBLIC hdrshot_recording_session hdrshot_annotation_edit hdrshot_annotation_model hdrshot_annotation_rasterizer hdrshot_geometry hdrshot_input_mapper hdrshot_capture_session hdrshot_export_workflow hdrshot_analysis_core Qt6::Widgets
+    PRIVATE hdrshot_qt_export_preflight
   )
   target_include_directories(hdrshot_qt_overlay_ui PUBLIC src)
   hdrshot_enable_warnings(hdrshot_qt_overlay_ui)
@@ -538,14 +560,27 @@ if(HDRSHOT_ENABLE_QT_HOST)
 
   if(BUILD_TESTING)
     add_executable(hdrshot_qt_overlay_host_tests tests/qt_overlay_host_tests.cpp)
+    # Exercise the Windows native-to-Qt hit test on all development hosts.
+    add_executable(hdrshot_windows_overlay_input_tests tests/windows_overlay_input_tests.cpp)
+    target_link_libraries(hdrshot_windows_overlay_input_tests PRIVATE Qt6::Widgets)
+    target_include_directories(hdrshot_windows_overlay_input_tests PRIVATE src tests)
+    hdrshot_enable_warnings(hdrshot_windows_overlay_input_tests)
+    add_test(NAME hdrshot_windows_overlay_input_tests COMMAND hdrshot_windows_overlay_input_tests)
+    set_tests_properties(hdrshot_windows_overlay_input_tests PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)
     add_executable(hdrshot_recording_overlay_tests tests/recording_overlay_tests.cpp)
     target_link_libraries(hdrshot_recording_overlay_tests PRIVATE hdrshot_qt_overlay_ui hdrshot_interaction_controller)
     target_include_directories(hdrshot_recording_overlay_tests PRIVATE tests)
     hdrshot_enable_warnings(hdrshot_recording_overlay_tests)
     add_test(NAME hdrshot_recording_overlay_tests COMMAND hdrshot_recording_overlay_tests)
     set_tests_properties(hdrshot_recording_overlay_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)
+    # Qt separates platform arguments with ':', so avoid Windows drive letters.
+    configure_file(tests/recording_displays.json recording_displays.json COPYONLY)
+    add_test(NAME hdrshot_recording_trigger_display_tests COMMAND hdrshot_recording_overlay_tests --trigger-display)
+    set_tests_properties(hdrshot_recording_trigger_display_tests PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen:configfile=recording_displays.json" TIMEOUT 10)
     add_executable(hdrshot_save_success_feedback_tests tests/save_success_feedback_tests.cpp)
-    target_link_libraries(hdrshot_save_success_feedback_tests PRIVATE hdrshot_qt_overlay_ui)
+    target_link_libraries(hdrshot_save_success_feedback_tests PRIVATE hdrshot_qt_overlay_ui hdrshot_qt_diagnostics)
     target_include_directories(hdrshot_save_success_feedback_tests PRIVATE tests)
     if(APPLE)
       foreach(native_test hdrshot_save_success_feedback_tests hdrshot_analyzer_ui_tests)
@@ -563,7 +598,8 @@ if(HDRSHOT_ENABLE_QT_HOST)
       set_tests_properties(hdrshot_macos_save_feedback_window_contract PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=cocoa" SKIP_RETURN_CODE 77 TIMEOUT 30)
     endif()
-    target_link_libraries(hdrshot_qt_overlay_host_tests PRIVATE hdrshot_qt_overlay_ui hdrshot_interaction_controller)
+    target_link_libraries(hdrshot_qt_overlay_host_tests PRIVATE hdrshot_qt_overlay_ui
+        hdrshot_interaction_controller hdrshot_qt_diagnostics)
     target_include_directories(hdrshot_qt_overlay_host_tests PRIVATE tests)
     hdrshot_enable_warnings(hdrshot_qt_overlay_host_tests)
     add_test(NAME hdrshot_qt_overlay_host_tests COMMAND hdrshot_qt_overlay_host_tests)
@@ -653,6 +689,12 @@ if(HDRSHOT_ENABLE_QT_HOST)
     add_test(NAME hdrshot_settings_window_english_tests
       COMMAND hdrshot_settings_window_tests --english-language-regression)
 
+    add_executable(hdrshot_selection_history_tests tests/selection_history_tests.cpp)
+    target_link_libraries(hdrshot_selection_history_tests PRIVATE hdrshot_qt_overlay_ui)
+    target_include_directories(hdrshot_selection_history_tests PRIVATE tests)
+    hdrshot_enable_warnings(hdrshot_selection_history_tests)
+    add_test(NAME hdrshot_selection_history_tests COMMAND hdrshot_selection_history_tests)
+
     add_executable(hdrshot_overlay_editor_widget_tests
       tests/overlay_editor_widget_tests.cpp
     )
@@ -691,7 +733,7 @@ if(APPLE)
   add_library(hdrshot_macos_analysis STATIC src/platform/macos/macos_analysis_backend.mm)
   target_include_directories(hdrshot_macos_analysis PUBLIC src)
   target_compile_options(hdrshot_macos_analysis PRIVATE -fobjc-arc)
-  target_link_libraries(hdrshot_macos_analysis PUBLIC hdrshot_analysis_core
+  target_link_libraries(hdrshot_macos_analysis PUBLIC hdrshot_analysis_core hdrshot_analysis_cpu
     hdrshot_macos_gpu_source hdrshot_frame_cropper hdrshot_annotation_rasterizer
     "-framework AppKit" "-framework Metal" "-framework QuartzCore" "-framework Foundation")
   hdrshot_enable_warnings(hdrshot_macos_analysis)
@@ -736,6 +778,7 @@ if(APPLE)
   )
   target_link_libraries(hdrshot_macos_capture_ports
     PUBLIC hdrshot_ports hdrshot_macos_capture_adapter hdrshot_geometry hdrshot_capture_progress
+    PRIVATE "-framework ColorSync"
   )
   target_include_directories(hdrshot_macos_capture_ports PUBLIC src)
   target_compile_options(hdrshot_macos_capture_ports PRIVATE -fobjc-arc)
@@ -940,7 +983,8 @@ if(APPLE)
       src/platform/macos/macos_qt_analyzer_controller.mm)
     target_compile_options(hdrshot_macos_qt_analyzer PRIVATE -fobjc-arc)
     target_link_libraries(hdrshot_macos_qt_analyzer PUBLIC hdrshot_analysis_application
-      hdrshot_qt_analyzer_ui hdrshot_macos_analysis hdrshot_macos_export_pixel_processor)
+      hdrshot_qt_analyzer_ui hdrshot_macos_analysis hdrshot_macos_export_pixel_processor
+      PRIVATE hdrshot_qt_export_preflight)
     hdrshot_enable_warnings(hdrshot_macos_qt_analyzer)
     if(BUILD_TESTING)
       add_executable(hdrshot_macos_pinned_screenshot_tests tests/macos_pinned_screenshot_tests.mm)
@@ -1112,7 +1156,8 @@ if(APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/macos/HDRShotInfo.plist.in"
       OUTPUT_NAME "SeriousShot"
     )
-    target_link_libraries(hdrshot_macos_qt_overlay_poc PRIVATE hdrshot_qt_update)
+    include(cmake/macos/sparkle.cmake)
+    hdrshot_embed_sparkle(hdrshot_macos_qt_overlay_poc)
     add_custom_command(TARGET hdrshot_macos_qt_overlay_poc POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:hdrshot_macos_qt_overlay_poc>/Contents/Resources/licenses"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/licenses/libsodium-LICENSE.txt"
@@ -1319,6 +1364,28 @@ if(BUILD_TESTING)
   hdrshot_enable_warnings(hdrshot_export_workflow_tests)
   add_test(NAME hdrshot_export_workflow_tests COMMAND hdrshot_export_workflow_tests)
 
+  add_executable(hdrshot_desktop_composite_tests tests/desktop_composite_tests.cpp)
+  target_link_libraries(hdrshot_desktop_composite_tests PRIVATE hdrshot_analysis_application
+    hdrshot_analysis_cpu hdrshot_ultra_hdr_codec ${HDRSHOT_ULTRAHDR_TARGET})
+  target_include_directories(hdrshot_desktop_composite_tests PRIVATE tests)
+  target_include_directories(hdrshot_desktop_composite_tests SYSTEM PRIVATE
+    "$<TARGET_PROPERTY:core,INCLUDE_DIRECTORIES>")
+  hdrshot_enable_warnings(hdrshot_desktop_composite_tests)
+  add_test(NAME hdrshot_desktop_composite_tests COMMAND hdrshot_desktop_composite_tests)
+
+  add_executable(hdrshot_desktop_preview_coverage_tests tests/desktop_preview_coverage_tests.cpp)
+  target_link_libraries(hdrshot_desktop_preview_coverage_tests PRIVATE
+      hdrshot_export_workflow hdrshot_annotation_edit)
+  target_include_directories(hdrshot_desktop_preview_coverage_tests PRIVATE tests)
+  hdrshot_enable_warnings(hdrshot_desktop_preview_coverage_tests)
+  add_test(NAME hdrshot_desktop_preview_coverage_tests COMMAND hdrshot_desktop_preview_coverage_tests)
+
+  add_executable(hdrshot_desktop_layout_tests tests/desktop_layout_tests.cpp)
+  target_link_libraries(hdrshot_desktop_layout_tests PRIVATE hdrshot_geometry)
+  target_include_directories(hdrshot_desktop_layout_tests PRIVATE tests)
+  hdrshot_enable_warnings(hdrshot_desktop_layout_tests)
+  add_test(NAME hdrshot_desktop_layout_tests COMMAND hdrshot_desktop_layout_tests)
+
   add_executable(hdrshot_geometry_tests tests/selection_model_tests.cpp)
   target_link_libraries(hdrshot_geometry_tests PRIVATE hdrshot_geometry)
   target_include_directories(hdrshot_geometry_tests PRIVATE tests)
@@ -1331,6 +1398,28 @@ if(BUILD_TESTING)
   hdrshot_enable_warnings(hdrshot_window_selection_tests)
   add_test(NAME hdrshot_window_selection_tests COMMAND hdrshot_window_selection_tests)
   set_tests_properties(hdrshot_window_selection_tests PROPERTIES TIMEOUT 10)
+
+  # The same Windows record projection can run with synthetic DWM records
+  # on any build host. Enumeration and HWND access stay in the native port.
+  add_executable(hdrshot_windows_window_mapping_tests tests/windows_window_mapping_tests.cpp
+      src/platform/windows/windows_window_mapping.cpp)
+  target_link_libraries(hdrshot_windows_window_mapping_tests PRIVATE hdrshot_geometry)
+  target_include_directories(hdrshot_windows_window_mapping_tests PRIVATE tests)
+  hdrshot_enable_warnings(hdrshot_windows_window_mapping_tests)
+  add_test(NAME hdrshot_windows_window_mapping_tests COMMAND hdrshot_windows_window_mapping_tests)
+  set_tests_properties(hdrshot_windows_window_mapping_tests PROPERTIES TIMEOUT 10)
+
+  add_executable(hdrshot_windows_frame_feedback_tests tests/windows_frame_feedback_tests.cpp)
+  target_include_directories(hdrshot_windows_frame_feedback_tests PRIVATE src tests)
+  hdrshot_enable_warnings(hdrshot_windows_frame_feedback_tests)
+  add_test(NAME hdrshot_windows_frame_feedback_tests COMMAND hdrshot_windows_frame_feedback_tests)
+  set_tests_properties(hdrshot_windows_frame_feedback_tests PROPERTIES TIMEOUT 10)
+
+  add_executable(hdrshot_windows_preview_upload_tests tests/windows_preview_upload_tests.cpp)
+  target_link_libraries(hdrshot_windows_preview_upload_tests PRIVATE hdrshot_annotation_rasterizer)
+  target_include_directories(hdrshot_windows_preview_upload_tests PRIVATE tests)
+  hdrshot_enable_warnings(hdrshot_windows_preview_upload_tests)
+  add_test(NAME hdrshot_windows_preview_upload_tests COMMAND hdrshot_windows_preview_upload_tests)
 
   add_executable(hdrshot_overlay_input_recovery_tests tests/overlay_input_recovery_tests.cpp)
   target_include_directories(hdrshot_overlay_input_recovery_tests PRIVATE src tests)
@@ -1666,6 +1755,7 @@ if(WIN32)
     # these real glyphs, visual fixtures measure missing-glyph rectangles.
     set_property(TEST hdrshot_analyzer_ui_tests hdrshot_analyzer_scope_regression_tests
       hdrshot_settings_window_tests hdrshot_settings_window_english_tests hdrshot_recording_overlay_tests
+      hdrshot_recording_trigger_display_tests
       APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
   endif()
 endif()

@@ -4,6 +4,7 @@
 #include "platform/macos/macos_login_startup_port.hpp"
 #include "platform/macos/macos_launch_origin.hpp"
 #include "platform/macos/macos_quit_filter.hpp"
+#include "platform/macos/update/macos_sparkle.hpp"
 #include "platform/qt/qt_gui_instance_guard.hpp"
 #include "platform/macos/macos_magnifier_card_presenter.hpp"
 #include "platform/qt/update/qt_update_runtime.hpp"
@@ -17,6 +18,8 @@
 #include "platform/macos/macos_qt_nonactivating_window.hpp"
 #include "platform/macos/macos_qt_status_menu.hpp"
 #include "ui/qt/qt_overlay_host.hpp"
+#include "platform/qt/qt_selection_history.hpp"
+#include "ui/qt/overlay_hotkey_pause.hpp"
 #include "platform/macos/macos_qt_window_activation.hpp"
 #include "platform/qt/qt_export_task_executor.hpp"
 #include "application/capture_session.hpp"
@@ -147,7 +150,7 @@ class MacApplicationShell final {
       : app_(app), restart_request_(restart_request),
         hotkey_(std::make_unique<hdrshot::MacGlobalHotkeyPort>()),
         export_executor_(dispatch_context_),
-        save_feedback_(nullptr, hdrshot::configure_macos_save_feedback_window),
+        save_feedback_(nullptr, hdrshot::configure_macos_save_feedback_window, hdrshot::reveal_macos_saved_file),
         clipboard_(std::make_shared<hdrshot::MacClipboardPort>()),
         file_store_(std::make_shared<hdrshot::PosixFileStorePort>()),
         file_dialog_(std::make_shared<hdrshot::MacFileDialogPort>()),
@@ -185,6 +188,8 @@ class MacApplicationShell final {
     const auto log_started = session_log->start(std::string(hdrshot::build_timestamp()), "macOS");
     if (!log_started) print_error(log_started.error());
     diagnostics_ = std::move(session_log);
+    save_feedback_.set_diagnostics(diagnostics_.get());
+    selection_history_ = hdrshot::open_selection_history(paths.data, diagnostics_);
     capture_ = std::make_shared<hdrshot::MacCapturePort>(diagnostics_);
     settings_store_ = std::make_unique<hdrshot::QtSettingsStorePort>(
         paths.config.toStdString(), kDefaultGlobalHotkey, paths.pictures.toStdString());
@@ -284,10 +289,11 @@ class MacApplicationShell final {
     initialize_recording();
     std::cout << "appShellReady=1 hotkey=" << settings_.global_capture_hotkey
               << " settingsPath=" << paths.config.toStdString() << '\n';
-    auto update_native=hdrshot::update::native_installer();
-    auto update_identity=hdrshot::update::runtime_identity(update_native->install_identity());
-    updater_=std::make_unique<hdrshot::update::Runtime>(std::move(update_identity),std::move(update_native),
-        [this]{return bool(capture_session_) || (recording_ && recording_->busy()) || export_executor_.pending() || (analyzer_&&analyzer_->has_windows()) || (pinned_&&pinned_->has_windows());},[this]{return shutdown();});
+    auto update_native = hdrshot::update::native_installer();
+    auto update_identity = hdrshot::update::runtime_identity(update_native->install_identity());
+    updater_ = std::make_unique<hdrshot::update::Runtime>(
+        std::move(update_identity), std::move(update_native), [this] { return restart_busy(); },
+        [this] { return shutdown(); }, nullptr, hdrshot::update::make_macos_sparkle_driver());
     updater_->set_interactive_presentation_enabled(false);
     updater_->start();
     return true;
@@ -299,7 +305,8 @@ class MacApplicationShell final {
   }
 
   bool shutdown() {
-    if (shutting_down_ || close_confirmation_active_) return false;
+    if (shutting_down_ || close_confirmation_active_ || (updater_ && updater_->quit_blocked()))
+      return false;
     close_confirmation_active_ = true;
     const bool can_close = !analyzer_ || analyzer_->close_windows();
     close_confirmation_active_ = false;
@@ -317,7 +324,7 @@ class MacApplicationShell final {
     } else {
       recording_shutdown_ready_ = true;
     }
-    if (hotkey_registered_) {
+    if (hotkey_registered_ && !capture_hotkey_pause_.paused()) {
       const auto unregistered = hotkey_->unregister_hotkey();
       if (!unregistered) {
         std::cerr << "Global hotkey unregister failed: ";
@@ -490,17 +497,25 @@ class MacApplicationShell final {
     }, recording_screens});
   }
 
-  hdrshot::UiRestartOutcome restart_application(hdrshot::UiLanguage language) {
-    if (shutting_down_ || close_confirmation_active_ || restart_request_ || (recording_ && recording_->busy()) || capture_lifecycle_.active() || capture_session_ ||
-        (capture_ && capture_->busy()) || export_executor_.pending() ||
+  bool restart_busy() const {
+    // Include capture teardown, outstanding screenshot publication on the UI
+    // thread, recording finalization and pending analyzer/pin preparations.
+    return shutting_down_ || close_confirmation_active_ || restart_request_ ||
+        capture_recording_exclusion_.blocks_recording() || capture_recording_exclusion_.blocks_capture() ||
+        export_executor_.pending() ||
         (analyzer_ && (analyzer_->has_windows() || analyzer_->has_pending_work())) ||
-        (pinned_ && pinned_->has_windows()) ||
-        (updater_ && (updater_->barrier_active() || updater_->update_operation_active())))
+        (pinned_ && pinned_->has_windows());
+  }
+
+  hdrshot::UiRestartOutcome restart_application(hdrshot::UiLanguage language) {
+    if (!updater_)
       return hdrshot::UiRestartOutcome::busy;
-    auto request = hdrshot::make_application_restart_request(language, language_runtime_);
-    if (!shutdown()) return hdrshot::UiRestartOutcome::cancelled;
-    restart_request_ = std::move(request);
-    return hdrshot::UiRestartOutcome::accepted;
+    return updater_->request_language_restart([this, language] {
+      auto request = hdrshot::make_application_restart_request(language, language_runtime_);
+      if (!shutdown()) return false;
+      restart_request_ = std::move(request);
+      return true;
+    });
   }
 
   bool initialize_language() {
@@ -727,7 +742,7 @@ class MacApplicationShell final {
   bool request_export(
       const hdrshot::UiCommand command, hdrshot::ExportSnapshot snapshot,
       QtOverlayHost::ExportCompleted completed, QWidget *source) {
-    if (shutting_down_) {
+    if (shutting_down_ || (updater_ && updater_->barrier_active())) {
       completed(hdrshot::ExportWorkflow::cancel(snapshot));
       return false;
     }
@@ -800,6 +815,7 @@ class MacApplicationShell final {
     std::vector<hdrshot::DisplayPreviewEndpoint> endpoints;
     display_overlays_.clear();
     auto input_recovery = std::make_shared<hdrshot::OverlayInputRecovery>();
+    auto navigation = std::make_shared<hdrshot::SelectionHistoryNavigation>(selection_history_);
     for (NSScreen* screen in screens) {
       const auto native_display_id = display_id(screen);
       QScreen* qt_screen = find_qt_screen(native_display_id);
@@ -822,6 +838,7 @@ class MacApplicationShell final {
         host->deleteLater(); finish_capture(); return;
       }
       host->set_diagnostics(diagnostics_);
+      host->set_history_navigation(navigation);
       host->set_text_rasterizer(text_rasterizer_, text_editor_font_family_);
       host->set_background_clean_composition(export_executor_, export_pixel_processor_);
       host->set_annotation_preview_optimization(true);
@@ -985,16 +1002,23 @@ class MacApplicationShell final {
               finish_capture(session_id);
               return;
             }
+            if (hotkey_registered_)
+              capture_hotkey_pause_.suspend(*hotkey_, input_platform_, settings_.global_capture_hotkey, diagnostics_.get());
+            recording_hotkey_pause_.suspend(recording_hotkey_, input_platform_, active_recording_hotkey_, diagnostics_.get());
             auto operation_sequence = std::make_shared<std::atomic<std::uint64_t>>(
                 payload.present_receipt.operation_id.value + 1U);
+            std::vector<hdrshot::QtOverlayHost*> desktop_hosts;
             for (auto& overlay : display_overlays_) {
               if (overlay.host != nullptr) {
+                desktop_hosts.push_back(overlay.host);
                 overlay.host->activate_capture(
                     payload, overlay.preview, operation_sequence);
                 hdrshot::record_diagnostic_stage(diagnostics_.get(), session_id, operation_id,
                     "overlay", "shown", "success", {{"displayId", std::to_string(overlay.display_id.value)}});
               }
             }
+            hdrshot::DesktopOverlaySession::attach(desktop_hosts, diagnostics_.get(),
+                                                  session_id, operation_id);
           });
     });
   }
@@ -1031,6 +1055,16 @@ class MacApplicationShell final {
     multi_preview_.reset();
     display_overlays_.clear();
     catalog_.reset();
+    if (!shutting_down && !shutting_down_) {
+      if (!capture_hotkey_pause_.restore(*hotkey_, settings_.global_capture_hotkey, diagnostics_.get())) {
+        hotkey_registered_ = false;
+        tray_->showMessage(qtTrId("tray.macos.shortcut_unavailable"), qtTrId("tray.macos.change_shortcut"));
+      }
+      if (!recording_hotkey_pause_.restore(recording_hotkey_, active_recording_hotkey_, diagnostics_.get())) {
+        active_recording_hotkey_.clear();
+        tray_->showMessage(QStringLiteral("SeriousShot"), hdrshot::recording_shortcut_failure_message());
+      }
+    }
     save_feedback_.set_capture_active(false);
     capture_recording_exclusion_.screenshot_released();
     std::cout << "captureSessionReturnedToResident=1\n";
@@ -1067,9 +1101,11 @@ class MacApplicationShell final {
   hdrshot::QtExportTaskExecutor export_executor_;
   std::unique_ptr<hdrshot::ExportCompletionCoordinator> completion_;
   hdrshot::SaveSuccessFeedback save_feedback_;
+  std::shared_ptr<hdrshot::SelectionHistory> selection_history_;
   std::unique_ptr<hdrshot::MacQtAnalyzerController> analyzer_;
   std::unique_ptr<hdrshot::QtPinnedScreenshotController> pinned_;
   bool hotkey_registered_{};
+  hdrshot::OverlayHotkeyPause capture_hotkey_pause_, recording_hotkey_pause_;
   bool recording_shutdown_ready_{};
   bool export_shutdown_ready_{};
   bool settings_over_recording_{};

@@ -28,6 +28,7 @@ class WindowsGlobalHotkeyPort final : public GlobalHotkeyPort, public QAbstractN
   void set_trigger_handler(HotkeyTriggerHandler handler) override;
   // Time of the original WM_HOTKEY in GetTickCount64 milliseconds.
   void set_timestamped_handler(std::function<void(std::uint64_t)> handler);
+  [[nodiscard]] const std::string& active_hotkey() const { return current_; }
   Result<HotkeyReceipt,Error> register_hotkey(std::string hotkey) override;
   Result<HotkeyReceipt,Error> replace_hotkey(std::string hotkey) override;
   Result<HotkeyReceipt,Error> unregister_hotkey() override;

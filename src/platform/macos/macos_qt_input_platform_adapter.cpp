@@ -152,26 +152,7 @@ std::optional<UiCommand> MacQtInputPlatformAdapter::fixed_overlay_command(
     const QKeyEvent& event,
     const FocusContext focus,
     const CompletionBindings bindings) const {
-  Key key{Key::unknown};
-  switch (event.key()) {
-    case Qt::Key_Escape: key = Key::escape; break;
-    case Qt::Key_Return:
-    case Qt::Key_Enter: key = Key::enter; break;
-    case Qt::Key_S: key = Key::s; break;
-    case Qt::Key_Y: key = Key::y; break;
-    case Qt::Key_Z: key = Key::z; break;
-    default: break;
-  }
-  const auto modifiers = event.modifiers();
-  return InputMapper::map(KeyEvent{
-      focus,
-      key,
-      KeyModifiers{
-          (modifiers & Qt::ControlModifier) != 0,
-          (modifiers & Qt::AltModifier) != 0,
-          (modifiers & Qt::ShiftModifier) != 0,
-      },
-  }, bindings);
+  return InputMapper::map(overlay_key(event, focus), bindings);
 }
 
 }  // namespace hdrshot

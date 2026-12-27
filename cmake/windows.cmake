@@ -82,25 +82,31 @@ if(HDRSHOT_ENABLE_QT_HOST)
       hdrshot_windows_analysis hdrshot_qt_diagnostics Qt6::Core dwmapi dcomp)
   target_compile_definitions(hdrshot_windows_color_roundtrip_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   add_library(hdrshot_windows_qt_ports STATIC src/platform/windows/windows_qt_ports.cpp
+      src/platform/windows/windows_qt_save_feedback.cpp
+      src/platform/windows/windows_window_mapping.cpp
       src/platform/windows/windows_window_catalog.cpp)
-  target_link_libraries(hdrshot_windows_qt_ports PUBLIC hdrshot_windows_capture hdrshot_input_mapper Qt6::Widgets PRIVATE dwmapi)
+  target_link_libraries(hdrshot_windows_qt_ports PUBLIC hdrshot_windows_capture hdrshot_input_mapper Qt6::Widgets PRIVATE dwmapi ole32 shell32)
   target_compile_definitions(hdrshot_windows_qt_ports PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_qt_ports)
+  if(TARGET hdrshot_save_success_feedback_tests)
+    target_link_libraries(hdrshot_save_success_feedback_tests PRIVATE hdrshot_windows_qt_ports)
+  endif()
   add_library(hdrshot_windows_qt_analyzer STATIC src/platform/windows/windows_qt_analyzer_controller.cpp)
   target_link_libraries(hdrshot_windows_qt_analyzer PUBLIC hdrshot_analysis_application
       hdrshot_qt_analyzer_ui hdrshot_windows_analysis hdrshot_windows_d3d_export
       hdrshot_windows_display_state
       hdrshot_qt_overlay_ui hdrshot_qt_diagnostics hdrshot_qt_settings
-      PRIVATE hdrshot_windows_qt_ports)
+      PRIVATE hdrshot_windows_qt_ports hdrshot_qt_export_preflight)
   target_compile_definitions(hdrshot_windows_qt_analyzer PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_qt_analyzer)
   add_library(hdrshot_windows_qt_pinned_screenshot STATIC
       src/platform/windows/windows_pinned_decoration.cpp
+      src/platform/windows/windows_pinned_gestures.cpp
       src/platform/windows/windows_qt_pinned_screenshot.cpp)
   target_link_libraries(hdrshot_windows_qt_pinned_screenshot PUBLIC
       hdrshot_qt_pinned_screenshot hdrshot_windows_analysis hdrshot_windows_color
       hdrshot_windows_display_state
-      PRIVATE windowsapp CoreMessaging dwmapi dcomp d2d1)
+      PRIVATE windowsapp CoreMessaging dwmapi dcomp d2d1 ole32 uuid)
   target_compile_definitions(hdrshot_windows_qt_pinned_screenshot PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_qt_pinned_screenshot)
   include("${CMAKE_CURRENT_LIST_DIR}/windows_vpl.cmake")
@@ -197,6 +203,15 @@ if(HDRSHOT_ENABLE_QT_HOST)
     hdrshot_enable_warnings(hdrshot_windows_exit_safety_tests)
     add_test(NAME hdrshot_windows_exit_safety_tests COMMAND hdrshot_windows_exit_safety_tests)
     set_tests_properties(hdrshot_windows_exit_safety_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 60 RUN_SERIAL TRUE)
+    add_executable(hdrshot_windows_pinned_gestures_tests tests/windows_pinned_gestures_tests.cpp)
+    target_link_libraries(hdrshot_windows_pinned_gestures_tests PRIVATE
+        hdrshot_windows_qt_pinned_screenshot hdrshot_analysis_cpu)
+    target_include_directories(hdrshot_windows_pinned_gestures_tests PRIVATE tests)
+    target_compile_definitions(hdrshot_windows_pinned_gestures_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    hdrshot_enable_warnings(hdrshot_windows_pinned_gestures_tests)
+    add_test(NAME hdrshot_windows_pinned_gestures_tests COMMAND hdrshot_windows_pinned_gestures_tests)
+    set_tests_properties(hdrshot_windows_pinned_gestures_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 30 RUN_SERIAL TRUE)
     add_executable(hdrshot_windows_pinned_screenshot_tests tests/windows_pinned_screenshot_tests.cpp)
     target_link_libraries(hdrshot_windows_pinned_screenshot_tests PRIVATE
         hdrshot_windows_qt_pinned_screenshot hdrshot_windows_d3d_export hdrshot_analysis_cpu
@@ -219,6 +234,8 @@ if(HDRSHOT_ENABLE_QT_HOST)
     set_tests_properties(hdrshot_windows_analyzer_hwnd_smoke_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 30 SKIP_RETURN_CODE 77)
     add_test(NAME hdrshot_windows_analyzer_startup_tests COMMAND hdrshot_windows_analyzer_hwnd_smoke_tests --verify-startup)
     set_tests_properties(hdrshot_windows_analyzer_startup_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 90 SKIP_RETURN_CODE 77)
+    add_test(NAME hdrshot_windows_analyzer_export_tests COMMAND hdrshot_windows_analyzer_hwnd_smoke_tests --verify-original-exports)
+    set_tests_properties(hdrshot_windows_analyzer_export_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 60 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
     add_executable(hdrshot_windows_native_input_tests tests/windows_native_input_tests.cpp)
     target_link_libraries(hdrshot_windows_native_input_tests PRIVATE hdrshot_windows_qt_ports
         hdrshot_windows_analysis hdrshot_qt_analyzer_ui hdrshot_analysis_cpu)
@@ -238,6 +255,13 @@ if(HDRSHOT_ENABLE_QT_HOST)
     add_test(NAME hdrshot_windows_overlay_replay_tests COMMAND hdrshot_windows_overlay_session_tests --message-replay)
     set_tests_properties(hdrshot_windows_overlay_replay_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 45 RUN_SERIAL TRUE)
+    option(HDRSHOT_TEST_PHYSICAL_DESKTOP "Show test overlays at a Windows monitor seam" OFF)
+    if(HDRSHOT_TEST_PHYSICAL_DESKTOP)
+      add_test(NAME hdrshot_windows_physical_desktop_replay_tests
+          COMMAND hdrshot_windows_overlay_session_tests --physical-desktop-replay)
+      set_tests_properties(hdrshot_windows_physical_desktop_replay_tests PROPERTIES
+          ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 45 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME hdrshot_windows_magnifier_screen_tests COMMAND hdrshot_windows_overlay_session_tests --visual-readings)
     set_tests_properties(hdrshot_windows_magnifier_screen_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 45 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
@@ -277,7 +301,7 @@ if(BUILD_TESTING)
   target_include_directories(hdrshot_windows_display_mode_tests PRIVATE src tests)
   add_test(NAME hdrshot_windows_display_mode_tests COMMAND hdrshot_windows_display_mode_tests)
   add_executable(hdrshot_windows_gpu_source_tests tests/windows_gpu_source_tests.cpp)
-  target_link_libraries(hdrshot_windows_gpu_source_tests PRIVATE hdrshot_windows_capture)
+  target_link_libraries(hdrshot_windows_gpu_source_tests PRIVATE hdrshot_windows_capture hdrshot_export_workflow)
   target_include_directories(hdrshot_windows_gpu_source_tests PRIVATE tests)
   add_test(NAME hdrshot_windows_gpu_source_tests COMMAND hdrshot_windows_gpu_source_tests)
   set_tests_properties(hdrshot_windows_gpu_source_tests PROPERTIES TIMEOUT 30)

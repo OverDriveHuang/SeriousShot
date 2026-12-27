@@ -1262,6 +1262,7 @@ RecordingOverlay::~RecordingOverlay() {
   update_surfaces(false, false, false);
   clear_window_registration();
   delete toolbar_;
+  feedback_.set_recording_active(false);
 }
 
 void RecordingOverlay::activate(QWidget& window) {
@@ -1742,6 +1743,10 @@ void RecordingOverlay::update(const RecordingSessionState& state) {
   update_selection_feedback(state);
   const bool selecting = state.phase == RecordingPhase::selecting;
   const bool retry = selecting && shortcut_phase_ != state.phase && state.selection;
+  // open() and start() notify before showing the surfaces or starting the
+  // recorder. A failed attempt returns to selection, where retry hides it again.
+  if (shortcut_phase_ != state.phase)
+    feedback_.set_recording_active(state.phase != RecordingPhase::idle && !retry);
   const auto target = state.selection ? std::optional{state.selection->display.id} : std::nullopt;
   const auto range = state.selection ? state.selection->display.dynamic_range : DisplayDynamicRange::unknown;
   if (shortcut_phase_ != state.phase || shortcut_audio_ != state.audio ||

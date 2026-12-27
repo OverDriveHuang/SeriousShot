@@ -112,9 +112,32 @@ AnnotationDocument AnnotationDocument::empty() {
   return AnnotationDocument{};
 }
 
-void AnnotationDocument::refresh_history_flags() {
+Result<bool,Error> AnnotationDocument::set_grid(AnnotationGrid grid, Projection projection) {
+  grid_ = grid;
+  projection_ = std::move(projection);
+  return refresh_history_flags();
+}
+
+Result<bool,Error> AnnotationDocument::refresh_history_flags() {
   current_.undo_available = !undo_stack_.empty();
   current_.redo_available = !redo_stack_.empty();
+  if (projection_) {
+    visible_ = current_;
+    auto& objects = visible_.objects;
+    auto kept = objects.begin();
+    for (auto it=objects.begin();it!=objects.end();++it) {
+      auto keep = projection_(*it);
+      if (!keep) return keep;
+      if (!keep.value()) continue;
+      if (kept!=it) *kept=std::move(*it);
+      ++kept;
+    }
+    objects.erase(kept,objects.end());
+    if (visible_.selected_object_id &&
+        find_object(objects, *visible_.selected_object_id) == objects.end())
+      visible_.selected_object_id.reset();
+  }
+  return Result<bool,Error>::success(true);
 }
 
 Result<AnnotationDocument, Error> AnnotationDocument::apply(
@@ -137,7 +160,8 @@ Result<AnnotationDocument, Error> AnnotationDocument::apply(
     next.current_ = next.undo_stack_.back();
     next.undo_stack_.pop_back();
     next.current_.revision = next_revision;
-    next.refresh_history_flags();
+    if (auto projected=next.refresh_history_flags(); !projected)
+      return Result<AnnotationDocument,Error>::failure(projected.error());
     return Result<AnnotationDocument, Error>::success(std::move(next));
   }
 
@@ -156,26 +180,44 @@ Result<AnnotationDocument, Error> AnnotationDocument::apply(
     next.current_ = next.redo_stack_.back();
     next.redo_stack_.pop_back();
     next.current_.revision = next_revision;
-    next.refresh_history_flags();
+    if (auto projected=next.refresh_history_flags(); !projected)
+      return Result<AnnotationDocument,Error>::failure(projected.error());
     return Result<AnnotationDocument, Error>::success(std::move(next));
   }
 
   if (const auto* select = std::get_if<SelectAnnotation>(&command); select != nullptr) {
     if (select->object_id.has_value() &&
-        find_object(document.current_.objects, select->object_id.value()) ==
-            document.current_.objects.end()) {
+        find_object(document.snapshot().objects, select->object_id.value()) ==
+            document.snapshot().objects.end()) {
       return Result<AnnotationDocument, Error>::failure(
           object_error(ErrorCode::object_not_found, select->object_id.value()));
     }
     auto next = document;
     next.current_.selected_object_id = select->object_id;
     next.current_.revision = document.current_.revision + 1;
-    next.refresh_history_flags();
+    if (auto projected=next.refresh_history_flags(); !projected)
+      return Result<AnnotationDocument,Error>::failure(projected.error());
     return Result<AnnotationDocument, Error>::success(std::move(next));
   }
 
   auto next = document;
   auto candidate = document.current_;
+  // Only the edited object changes coordinate systems. Off-canvas objects stay
+  // in the document (and in undo/redo) but cannot be selected or modified.
+  if (document.projection_) {
+    const auto id = std::visit([](const auto& action) -> std::optional<ObjectId> {
+      if constexpr (requires { action.object_id; }) return action.object_id;
+      else return std::nullopt;
+    },command);
+    if (id) {
+      const auto& objects = document.snapshot().objects;
+      auto visible = find_object(objects,*id);
+      if (visible == objects.end())
+        return Result<AnnotationDocument, Error>::failure(
+            object_error(ErrorCode::object_not_found,*id));
+      *find_object(candidate.objects,*id) = *visible;
+    }
+  }
   const auto mutation = std::visit(
       [&candidate](const auto& typed_command) -> std::optional<Error> {
         using Command = std::decay_t<decltype(typed_command)>;
@@ -371,11 +413,14 @@ Result<AnnotationDocument, Error> AnnotationDocument::apply(
     return Result<AnnotationDocument, Error>::failure(mutation.value());
   }
 
+  if (std::holds_alternative<CreateAnnotation>(command))
+    candidate.objects.back().grid = document.grid_;
   next.undo_stack_.push_back(document.current_);
   next.redo_stack_.clear();
   candidate.revision = document.current_.revision + 1;
   next.current_ = std::move(candidate);
-  next.refresh_history_flags();
+  if (auto projected=next.refresh_history_flags(); !projected)
+    return Result<AnnotationDocument,Error>::failure(projected.error());
   return Result<AnnotationDocument, Error>::success(std::move(next));
   } catch (const std::bad_alloc&) {
     return Result<AnnotationDocument,Error>::failure({ErrorCode::state_inconsistent,

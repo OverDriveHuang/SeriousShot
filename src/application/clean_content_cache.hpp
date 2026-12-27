@@ -1,6 +1,7 @@
 #pragma once
 #include "ports/clean_composition_port.hpp"
 #include <mutex>
+#include <optional>
 
 namespace hdrshot {
 struct CleanContentSnapshot {
@@ -35,7 +36,7 @@ class CleanContentCache {
  private:
   std::shared_ptr<CleanCompositionPort> executor_;
   mutable std::mutex mutex_;
-  std::vector<AnnotationCoverageLayer> layers_;
+  std::optional<AnnotationRenderPlan> global_plan_;
   CleanContentRef current_;
   std::shared_ptr<const AnnotationRenderPlan> last_plan_;
   CleanContentCounters counters_;

@@ -23,6 +23,8 @@ src/ui/qt/analyzer_swatch_panel.cpp
 src/ui/qt/analyzer_window.cpp
 src/ui/qt/capture_error_message.hpp
 src/ui/qt/capture_magnifier_panel.hpp
+src/ui/qt/desktop_overlay_session.cpp
+src/ui/qt/export_preflight.cpp
 src/ui/qt/overlay_editor_widget.cpp
 src/ui/qt/pinned_screenshot_preview.cpp
 src/ui/qt/pinned_screenshot_window.cpp

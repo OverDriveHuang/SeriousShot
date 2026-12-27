@@ -3,6 +3,7 @@
 #include "ports/analysis_port.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace hdrshot {
 class DiagnosticsPort;
@@ -31,6 +32,11 @@ windows_analysis_presentation_status(const AnalysisPresenterPort &presenter);
 // work. Clearing the handler synchronizes with an in-progress delivery.
 void set_windows_analysis_presenter_error_callback(
     AnalysisPresenterPort &presenter, std::function<void(Error)> callback);
+// Dispatch only. On the GUI thread acknowledge the same event before
+// changing a banner. A null error is an actual successful recovery frame.
+using WindowsFrameCallback = std::function<void(std::uint64_t, std::optional<Error>)>;
+void set_windows_frame_callback(AnalysisPresenterPort &presenter, WindowsFrameCallback callback);
+bool acknowledge_windows_frame(AnalysisPresenterPort &presenter, std::uint64_t frame, bool success);
 // Event-driven target invalidation; the worker refreshes only its display LUT.
 void invalidate_windows_analysis_display(AnalysisPresenterPort &presenter);
 // UI-side binding publishes immutable display state. A null snapshot suspends

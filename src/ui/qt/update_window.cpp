@@ -53,6 +53,11 @@ QString localized_detail(const View &view) {
         detail = detail.arg(QString::fromStdString(rollback_version->second),
                             reason);
       }
+    } else if (const auto reason = context.find("reason");
+               reason != context.end() && (reason->second == "sparkle_signature_fields" ||
+                                            reason->second == "sparkle_feed_signature")) {
+      // Every client validates the entire catalog, including other platforms.
+      detail = qtTrId("update.detail.mac.invalid");
     }
   }
   for (std::size_t i = 0; i < view.manual_open_count; ++i)
@@ -62,7 +67,8 @@ QString localized_detail(const View &view) {
   return detail;
 }
 } // namespace
-UpdateWindow::UpdateWindow(QWidget *parent) : QWidget(parent, Qt::Window) {
+UpdateWindow::UpdateWindow(QWidget *parent, bool restart_after_install)
+    : QWidget(parent, Qt::Window), restart_after_install_(restart_after_install) {
   setObjectName("softwareUpdateWindow");
   setWindowTitle(/*% "Software Update" */ qtTrId("update.title"));
   setMinimumSize(400, 300);
@@ -221,7 +227,9 @@ void UpdateWindow::set_view(const View &view) {
     status = /*% "Install the downloaded update?" */ qtTrId(
         "update.install_question");
     secondary_->setText(/*% "Later" */ qtTrId("update.later"));
-    action = /*% "Install" */ qtTrId("update.install");
+    action = restart_after_install_
+                 ? /*% "Install and Restart" */ qtTrId("update.install_restart")
+                 : /*% "Install" */ qtTrId("update.install");
     enabled = !view.busy;
     if (view.error) {
       status =
@@ -246,12 +254,27 @@ void UpdateWindow::set_view(const View &view) {
     }
     break;
   case Phase::preparing:
-    status = /*% "Checking install requirements…" */ qtTrId(
-        "update.preparing_install");
+    if (view.installation_pending) {
+      status = /*% "Waiting for the installer…" */ qtTrId("update.install_pending");
+      //% "If macOS asks for permission, respond to the prompt. Even if you canceled, wait for confirmation. Don’t force quit SeriousShot."
+      detail = qtTrId("update.detail.mac.install_pending");
+    } else {
+      status = /*% "Checking install requirements…" */ qtTrId(
+          "update.preparing_install");
+      if (restart_after_install_)
+        detail = /*% "Closing this window won’t cancel the update." */ qtTrId(
+            "update.install_continues");
+    }
     enabled = false;
     break;
   case Phase::installing:
-    status = /*% "Installing and restarting…" */ qtTrId("update.installing");
+    if (view.installation_pending) {
+      status = /*% "Waiting for SeriousShot to quit…" */ qtTrId("update.quit_pending");
+      //% "If SeriousShot doesn’t restart automatically, choose “Quit SeriousShot” from the menu bar. Don’t force quit."
+      detail = qtTrId("update.detail.mac.quit_pending");
+    } else {
+      status = /*% "Installing and restarting…" */ qtTrId("update.installing");
+    }
     enabled = false;
     break;
   case Phase::check_failed:

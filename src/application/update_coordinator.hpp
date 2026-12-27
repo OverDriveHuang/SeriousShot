@@ -9,6 +9,10 @@ public:
   void trigger(std::int64_t now, bool cold = false, bool manual = false);
   void tick(std::int64_t now);
   void install();
+  // A delay notification does not settle the outstanding installation.
+  void installation_pending();
+  // An asynchronous installer can fail after accepting the handoff.
+  void installation_failed(const Error &);
   void later();
   void cancel();
   void manual_open_result(Result<bool, Error>);
@@ -22,6 +26,7 @@ private:
   void publish();
   void set_detail(std::string text, DetailKind kind = DetailKind::literal);
   void set_detail(const Error &error);
+  void set_install_error(const Error &);
   Identity identity_;
   Effects &effects_;
   Schedule schedule_;

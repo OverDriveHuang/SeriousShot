@@ -4,7 +4,9 @@
 #include "application/analysis_workflow.hpp"
 #include "platform/macos/macos_analysis_backend.hpp"
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
+#include "platform/qt/qt_export_delivery.hpp"
 #include "ui/qt/analyzer_window.hpp"
+#include "ui/qt/export_preflight.hpp"
 #include <QApplication>
 #include <QPointer>
 #include <chrono>
@@ -274,9 +276,16 @@ void MacQtAnalyzerController::export_from(
   original.pq_diffuse_white = settings.pq_diffuse_white;
   original.hdr_pq_precision = settings.hdr_pq_precision;
   original.ultra_hdr_jpeg_quality = settings.ultra_hdr_jpeg_quality;
+  const bool export_original = action == analysis::ExportAction::copy_original ||
+                               action == analysis::ExportAction::save_original;
+  if (export_original && original.composed_hdr.has_value()) {
+    const auto command = copy ? UiCommand::copy_and_close : UiCommand::save_default;
+    const auto error = export_preflight_error(original, command, diagnostics_.get(), "analysis.export_preflight");
+    runtime->widget->set_preflight_error(error.value_or(QString{}));
+    if (error) return;
+  }
   runtime->widget->set_export_busy(true);
-  if (action == analysis::ExportAction::copy_original ||
-      action == analysis::ExportAction::save_original) {
+  if (export_original) {
     submit_export(runtime, copy, std::move(original));
     return;
   }
@@ -297,7 +306,7 @@ void MacQtAnalyzerController::export_from(
                 guard->submit_export(runtime, copy,
                                      std::move(snapshot.value()));
               else {
-                runtime->widget->set_export_busy(false);
+                runtime->widget->finish_export(false);
                 runtime->widget->show_error(readable_error(snapshot.error()));
                 record_diagnostic_failure(guard->diagnostics_.get(),
                                           "analysis.report", snapshot.error());
@@ -306,7 +315,7 @@ void MacQtAnalyzerController::export_from(
             Qt::QueuedConnection);
       });
   if (!queued) {
-    runtime->widget->set_export_busy(false);
+    runtime->widget->finish_export(false);
     runtime->widget->show_error(
         /*% "Could not queue the analysis image. Try again." */ qtTrId("analyzer.error.queue_analysis"));
   }
@@ -315,16 +324,20 @@ void MacQtAnalyzerController::export_from(
 void MacQtAnalyzerController::submit_export(
     const std::shared_ptr<Window> &runtime, bool copy,
     ExportSnapshot snapshot) {
-  export_request_(copy ? UiCommand::copy_and_close : UiCommand::save_default,
-                  std::move(snapshot),
-                  [runtime](ExportCompletionCoordinator::Outcome result) {
-                    if (!runtime->widget)
-                      return;
-                    runtime->widget->set_export_busy(false);
-                    if (!result)
-                      runtime->widget->show_error(
-                          readable_error(result.error()));
-                  }, runtime->widget);
+  // Save As can run a nested event loop and destroy the handler owning runtime.
+  const auto window = runtime->widget;
+  const bool accepted = export_request_(
+      copy ? UiCommand::copy_and_close : UiCommand::save_default,
+      std::move(snapshot),
+      [runtime](ExportCompletionCoordinator::Outcome result) {
+        if (!runtime->widget)
+          return;
+        runtime->widget->finish_export(export_was_delivered(result));
+        if (!result)
+          runtime->widget->show_error(readable_error(result.error()));
+      }, window);
+  if (!accepted && window)
+    window->export_submission_rejected();
 }
 
 void MacQtAnalyzerController::flush_preferences() {

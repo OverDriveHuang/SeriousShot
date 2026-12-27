@@ -38,7 +38,10 @@ float4 ps(Vertex v):SV_Target {
   float3 p3=pixels.Load(int3(xy,0)).rgb;
   uint clean_index=0;
   [branch] if (has_annotations != 0) clean_index=clean_indices[xy.y*width+xy.x];
-  if(clean_index>0) p3=clean_colors[clean_index-1].rgb;
+  if(clean_index>0) {
+    float4 clean=clean_colors[clean_index-1];
+    p3=clean.w>0.0 ? clean.rgb+clean.w*min(p3,0.0.xxx) : clean.rgb;
+  }
   bool inside=selection.z>0 && selection.w>0 && int(xy.x)>=selection.x && int(xy.y)>=selection.y &&
       int(xy.x)<selection.x+selection.z && int(xy.y)<selection.y+selection.w;
   p3*=inside?1.0:outside_factor;
@@ -491,7 +494,7 @@ struct WindowsD3DPreviewPresenter::Impl {
           auto cpu = materialize_annotation_plan(plan.value());
           if (!cpu) return Result<PresentReceipt,Error>::failure(cpu.error());
           has_annotations=!cpu.value().annotation_owned_spans.empty();
-          auto prepared = prepare_windows_annotation_upload(cpu.value());
+          auto prepared = prepare_windows_preview_upload(cpu.value());
           if (!prepared) return Result<PresentReceipt,Error>::failure(prepared.error());
           upload = std::move(prepared.value());
         } else {

@@ -370,6 +370,7 @@ Result<std::vector<WindowsDisplayInfo>, Error> enumerate_display_state(
         WindowsDisplayInfo info;
         info.monitor = reinterpret_cast<std::uintptr_t>(desc.Monitor);
         info.snapshot.id = DisplayId{static_cast<std::uint64_t>(info.monitor)};
+        info.snapshot.desktop_origin_in_pixels = true;
         info.physical_x = desc.DesktopCoordinates.left;
         info.physical_y = desc.DesktopCoordinates.top;
         info.snapshot.capture_size_px = {desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
@@ -430,7 +431,11 @@ Result<std::vector<WindowsDisplayInfo>, Error> enumerate_display_state(
         const LUID adapter{path.target_adapter_low, path.target_adapter_high};
         DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
         target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target), adapter, path.target_id};
-        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) info.friendly_name = utf8(target.monitorFriendlyDeviceName);
+        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) {
+          info.friendly_name = utf8(target.monitorFriendlyDeviceName);
+          if (target.monitorDevicePath[0])
+            info.snapshot.display_identity = "win:" + utf8(target.monitorDevicePath);
+        }
         const auto selected = read_target_mode(path, info.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
         info.detected_mode = selected.detected_mode;
         info.advanced_color_mode = selected.effective_mode;

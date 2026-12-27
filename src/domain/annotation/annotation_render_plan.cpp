@@ -1,6 +1,7 @@
 #include "domain/annotation/annotation_allocation_checkpoint.hpp"
 #include "domain/annotation/annotation_render_plan.hpp"
 #include "domain/annotation/annotation_geometry.hpp"
+#include "domain/annotation/annotation_pixel_plan_validator.hpp"
 #include "domain/annotation/brush_coverage_kernel.hpp"
 #include "domain/color/extended_p3_mapper.hpp"
 
@@ -16,6 +17,26 @@
 #include <vector>
 
 namespace hdrshot {
+bool AnnotationRenderPlan::same_coverage(const AnnotationRenderPlan& other) const {
+  return ordered_layers == other.ordered_layers &&
+         (preview_owned == other.preview_owned ||
+          (preview_owned && other.preview_owned && *preview_owned == *other.preview_owned));
+}
+
+void AnnotationPixelPlan::fill_source_gaps() {
+  source_visible_spans.clear();
+  auto it = annotation_owned_spans.begin();
+  for (int y = 0; y < output_size_px.height; ++y) {
+    int x = 0;
+    while (it != annotation_owned_spans.end() && it->y == y) {
+      if (it->x > x) source_visible_spans.push_back({y, x, it->x - x});
+      x = it->x + it->length;
+      ++it;
+    }
+    if (x < output_size_px.width) source_visible_spans.push_back({y, x, output_size_px.width - x});
+  }
+}
+
 struct AnnotationRenderPlan::Provenance {
   DocumentRevision revision;
   std::vector<AnnotationObject> objects;
@@ -32,7 +53,7 @@ void AnnotationRenderPlan::bind_source(
 }
 bool AnnotationRenderPlan::matches_source(
     const AnnotationDocumentSnapshot &document) const {
-  if (!provenance_ || provenance_->revision != document.revision ||
+  if (preview_owned || !provenance_ || provenance_->revision != document.revision ||
       source_document_revision != document.revision ||
       provenance_->output != output_size_px ||
       provenance_->selection != source_selection_rect_px ||
@@ -82,6 +103,19 @@ bool inside_selection(const PixelRect bounds, const PixelRect selection) {
          bounds.x >= selection.x && bounds.y >= selection.y &&
          bounds.right() <= selection.right() &&
          bounds.bottom() <= selection.bottom();
+}
+
+bool preview_fits(const AnnotationRenderPlan& plan, PixelRect clip) {
+  const auto from = plan.source_selection_rect_px;
+  if (!plan.ordered_layers.empty() || plan.preview_owned->empty() ||
+      plan.output_size_px != PixelSize{from.width, from.height}) return false;
+  for (const auto& span : *plan.preview_owned) {
+    const PixelRect bounds{span.x, span.y, span.length, 1};
+    if (!inside_selection(bounds, from) || !inside_selection(bounds, clip) ||
+        span.clean_composited || span.native_samples ||
+        span.preview_unmarked_weights.size() != span.edge_samples.size()) return false;
+  }
+  return true;
 }
 
 AnnotationObject selection_local_object(
@@ -772,14 +806,17 @@ AnnotationRenderPlanner::build(const AnnotationDocumentSnapshot &annotations,
           plan_error(ErrorCode::invalid_input, "annotation_out_of_selection", object.id));
     }
     const auto local_object = selection_local_object(object, selection_rect_px);
+    const auto object_scale = AnnotationScale::from(
+        object.fixed_pixels_per_dip > 0 ? object.fixed_pixels_per_dip : capture_pixels_per_dip);
+    if (!object_scale)
+      return Result<AnnotationRenderPlan, Error>::failure(
+          plan_error(ErrorCode::invalid_input, "invalid_object_scale", object.id));
     auto layer =
         local_object.kind == AnnotationKind::text
-            ? rasterize_text(local_object, capture_pixels_per_dip,
-                             text_rasterizer)
+            ? rasterize_text(local_object, object_scale.value().value(), text_rasterizer)
             : (coverage_cache
-                   ? coverage_cache->get(local_object, output_size_px,
-                                         plan.scale)
-                   : rasterize_shape(local_object, output_size_px, plan.scale));
+                   ? coverage_cache->get(local_object, output_size_px, object_scale.value())
+                   : rasterize_shape(local_object, output_size_px, object_scale.value()));
     if (!layer) {
       return Result<AnnotationRenderPlan, Error>::failure(layer.error());
     }
@@ -797,6 +834,9 @@ Result<AnnotationRenderPlan, Error> AnnotationRenderPlanner::rebase(
     return Result<AnnotationRenderPlan, Error>::failure(
         plan_error(ErrorCode::invalid_input, "invalid_rebase_selection"));
   }
+  if (render_plan.preview_owned && !preview_fits(render_plan, selection_rect_px))
+    return Result<AnnotationRenderPlan, Error>::failure(
+        plan_error(ErrorCode::invalid_input, "invalid_preview_rebase"));
   const PixelSize output_size_px{selection_rect_px.width,
                                  selection_rect_px.height};
   const auto delta_x = std::int64_t(render_plan.source_selection_rect_px.x) -
@@ -854,6 +894,23 @@ Result<AnnotationPixelPlan, Error> AnnotationRenderPlanner::build_pixel_plan(
   if (width > std::numeric_limits<std::size_t>::max() / height) {
     return Result<AnnotationPixelPlan, Error>::failure(
         plan_error(ErrorCode::invalid_input, "pixel_plan_size_overflow"));
+  }
+
+  if (render_plan.preview_owned) {
+    const auto selection = render_plan.source_selection_rect_px;
+    const auto invalid = [] {
+      return Result<AnnotationPixelPlan, Error>::failure(
+          plan_error(ErrorCode::invalid_input, "invalid_preview_ownership"));
+    };
+    if (!preview_fits(render_plan, selection)) return invalid();
+    AnnotationPixelPlan result{render_plan.source_document_revision, size, {}, *render_plan.preview_owned};
+    for (auto& span : result.annotation_owned_spans) {
+      span.x -= selection.x;
+      span.y -= selection.y;
+    }
+    result.fill_source_gaps();
+    if (!AnnotationPixelPlanValidator::valid(result)) return invalid();
+    return Result<AnnotationPixelPlan, Error>::success(std::move(result));
   }
 
   if (render_plan.ordered_layers.size() >=
@@ -960,9 +1017,7 @@ Result<AnnotationPixelPlan, Error> AnnotationRenderPlanner::build_pixel_plan(
         for(std::size_t j=first;j<active.size();++j) {
           const auto& run=*active[j];
           float alpha=run.opaque?1.F:float(run.span->coverage_at(std::size_t(x-run.span->x)))/255.F;
-          const auto& color=colors[run.layer_index];
-          for(int c=0;c<3;++c) value[c]=alpha*color[c]+(1.F-alpha)*value[c];
-          value[3]*=1.F-alpha;
+          apply_annotation_coverage(value, colors[run.layer_index], alpha);
         }
         samples.push_back(value);
       }

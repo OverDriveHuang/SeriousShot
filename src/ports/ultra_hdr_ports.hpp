@@ -16,7 +16,7 @@
 namespace hdrshot {
 
 inline constexpr double kUltraHdrReferenceWhiteNits = 203.0;
-inline constexpr std::int32_t kUltraHdrMaximumDimension = 16384;
+inline constexpr std::int32_t kUltraHdrMaximumDimension = 24576;
 
 struct UltraHdrInputRenderRequest {
   const SelectionRoiView* source{};
@@ -40,6 +40,9 @@ struct LinearDisplayP3HalfImage {
   // Optional paired SDR intent, tightly packed P3/sRGB RGBA8. Empty for
   // ordinary JPEG and for standalone callers using the CPU reference mapper.
   std::vector<std::uint8_t> sdr_rgba8{};
+  // Cross-display classification happens before combining different displays'
+  // clip policies. The true source and composed maxima remain quantitative.
+  std::optional<bool> composed_hdr{};
 };
 
 class UltraHdrInputRendererPort {
@@ -65,6 +68,8 @@ enum class JpegOutputKind { display_p3_sdr, ultra_hdr };
 }
 
 [[nodiscard]] inline JpegOutputKind jpeg_output_kind(const LinearDisplayP3HalfImage& image) {
+  if (image.composed_hdr)
+    return *image.composed_hdr ? JpegOutputKind::ultra_hdr : JpegOutputKind::display_p3_sdr;
   if (image.frozen_display_is_sdr) return JpegOutputKind::display_p3_sdr;
   return source_requires_hdr(image.source_visible_maximum_linear_component.value_or(
       image.maximum_linear_component), image.capture_sdr_tolerance)
