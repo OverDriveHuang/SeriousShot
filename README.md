@@ -1,12 +1,12 @@
 # SeriousShot · 严肃截图
 
-最后更新：2026-12-26 16:41:38 CST
+最后更新：2026-12-27 16:25:08 CST
 
 简体中文 · [English](README.en.md)
 
 SeriousShot 是适用于 macOS 和 Windows 的截图、标注和录屏工具。它能保留 HDR 高光，也会将 SDR 截图转换到 Display P3，并嵌入匹配的 ICC 配置。
 
-[下载 SeriousShot 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8) · Windows x64 ZIP 和 macOS arm64 DMG
+[下载 SeriousShot 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9) · Windows x64 ZIP 和 macOS arm64 DMG
 
 - **[截图放大镜](#截图放大镜)**　框选时放大指针周围的像素，查看坐标、线性 P3 和 nit 读数。
 - **[截图与标注](#截图与标注)**　在选区内画线、写字或添加形状，再复制、保存或贴到桌面。
@@ -32,7 +32,7 @@ HDR 呈现取决于查看器、系统和屏幕。查看 HDR PNG 需要支持 PQ�
 
 点击绿色图表按钮可打开分析器，点击图钉可将截图贴到桌面。工具栏也提供保存、另存为和复制。默认情况下，按 `Enter` 或双击选区会复制到剪贴板。
 
-### 开发版的跨屏截图与快捷键
+### 跨屏截图与快捷键
 
 一次拖动可以在多块屏幕上框选一个矩形，按系统桌面布局保存为一张图。不同像素密度下会放大较低密度的部分，保留高密度屏幕的细节。普通 JPEG 和 Ultra HDR JPEG 的宽、高各最多 24576 像素。录屏面板打开后，可以移到任意屏幕。按下鼠标开始画框或点选窗口时确定录制屏幕，拖过接缝也只录起笔屏内的区域。
 
@@ -79,7 +79,7 @@ HDR 呈现取决于查看器、系统和屏幕。查看 HDR PNG 需要支持 PQ�
 
 可同时保留多张贴图。新建贴图默认置顶，切换应用时仍显示在普通窗口上方。每张贴图都能独立缩放、平移、切换适应窗口或 1:1，也可以复制、保存或进入分析器。点击保存按钮旁的下拉箭头可另存为。将贴图收起为缩略图后，悬停即可预览。
 
-在开发版中，使用 Mac 触控板或 Windows 精确式触摸板，双指滑动可平移图片，捏合可围绕指针缩放。抬手后可以切换动作。平移过远时，图片沿越界方向回弹。关闭系统动画后，图片会直接归位。
+使用 Mac 触控板或 Windows 精确式触摸板，双指滑动可平移图片，捏合可围绕指针缩放。抬手后可以切换动作。平移过远时，图片沿越界方向回弹。关闭系统动画后，图片会直接归位。
 
 鼠标滚轮可缩放图片。在图片区域按住左键拖动，图片完整可见时移动窗口，部分超出窗口时移动图片。
 
@@ -157,17 +157,17 @@ SeriousShot 根据高光亮度和覆盖面积生成 SDR 基础图。少数亮点
 
 ### Windows 解压运行
 
-下载 [0.2.8 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
+下载 [0.2.9 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
 
 ### macOS 软件更新
 
-从 **0.2.8 或更早版本** 升级到首个内置 Sparkle 的版本时，仍要手动替换一次。0.1.5 起可在设置里检查更新并下载安装包。更早的版本请从发布页下载。
+从 **0.2.8 或更早版本** 升级到 0.2.9 时，仍要手动替换一次。0.1.5 起可在设置里检查更新并下载安装包。更早的版本请从发布页下载。
 
-装好内置 Sparkle 的版本后，SeriousShot 会在后台下载并校验完整安装包。点 **安装并重启**，应用会退出、在原位置安装并重新打开。点 **稍后** 或关闭提示，本次不会安装，平常退出也不会触发安装。录屏或其他工作未结束时，请先完成当前操作。macOS 可能要求授权。如果安装失败，可以重新检查更新，或从发布页下载完整 DMG。
+从 0.2.9 开始，SeriousShot 会在后台下载并校验完整安装包。点 **安装并重启**，Sparkle 会在原位置更新应用并重新打开。点 **稍后** 或关闭提示，本次不会安装，平常退出也不会触发安装。录屏或其他工作未结束时，请先完成当前操作。macOS 可能要求授权。如果安装失败，可以重新检查更新，或从发布页下载完整 DMG。
 
 ### macOS 安装与首次使用
 
-下载 [0.2.8 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
+下载 [0.2.9 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
 
 1. 打开下载的 **DMG**，把 **SeriousShot.app** 图标拖到 **Applications（应用程序）** 文件夹。
 2. 从“应用程序”启动 SeriousShot，设置截图快捷键与默认输出格式。不要直接从 DMG 中运行。

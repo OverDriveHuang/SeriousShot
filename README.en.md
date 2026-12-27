@@ -1,12 +1,12 @@
 # SeriousShot
 
-Last updated: 2026-12-26 16:41:38 CST
+Last updated: 2026-12-27 16:25:08 CST
 
 [简体中文](README.md) · English
 
 SeriousShot captures, annotates, and records the screen on macOS and Windows. It preserves HDR highlights and converts SDR screenshots to Display P3 with an embedded ICC profile.
 
-[Download SeriousShot 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8) · Windows x64 ZIP and macOS arm64 DMG
+[Download SeriousShot 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9) · Windows x64 ZIP and macOS arm64 DMG
 
 - **[Capture magnifier](#capture-magnifier)** — Zoom in as you select an area. Check pixel coordinates, linear P3 values, and readings in nits.
 - **[Capture and annotate](#capture-and-annotate)** — Draw, write, or add shapes before you copy, save, or pin a screenshot.
@@ -32,7 +32,7 @@ Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colo
 
 Click the green chart icon to **Analyze** or the pushpin to **Pin screenshot**. You can also save, choose Save As, or copy. By default, pressing `Enter` or double-clicking the selection copies it to the clipboard.
 
-### Multi-display capture and shortcuts in the development build
+### Multi-display capture and shortcuts
 
 Drag one rectangle across displays to capture a single image with the desktop layout intact. When pixel densities differ, SeriousShot enlarges the less dense areas to preserve detail on the denser displays. JPEG and Ultra HDR JPEG support up to 24,576 pixels on either axis. After opening the recording panel, move to any display. Pressing the mouse button to draw a rectangle or select a window chooses that display. The area stops at its edges, even if you drag onto another display.
 
@@ -79,7 +79,7 @@ To record HDR, first enable HDR for the selected display in Windows and show HDR
 
 Pin multiple screenshots to the desktop. New windows stay above ordinary windows by default, even when you switch apps. Pan or zoom each image, fit it to the window, or view it at 1:1. You can copy, save, or open it in the Analyzer. The arrow next to Save offers Save As. Collapse a window to a thumbnail and hover over it to preview the screenshot.
 
-In the development build, use a Mac trackpad or a Windows Precision Touchpad to pan with two fingers or pinch to zoom around the pointer. Lift your fingers to switch gestures. If you pan too far, the image springs back along the affected axis. With system animations disabled, it returns immediately.
+Use a Mac trackpad or a Windows Precision Touchpad to pan with two fingers or pinch to zoom around the pointer. Lift your fingers to switch gestures. If you pan too far, the image springs back along the affected axis. With system animations disabled, it returns immediately.
 
 Use the mouse wheel to zoom. Drag with the left mouse button to move the window when the whole image fits, or to pan when part of the image extends beyond the window.
 
@@ -153,20 +153,20 @@ In **Pinned**, set whether new windows stay on top and their initial short edge.
 
 ### Windows
 
-Download the [Windows x64 ZIP for 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
+Download the [Windows x64 ZIP for 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
 
 ### macOS
 
-Download the [macOS arm64 DMG for 0.2.8](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.8). It requires an Apple silicon Mac running macOS 15.5 or later.
+Download the [macOS arm64 DMG for 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9). It requires an Apple silicon Mac running macOS 15.5 or later.
 
 1. Open the DMG and drag **SeriousShot.app** into **Applications**.
 2. Launch SeriousShot from Applications and set the capture shortcut and output format.
 3. Press the capture shortcut. When prompted, allow SeriousShot in **System Settings → Privacy & Security → Screen & System Audio Recording**. Some macOS versions call this **Screen Recording**. Follow any system prompt to quit and reopen the app.
 4. Press the shortcut again, select an area, and add any annotations. Copy or save the result, or open the Analyzer.
 
-**Updating from 0.2.8 or earlier?** Replace the app manually once to get a version with Sparkle. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
+**Updating from 0.2.8 or earlier?** Replace the app manually once to install 0.2.9. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
 
-Once you have a version with Sparkle, SeriousShot downloads and verifies the full installer in the background. Choose **Install and Restart** to quit, update the app in place and reopen it. Choose **Later** or close the prompt to keep this version, even when you quit. Finish any recording or other active work first. macOS may ask for permission. If installation fails, check for updates again or download the full DMG from the releases page.
+Starting with 0.2.9, SeriousShot downloads and verifies the full installer in the background. Choose **Install and Restart** to let Sparkle update the app in place and reopen it. Choose **Later** or close the prompt to keep this version, even when you quit. Finish any recording or other active work first. macOS may ask for permission. If installation fails, check for updates again or download the full DMG from the releases page.
 
 The macOS app and DMG are signed with Apple Developer ID and notarized. If screen capture stops working after replacing the app and macOS still lists SeriousShot as allowed, follow these steps to renew the permission.
 
