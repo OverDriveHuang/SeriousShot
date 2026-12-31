@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "timestamp": "2026-12-31T17:50:47+08:00",
+  "timestamp": "2026-12-31T18:14:01+08:00",
   "files": {
     ".gitignore": {
       "sha256": "a597949325c45b4825a879e493f15b76ab5f4f3b8404d3fedde3c39c0c0f1d37",
@@ -811,7 +811,7 @@
       "mode": 420
     },
     "src/cast/worker.py": {
-      "sha256": "2c46fc04f457885f08208c474644796e207c20df1ef9674cb8d0a793daa3e729",
+      "sha256": "b47f953aeb64462dc06086fa60873b1d35e93d613959aacc59b2156eb0fc5fa8",
       "mode": 420
     },
     "src/core/build_metadata.hpp": {
@@ -2715,7 +2715,7 @@
       "mode": 420
     },
     "tests/cast/hold_receipts.py": {
-      "sha256": "13a9b9cde07504bf2fe9fd97b14d7e3353ecf7e6b686720b74c6257d8113b4cd",
+      "sha256": "ee4542ecb02c7934b5ef0220b052818f6a04dd16b722e28768096f05ee0524fd",
       "mode": 420
     },
     "tests/cast/macos_ffmpeg_runtime_probe.cpp": {
@@ -2763,7 +2763,7 @@
       "mode": 420
     },
     "tests/cast/test_hold_receipts.py": {
-      "sha256": "056c28810406df372c9973b92c423922b9d6ad32a7eba5439c08c16d4a819d46",
+      "sha256": "d363830582859237f930c8147279c0604f9152acf15f62eddbb173c97cc23300",
       "mode": 420
     },
     "tests/cast/test_legacy.py": {
@@ -2779,7 +2779,7 @@
       "mode": 420
     },
     "tests/cast/test_recovery.py": {
-      "sha256": "24a454534587f83c33b9000383327a1ef953d7c97bab1785be3c55bf338fbf66",
+      "sha256": "2bc69a9a11ebd850d431e086471bacd6fd8774ce4585c48e00a1fddb9a031e7d",
       "mode": 420
     },
     "tests/cast/test_recovery_trace.py": {
@@ -2791,7 +2791,7 @@
       "mode": 420
     },
     "tests/cast/test_ssm_transport.py": {
-      "sha256": "2d37c0b4713c8802c0bf00d90fdb219f59d4d698841c2eecc740f3d78f00cacc",
+      "sha256": "7bc3c104bc58eccd235f76f8aedc1b073a13e1f17e9b3566735a06a8d97fc6a5",
       "mode": 420
     },
     "tests/cast/test_wire.py": {
@@ -2943,7 +2943,7 @@
       "mode": 420
     },
     "tests/macos_cast_live_transport.hpp": {
-      "sha256": "d1d22313b9e98137eb30c63077be7a7954e080ff24cd443920ff676b420688c1",
+      "sha256": "22d8f06e74134600febebf3f22c4434f53099d6c3c40bcd94edbcb92217ad394",
       "mode": 420
     },
     "tests/macos_cast_live_trial.hpp": {
@@ -3451,7 +3451,7 @@
       "mode": 420
     },
     "tests/windows_cast_quiet.py": {
-      "sha256": "4afed5b610212c12e9e380ff7df529f843726db5333cc965afb458ff7208dad3",
+      "sha256": "3fdec0e9b107d66e1b34baa3e0b946cdd7c1d1b1391633a889b67634a1382d52",
       "mode": 420
     },
     "tests/windows_cast_quiet_verify.py": {

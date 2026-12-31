@@ -636,7 +636,7 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
     local, other = '192.0.2.3', '198.51.100.3'
     peer = ('192.0.2.2', 55003)
 
-    def setUp(self):
+    async def asyncSetUp(self):
         self.bound = Mock()
         self.bound.getsockname.return_value = (self.local, 55004)
         self.bound.sendto.side_effect = lambda data, addr: len(data)
@@ -646,8 +646,11 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
             socket=self.probe, AF_INET=socket.AF_INET, SOCK_DGRAM=socket.SOCK_DGRAM,
             IPPROTO_IP=socket.IPPROTO_IP)))
         self.bind = self.enterContext(patch.object(worker, 'udp_socket', return_value=self.bound))
-        self.now = worker.NOW()
+        self.now = asyncio.get_running_loop().time()
         self.loop = SimpleNamespace(time=lambda: self.now)
+        # Keep the media and loop epochs distinct, including during path retries.
+        self.enterContext(patch.object(worker, 'NOW', lambda: self.now + 86400.))
+        self.enterContext(patch.object(worker, '_video_path_time', self.loop.time))
         self.enterContext(patch.object(ssm, 'asyncio', SimpleNamespace(
             get_running_loop=lambda: self.loop, timeout_at=asyncio.timeout_at, sleep=asyncio.sleep)))
         self.enterContext(patch.object(ssm, 'native', None, create=True))
@@ -730,6 +733,8 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
         member.notify = Mock()
         self.addCleanup(member.close_video)
         member.open_video()
+        self.assertEqual(member.video_path.deadline, self.loop.time() + ssm.PROBE_TIMEOUT)
+        self.assertEqual(member.video_deadline, worker.NOW() + worker.FIRST_PICTURE)
         return member
 
     async def test_host_valid_token_retries_without_retargeting(self):
@@ -825,7 +830,7 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
                 if not restored:
                     self.sources = [self.local]
                     self.now += .25
-                    member.check_video_path(self.now)
+                    member.check_video_path(worker.NOW())
                     self.assertEqual(path.endpoint, self.peer)
                     self.assertEqual(self.lookups[-1], (self.peer, scope))
                 self.bound.sendto.assert_called_once_with(b'C' + challenge, self.peer)
@@ -864,16 +869,16 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
                 member, path, ready = await self.interrupted_path()
                 task, start = member.video_task, path.deadline - 3.
                 self.sources = [*failures, self.local]
-                member.video_ready(ready, self.now)
+                member.video_ready(ready, worker.NOW())
                 self.assertFalse(member.permits(member.admission, b'I', 0, 1, 0, 1))
                 for i in range(len(failures) + 1):
                     self.now = start + .5 + .25*i - .001
-                    member.check_video_path(self.now)
+                    member.check_video_path(worker.NOW())
                     self.assertEqual(len(self.lookups), 3+i)
                     self.assertIsNone(path.endpoint)
                     self.assertFalse(member.host.changed.is_set())
                     self.now = start + .5 + .25*i
-                    member.check_video_path(self.now)
+                    member.check_video_path(worker.NOW())
                 await asyncio.sleep(0)
                 self.assertTrue(task.cancelled())
                 self.assertIsNone(member.video_task)
@@ -897,7 +902,7 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
                     ready['challenge'] = bytes(b ^ 1 for b in path.challenge).hex()
                 if case == 'old_reply':
                     ready['generation'] -= 1
-                member.video_ready(ready, self.now)
+                member.video_ready(ready, worker.NOW())
                 if case == 'revoked':
                     member.host.budget.active.clear()
                 if case == 'new_generation':
@@ -910,7 +915,7 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
                     member.host.check_stop = Mock(side_effect=[False, True])
                 self.sources = [self.local]
                 self.now = path.deadline - 2.5
-                member.check_video_path(self.now)
+                member.check_video_path(worker.NOW())
                 self.assertIsNone(path.endpoint)
                 self.assertEqual(len(self.lookups), 4 if case == 'gate_during_lookup' else 3)
                 self.bound.sendto.assert_called_once()
@@ -921,7 +926,7 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
         for crosses in (False, True):
             with self.subTest(crosses=crosses):
                 member, path, ready = await self.interrupted_path()
-                member.video_ready(ready, self.now)
+                member.video_ready(ready, worker.NOW())
                 deadline = path.deadline
                 self.now = deadline - .01
                 if crosses:
@@ -929,14 +934,14 @@ class VideoRoutes(ViewerFixture, unittest.IsolatedAsyncioTestCase):
                         self.now = deadline
                         return True
                     with patch.object(ssm, 'probe_route', side_effect=slow_lookup):
-                        member.check_video_path(self.now)
+                        member.check_video_path(worker.NOW())
                 else:
                     self.sources = [self.other]
-                    member.check_video_path(self.now)
+                    member.check_video_path(worker.NOW())
                 self.assertIsNone(path.endpoint)
                 self.sources = [self.local]
                 self.now = deadline
-                member.check_video_path(self.now)
+                member.check_video_path(worker.NOW())
                 self.assertEqual(member.reason, 'timeout')
                 self.assertIsNone(member.video_path)
                 self.assertIsNone(path.endpoint)
@@ -1919,7 +1924,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
         listen, expected, other = local_socket(), local_socket(), local_socket()
         loop = asyncio.get_running_loop()
-        path = ssm.SendPath(None, listen, fixture.LOOP, worker.NOW())
+        path = ssm.SendPath(None, listen, fixture.LOOP, loop.time())
         self.addCleanup(path.close)
         port = listen.getsockname()
         token, challenge = path.token, path.challenge
@@ -1936,9 +1941,9 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await asyncio.wait_for(loop.sock_recvfrom(other, 100), .06)
         self.assertEqual(routes, [expected.getsockname()])
-        self.assertFalse(path.confirm(bytes(16), worker.NOW()))
+        self.assertFalse(path.confirm(bytes(16), loop.time()))
         self.assertFalse(path.confirm(challenge, path.deadline))
-        self.assertTrue(path.confirm(challenge, worker.NOW()))
+        self.assertTrue(path.confirm(challenge, loop.time()))
         self.assertEqual(path.endpoint, expected.getsockname())
 
     async def test_missing_library_and_both_profile_mismatches(self):

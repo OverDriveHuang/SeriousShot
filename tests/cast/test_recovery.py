@@ -7,8 +7,8 @@ from fixture import worker as w
 from test_budget import admitted, train
 
 
-def partial(n=2, target=1_000_000, device=30, sound=False):
-    b = w.Budget(4_000_000, 1_000_000, False, 30)
+def partial(n=2, target=1_000_000, device=30, sound=False, *, video_udp=False):
+    b = w.Budget(4_000_000, 1_000_000, False, 30, video_udp=video_udp)
     for k in range(n):
         b.request(0, k)
         seq = b.allow(0, k)
@@ -55,6 +55,25 @@ def host_round(b, tr, replies, now):
 
 
 class Recovery(unittest.TestCase):
+    def test_short_round_trip_starts_udp_recovery_but_zero_does_not(self):
+        if w.sys.platform == 'win32':
+            self.assertIs(w.NOW, w.time.perf_counter)
+        for rtt in (0., .001, .005):
+            with self.subTest(rtt=rtt), patch.object(w, 'NOW', return_value=0.):
+                b = partial(target=2_000_000, video_udp=True)
+                self.assertFalse(b.frozen)
+                pulse = w.Pulse()
+                now = w.HEARTBEAT + rtt
+                self.assertTrue(pulse.accept(pulse.ping(w.HEARTBEAT), now))
+                member = SimpleNamespace(active=True, suspended=True, controls=[], pulse=pulse,
+                                         flight=lambda: 0, link=SimpleNamespace(pending=lambda: False))
+                host = SimpleNamespace(budget=b, members={1: member}, changed=Mock())
+                w.Host.probes(host, now)
+                self.assertEqual(b.train is not None, rtt > 0)
+                if b.train:
+                    self.assertEqual(b.train.keys, (1,))
+                    self.assertIs(member.probe.train, b.train)
+
     def test_due_train_beats_network_and_device_at_same_tick(self):
         b = partial(target=2_000_000, device=15)
         for i in range(1,8):

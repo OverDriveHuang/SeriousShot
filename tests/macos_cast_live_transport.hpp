@@ -108,7 +108,7 @@ struct CastTransportTestAccess {
     const auto worker = selected.readAll();
     if (worker != expected.readAll() ||
         QCryptographicHash::hash(worker, QCryptographicHash::Sha256).toHex() !=
-            "2c46fc04f457885f08208c474644796e207c20df1ef9674cb8d0a793daa3e729") return false;
+            "b47f953aeb64462dc06086fa60873b1d35e93d613959aacc59b2156eb0fc5fa8") return false;
     const QString setupCode = "import sys,runpy,os;sys.path[:0]=[os.getcwd(),os.path.abspath('packages')];";
     args = QStringList{"-I", "-B", "-u", "-c"};
     if (!opts.trace_recovery.isEmpty() || !opts.trace_output.isEmpty()) {
@@ -122,7 +122,7 @@ struct CastTransportTestAccess {
     } else if (opts.timeout || opts.hold) {
       QFile adapter(opts.adapter);
       const auto digest = opts.timeout ? "ef69e369ac97a5dd113557e23fd60d9da2d8b4cc89bee88066da94a91ddf1932"
-                                      : "13a9b9cde07504bf2fe9fd97b14d7e3353ecf7e6b686720b74c6257d8113b4cd";
+                                      : "ee4542ecb02c7934b5ef0220b052818f6a04dd16b722e28768096f05ee0524fd";
       if (opts.role != "join" || !QDir::isAbsolutePath(opts.adapter) || !adapter.open(QIODevice::ReadOnly) ||
           QCryptographicHash::hash(adapter.readAll(), QCryptographicHash::Sha256).toHex() != digest) return false;
       args << setupCode + "import worker;sys.modules['network_worker']=worker;"

@@ -72,7 +72,14 @@ WIRE = 16 * 1024
 MAX_NUMBER = 2**53 - 1
 RESERVE = 64 * 1024
 MAX_ITEMS = 384
-NOW = time.monotonic
+# On Windows with Python 3.12 a whole LAN round trip can fit in one
+# monotonic() tick. Recovery needs measured, positive heartbeat and probe times.
+NOW = time.perf_counter if sys.platform == 'win32' else time.monotonic
+
+
+def _video_path_time():
+    # SendPath uses asyncio.timeout_at(). Its deadlines belong to the loop clock.
+    return asyncio.get_running_loop().time()
 
 
 def number(value, minimum=0, maximum=MAX_NUMBER):
@@ -1834,7 +1841,8 @@ class Member:
             return
         try:
             interface = self.interface
-            path = video.SendPath(video.native, udp_socket(interface.ip), self.link.peer[0], NOW())
+            path = video.SendPath(video.native, udp_socket(interface.ip), self.link.peer[0],
+                                  _video_path_time())
         except (OSError, ValueError):
             self.stop('lost')
             return
@@ -1873,7 +1881,7 @@ class Member:
         path = self.video_path
         if not path or self.host.check_stop() or not self.current(self.admission, now):
             return
-        if path.confirm(challenge, now):
+        if path.confirm(challenge, _video_path_time()):
             if self.video_task:
                 self.video_task.cancel()
                 self.video_task = None
@@ -1883,11 +1891,12 @@ class Member:
         path = self.video_path
         if not path:
             return
-        if not path.endpoint and now >= path.deadline or (
+        path_now = None if path.endpoint else _video_path_time()
+        if (path_now is not None and path_now >= path.deadline) or (
                 not self.video_ack_at and now >= self.video_deadline):
             self.stop('timeout')
             return
-        if not path.endpoint and path.retry_confirmation(now):
+        if path_now is not None and path.retry_confirmation(path_now):
             if self.video_task:
                 self.video_task.cancel()
                 self.video_task = None

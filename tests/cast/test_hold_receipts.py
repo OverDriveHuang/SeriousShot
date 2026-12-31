@@ -44,7 +44,7 @@ def packet(kind, pts):
 async def host_child(protocol, scenario, recovery):
     host_cls = w.Host
     fixture.configure(protocol, 'loop', 'normal')
-    begin = time.monotonic()
+    begin = w.NOW()
     rounds = []
     first_round = {}
     finish = w.Budget.finish_probe
