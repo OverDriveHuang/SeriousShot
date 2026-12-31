@@ -1,0 +1,151 @@
+--- a/VideoDepacketizer.c
++++ b/VideoDepacketizer.c
+@@ -1,4 +1,5 @@
+ #include "Limelight-internal.h"
++#include "ssm_internal.h"  // Modified by SeriousShot on 2026-12-31 for the SSC2 HEVC receiver (GPL-3.0).
+
+ // Uncomment to test 3 byte Annex B start sequences with GFE
+ //#define FORCE_3_BYTE_START_SEQUENCES
+@@ -88,10 +89,21 @@
+     return NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P);
+ }
+
+-// Init
+-void initializeVideoDepacketizer(int pktSize) {
+-    PltCreateMutex(&stateLock);
+-    LbqInitializeLinkedBlockingQueue(&decodeUnitQueue, 15);
++// Only the independently linked SSM pipe selects this profile.
++static bool ssmExactHevc(void) {
++    return IS_SUNSHINE() && (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H265);
++}
++
++int ssm_initialize_video_depacketizer(void) {
++    int err = PltCreateMutex(&stateLock);
++    if (err != 0) {
++        return err;
++    }
++    err = LbqInitializeLinkedBlockingQueue(&decodeUnitQueue, 15);
++    if (err != 0) {
++        PltDeleteMutex(&stateLock);
++        return err;
++    }
+
+     nextFrameNumber = 1;
+     startFrameNumber = 0;
+@@ -116,6 +128,12 @@
+ #else
+     strictIdrFrameWait = !isReferenceFrameInvalidationEnabled();
+ #endif
++    return 0;
++}
++
++void initializeVideoDepacketizer(int pktSize) {
++    (void)pktSize;
++    (void)ssm_initialize_video_depacketizer();
+ }
+
+ // Free the NAL chain
+@@ -239,6 +257,12 @@
+     LC_ASSERT(decodeUnit->bufferList != NULL);
+     LC_ASSERT(decodeUnit->fullLength != 0);
+
++    // SSM preserves the exact original Annex B chain and validates it before
++    // enqueueing. Its fragment boundaries need not coincide with VPS/SPS/PPS.
++    if (ssmExactHevc()) {
++        return;
++    }
++
+     // Validate the buffers in the frame
+     if (decodeUnit->frameType == FRAME_TYPE_IDR) {
+         // IDR frames always start with codec configuration data
+@@ -833,6 +857,56 @@
+     else {
+         connectionDetectedFrameLoss(startFrameNumber, frameIndex);
+     }
++}
++
++// Keep SSM's original chain instead of splitting or dropping NALs. The
++// authenticated short header provides the exact length, including on a
++// FEC-reconstructed final packet.
++static bool queueExactHevcFragment(PBUFFER_DESC payload, bool firstPacket,
++                                  bool lastPacket, PLENTRY_INTERNAL* existingEntry) {
++    if (payload->length != SSM_PAYLOAD_BYTES) {
++        return false;
++    }
++    unsigned int headerSize = 0;
++    if (firstPacket) {
++        const uint8_t *header = (const uint8_t *)payload->data + payload->offset;
++        if (header[0] != SSM_SHORT_TYPE || header[6] || header[7] ||
++                (header[3] != SSM_SHORT_PFRAME && header[3] != SSM_SHORT_IDR)) {
++            return false;
++        }
++        headerSize = SSM_SHORT_HEADER_BYTES;
++        lastPacketPayloadLength = ssm_read_le16(header + 4);
++        if (!lastPacketPayloadLength || lastPacketPayloadLength > SSM_PAYLOAD_BYTES) {
++            return false;
++        }
++        frameHostProcessingLatency = ssm_read_le16(header + 1);
++        frameType = header[3] == SSM_SHORT_IDR ? FRAME_TYPE_IDR : FRAME_TYPE_PFRAME;
++    }
++
++    unsigned int bytes = lastPacket ? lastPacketPayloadLength : payload->length;
++    if (bytes <= headerSize || bytes > payload->length ||
++            (unsigned)nalChainDataLength + bytes - headerSize > SSM_MAX_AU_BYTES ||
++            !queueFragment(existingEntry, payload->data, payload->offset + headerSize,
++                           bytes - headerSize)) {
++        return false;
++    }
++    if (lastPacket) {
++        SsmHevcScan scan = {0};
++        for (PLENTRY nal = nalChainHead; nal; nal = nal->next) {
++            if (!ssm_hevc_scan(&scan, (const uint8_t *)nal->data, nal->length)) {
++                return false;
++            }
++        }
++        if (!ssm_hevc_finish(&scan, frameType == FRAME_TYPE_IDR)) {
++            return false;
++        }
++        if (frameType == FRAME_TYPE_IDR) {
++            waitingForIdrFrame = false;
++            waitingForRefInvalFrame = false;
++            waitingForNextSuccessfulFrame = false;
++        }
++    }
++    return true;
+ }
+
+ // Process an RTP Payload with stateLock held.
+@@ -877,8 +951,9 @@
+     // The FEC queue can sometimes recover corrupt frames (see comments in RtpFecQueue).
+     // It almost always detects them before they get to us, but in case it doesn't
+     // the streamPacketIndex not matching correctly should find nearly all of the rest.
+-    if (isBefore24(streamPacketIndex, U24(lastPacketInStream + 1)) ||
+-            (!(flags & FLAG_SOF) && streamPacketIndex != U24(lastPacketInStream + 1))) {
++    if (!(ssmExactHevc() && lastPacketInStream == UINT32_MAX && firstPacket) &&
++            (isBefore24(streamPacketIndex, U24(lastPacketInStream + 1)) ||
++             (!(flags & FLAG_SOF) && streamPacketIndex != U24(lastPacketInStream + 1)))) {
+         Limelog("Depacketizer detected corrupt frame: %u\n", frameIndex);
+         discardCorruptFrame(frameIndex);
+         return;
+@@ -945,6 +1020,13 @@
+     }
+
+     lastPacketInStream = streamPacketIndex;
++
++    if (ssmExactHevc()) {
++        if (!queueExactHevcFragment(&currentPos, firstPacket, lastPacket, existingEntry)) {
++            goto corruptFrame;
++        }
++        goto finishFrame;
++    }
+
+     // If this is the first packet, skip the frame header (if one exists)
+     uint32_t frameHeaderSize;
+@@ -1148,6 +1230,7 @@
+         }
+     }
+
++finishFrame:
+     if (lastPacket) {
+         // Move on to the next frame
+         decodingFrame = false;

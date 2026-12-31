@@ -1,6 +1,6 @@
 #include "platform/macos/macos_recording_writer.hpp"
 
-#include "ports/recording_port.hpp"
+#include "platform/macos/macos_recording_audio.hpp"
 
 #import <AudioToolbox/AudioToolbox.h>
 
@@ -23,6 +23,8 @@ CMTime pts(CMSampleBufferRef sample) { return CMSampleBufferGetPresentationTimeS
 namespace {
 
 using namespace std::chrono_literals;
+using recording_media::FrameIndex;
+using recording_media::Time;
 using recording_media::Track;
 using recording_media::TrackKind;
 constexpr CMTimeScale audio_rate = 48000;
@@ -115,6 +117,7 @@ void Writer::close() {
   audio_lanes_appended_.fill(false);
   latest_video_source_ = kCMTimeInvalid;
   skipped_video_reference_ = false;
+  zero_based_ = video_finished_ = false;
   url_ = nil;
   writer = nil;
   first = written_through = kCMTimeInvalid;
@@ -123,6 +126,7 @@ void Writer::close() {
 
 bool Writer::open(NSURL* url, NSError** error, std::span<const recording_media::Track> tracks) {
   close();
+  if (!url.isFileURL) return false;
   if (tracks.size() == 1) {
     const auto& selected = tracks.front();
     if (selected.kind == TrackKind::mix) return false;
@@ -139,7 +143,14 @@ bool Writer::open(NSURL* url, NSError** error, std::span<const recording_media::
   writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:error];
   if (!writer) return false;
   url_ = url;
+  zero_based_ = !audio_tracks_.empty();
   writer.movieTimeScale = audio_tracks_.empty() ? track_scale : audio_movie_scale;
+  return true;
+}
+
+bool Writer::open_video_source(NSURL* url, NSError** error) {
+  if (!open(url, error)) return false;
+  zero_based_ = true;
   return true;
 }
 
@@ -176,13 +187,16 @@ bool Writer::add_audio_inputs() {
 }
 
 void Writer::receive(CMSampleBufferRef sample) {
+  if (video_finished_ || !sample || !writer) {
+    failed = true;
+    return;
+  }
   if (failed || (!input && !sync_sample(sample))) return;
   const auto source = pts(sample);
-  if (!audio_tracks_.empty()) {
-    if (!CMTIME_IS_NUMERIC(source) ||
+  if (zero_based_) {
+    if (!CMTIME_IS_NUMERIC(source) || source.epoch != 0 || source.value < 0 ||
         (CMTIME_IS_NUMERIC(latest_video_source_) &&
-         (source.epoch != latest_video_source_.epoch ||
-          CMTimeCompare(source, latest_video_source_) <= 0))) {
+         CMTimeCompare(source, latest_video_source_) <= 0)) {
       failed = true;
       return;
     }
@@ -210,7 +224,7 @@ void Writer::receive(CMSampleBufferRef sample) {
     [writer addInput:input];
     if (!add_audio_inputs() || ![writer startWriting]) { failed = true; return; }
     first = source;
-    [writer startSessionAtSourceTime:audio_tracks_.empty() ? first : kCMTimeZero];
+    [writer startSessionAtSourceTime:zero_based_ ? kCMTimeZero : first];
   }
   if (tail && !write_tail(source)) {
     failed = true;
@@ -222,7 +236,8 @@ void Writer::receive(CMSampleBufferRef sample) {
 }
 
 bool Writer::video_ready() const {
-  return !input || input.readyForMoreMediaData || writer.status != AVAssetWriterStatusWriting;
+  return !video_finished_ && (!input || input.readyForMoreMediaData ||
+                               writer.status != AVAssetWriterStatusWriting);
 }
 
 bool Writer::append_audio(const recording_media::Batch& batch) {
@@ -295,9 +310,8 @@ std::optional<recording_media::TrackKind> Writer::blocked_audio_track() const {
 }
 
 CMTime Writer::video_time(CMTime source) const {
-  if (audio_tracks_.empty() || !CMTIME_IS_NUMERIC(source)) return source;
-  // Audio uses an exact zero-based frame grid. Rebase compressed video to the
-  // same origin and convert its boundaries to the separate HEVC track grid.
+  if (!zero_based_ || !CMTIME_IS_NUMERIC(source)) return source;
+  // The HEVC-only source and every AAC layout use the same video origin.
   return CMTimeConvertScale(CMTimeSubtract(source, first), track_scale,
                             kCMTimeRoundingMethod_RoundHalfAwayFromZero);
 }
@@ -310,20 +324,18 @@ bool Writer::write_tail(CMTime end) {
   return true;
 }
 
-bool Writer::verify_audio(CMTime audio_duration, CMTime video_duration) const {
-  AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url_
-      options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+namespace {
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  auto videos = [asset tracksWithMediaType:AVMediaTypeVideo];
-  auto video = videos.firstObject;
+
+bool valid_audio(AVURLAsset* asset, std::span<const Track> layout, CMTime audio_duration) {
   auto tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-  if (videos.count != 1 || video.naturalTimeScale != track_scale ||
-      CMTimeCompare(video.timeRange.start, kCMTimeZero) != 0 ||
-      CMTimeCompare(video.timeRange.duration, video_duration) != 0 ||
-      tracks.count != audio_tracks_.size()) return false;
-  for (std::size_t i = 0; i < audio_tracks_.size(); ++i) {
-    const auto& expected = audio_tracks_[i];
+  if (tracks.count != layout.size()) return false;
+  if (layout.empty()) return true;
+  if (!CMTIME_IS_NUMERIC(audio_duration) || audio_duration.value <= 0) return false;
+  for (std::size_t i = 0; i < layout.size(); ++i) {
+    const auto& expected = layout[i];
     auto track = tracks[i];
     const auto format = (__bridge CMAudioFormatDescriptionRef)track.formatDescriptions.firstObject;
     const auto asbd = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : nullptr;
@@ -335,20 +347,73 @@ bool Writer::verify_audio(CMTime audio_duration, CMTime video_duration) const {
         track.naturalTimeScale != audio_rate ||
         CMTimeCompare(track.timeRange.duration, audio_duration) != 0) return false;
   }
-  if (audio_tracks_.front().in_alternate_group) {
+  if (layout.front().in_alternate_group) {
     auto group = [asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicAudible];
-    if (group.options.count != audio_tracks_.size() || !group.defaultOption.playable) return false;
+    if (group.options.count != layout.size() || !group.defaultOption.playable ||
+        ![group.defaultOption.displayName hasPrefix:@"Mix"]) return false;
   }
-#pragma clang diagnostic pop
   return true;
 }
 
+}  // namespace
+
+bool Writer::verify_audio(CMTime audio_duration, CMTime video_duration) const {
+  AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url_
+      options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+  auto videos = [asset tracksWithMediaType:AVMediaTypeVideo];
+  auto video = videos.firstObject;
+  return videos.count == 1 && video.naturalTimeScale == track_scale &&
+      CMTimeCompare(video.timeRange.start, kCMTimeZero) == 0 &&
+      CMTimeCompare(video.timeRange.duration, video_duration) == 0 &&
+      valid_audio(asset, audio_tracks_, audio_duration);
+}
+#pragma clang diagnostic pop
+
 bool Writer::finish(CMTime end) {
-  return audio_tracks_.empty() && !failed && write_tail(end) && seal(end);
+  if (!audio_tracks_.empty() || failed) return false;
+  if (!zero_based_) return write_tail(end) && seal(end);
+  return flush_final_video(end) && seal(video_time(end));
+}
+
+bool Writer::flush_final_video(CMTime end) {
+  if (failed || !zero_based_ || !CMTIME_IS_NUMERIC(end) || end.epoch != 0 ||
+      !CMTIME_IS_NUMERIC(first)) return false;
+  if (video_finished_) return CMTimeCompare(written_through, end) == 0;
+  if (!tail || writer.status != AVAssetWriterStatusWriting) return false;
+  const auto video_end = video_time(end);
+  if (!CMTIME_IS_NUMERIC(video_end) || CMTimeCompare(video_end, kCMTimeZero) <= 0) return false;
+  if (CMTimeCompare(video_end, video_time(pts(tail))) == 0) {
+    // The preceding sample already reaches this tick. Do not write a
+    // zero-duration packet and then hide it behind an edit.
+    if (!CMTIME_IS_NUMERIC(written_through) ||
+        CMTimeCompare(video_end, video_time(written_through)) != 0) return false;
+    CFRelease(std::exchange(tail, nullptr));
+    written_through = end;
+  } else if (!write_tail(end)) {
+    return false;
+  }
+  [input markAsFinished];
+  video_finished_ = true;
+  return true;
+}
+
+std::optional<Time> Writer::seal_video_source(Time duration) {
+  if (!zero_based_ || !audio_tracks_.empty() || !tail || duration <= 0ns ||
+      CMTimeConvertScale(core_media_time(duration), track_scale, kCMTimeRoundingMethod_Default).value <= 0)
+    return {};
+  auto end = CMTimeAdd(first, core_media_time(duration));
+  if (CMTimeCompare(video_time(pts(tail)), video_time(end)) > 0) {
+    // The previous packet already reaches beyond the revised cutoff. Keep
+    // its physical end in the private source; never publish that suffix.
+    end = pts(tail);
+    duration = media_time(CMTimeSubtract(end, first)).value_or(0ns);
+  }
+  if (duration <= 0ns || !finish(end)) return {};
+  return duration;
 }
 
 bool Writer::finish(CMTime end, AudioCutoff audio) {
-  if (audio_tracks_.empty() || failed || !tail || !CMTIME_IS_NUMERIC(end) ||
+  if (audio_tracks_.empty() || failed || !CMTIME_IS_NUMERIC(end) ||
       !CMTIME_IS_NUMERIC(audio.effective_end) || audio.effective_end.epoch != 0 ||
       CMTimeCompare(CMTimeAdd(first, audio.effective_end), end) != 0) return false;
 
@@ -360,18 +425,9 @@ bool Writer::finish(CMTime end, AudioCutoff audio) {
       static_cast<recording_media::FrameIndex>(target.value) != audio.frames ||
       next_audio_frame_ != audio.frames) return false;
 
+  if (!flush_final_video(end)) return false;
   const auto video_end = video_time(end);
-  if (!CMTIME_IS_NUMERIC(video_end) || CMTimeCompare(video_end, kCMTimeZero) <= 0) return false;
   const auto audio_end = CMTimeMake(target.value, audio_rate);
-  if (CMTimeCompare(video_end, video_time(pts(tail))) == 0) {
-    // The preceding sample already reaches this tick. The pending tail has
-    // no duration on the video grid, so leave it out of the physical file.
-    if (!CMTIME_IS_NUMERIC(written_through) ||
-        CMTimeCompare(video_end, video_time(written_through)) != 0) return false;
-    CFRelease(std::exchange(tail, nullptr));
-  } else if (!write_tail(end)) {
-    return false;
-  }
 
   // The final written video sample already carries the video-grid end.
   // Do not let the session edit truncate a legal audio sample.
@@ -380,19 +436,299 @@ bool Writer::finish(CMTime end, AudioCutoff audio) {
 
 bool Writer::finish_for_trim(CMTime end) {
   if (audio_tracks_.empty()) return finish(end);
-  if (failed || next_audio_frame_ == 0 || !write_tail(end)) return false;
+  if (failed || next_audio_frame_ == 0 || !flush_final_video(end)) return false;
   return seal(CMTimeMaximum(video_time(end),
       CMTimeMake(static_cast<std::int64_t>(next_audio_frame_), audio_rate)));
 }
 
 bool Writer::seal(CMTime session_end) {
+  if (writer.status != AVAssetWriterStatusWriting) return false;
   [writer endSessionAtSourceTime:session_end];
-  [input markAsFinished];
+  if (!video_finished_) [input markAsFinished];
+  video_finished_ = true;
   for (AVAssetWriterInput* lane in audio_inputs_) [lane markAsFinished];
   const auto done = dispatch_semaphore_create(0);
   [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
   return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) == 0 &&
       writer.status == AVAssetWriterStatusCompleted;
+}
+
+std::optional<RecordingMoviePlan> recording_movie_plan(const recording_media::Timeline& timeline,
+    const recording_media::Audio* audio, Time cutoff, std::optional<FrameIndex> recoverable_frames) {
+  if (timeline.cutoff()) cutoff = std::min(cutoff, *timeline.cutoff());
+  if (audio && recoverable_frames && audio->target_frames(timeline, cutoff) > *recoverable_frames) {
+    // Floor the absolute 48 kHz grid once. Rounding each recorded interval
+    // separately can select an extra sample on the far side of a pause.
+    const auto grid = CMTimeMake(static_cast<std::int64_t>(*recoverable_frames), audio_rate);
+    const auto ns = CMTimeConvertScale(grid, 1'000'000'000, kCMTimeRoundingMethod_RoundTowardZero);
+    if (!CMTIME_IS_NUMERIC(ns) || ns.value <= 0) return {};
+    Time remaining{ns.value};
+    for (const auto& interval : timeline.intervals(cutoff)) {
+      if (remaining <= interval.end - interval.begin) {
+        cutoff = interval.begin + remaining;
+        break;
+      }
+      remaining -= interval.end - interval.begin;
+    }
+  }
+  const auto duration = timeline.elapsed(cutoff);
+  if (duration <= 0ns ||
+      CMTimeConvertScale(core_media_time(duration), track_scale, kCMTimeRoundingMethod_Default).value <= 0)
+    return {};
+  const auto used = audio ? audio->used_through(timeline, cutoff) : recording_media::Selection{};
+  const auto frames = audio ? audio->target_frames(timeline, cutoff) : 0;
+  if ((recoverable_frames && frames > *recoverable_frames) ||
+      ((used.system || used.microphone) != (frames != 0))) return {};
+  return RecordingMoviePlan{cutoff, duration, frames, {used.system, used.microphone}};
+}
+
+namespace {
+
+RecordingRemuxResult remux_error(const char* operation, FrameIndex committed = 0,
+                                 NSError* native = nil, std::optional<TrackKind> blocked = {},
+                                 bool stalled = false,
+                                 std::source_location location = std::source_location::current()) {
+  // A malformed source or an invalid PCM sample is a media failure. Only
+  // identify storage errors when the framework actually reports one.
+  auto code = ErrorCode::capture_failed;
+  if ([native.domain isEqualToString:AVFoundationErrorDomain]) {
+    if (native.code == AVErrorFileAlreadyExists) code = ErrorCode::path_already_exists;
+    if (native.code == AVErrorDiskFull) code = ErrorCode::storage_full;
+  }
+  Error error{code, "MacRecording", Retryability::after_user_action,
+      {{"reason", stalled ? "recording_media_stalled" : "mp4_trim"}, {"operation", operation}}, location};
+  if (native) {
+    error.safe_context["nativeCode"] = std::to_string(native.code);
+    error.safe_context["nativeDomain"] = native.domain.UTF8String;
+  }
+  std::optional<RecordingAudioSource> source;
+  if (blocked == TrackKind::system) source = RecordingAudioSource::system;
+  if (blocked == TrackKind::microphone) source = RecordingAudioSource::microphone;
+  return {RecordingInterruption{source, std::move(error)}, committed};
+}
+
+struct CancelReader {
+  AVAssetReader* reader;
+  ~CancelReader() {
+    if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
+  }
+};
+
+}  // namespace
+
+RecordingRemuxResult remux_recording_prefix(NSURL* source, NSURL* target,
+                                            const RecordingMoviePlan& plan, RecordingAudioStore& pcm) {
+  const recording_media::Selection used{plan.used_audio.system, plan.used_audio.microphone};
+  const auto layout = recording_media::tracks_for(used);
+  const auto limit = core_media_time(plan.duration);
+  const auto video_end = CMTimeConvertScale(limit, track_scale, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+  const auto grid = CMTimeConvertScale(limit, audio_rate, kCMTimeRoundingMethod_RoundTowardPositiveInfinity);
+  if (!source.isFileURL || !target.isFileURL || [source isEqual:target] ||
+      !CMTIME_IS_NUMERIC(video_end) || video_end.value <= 0 ||
+      !CMTIME_IS_NUMERIC(grid) || grid.value <= 0 ||
+      plan.frames != (layout.empty() ? 0 : static_cast<FrameIndex>(grid.value))) return remux_error("plan");
+  if (plan.frames && (!pcm.rewind(used) || plan.frames > pcm.frames())) {
+    if (auto issue = pcm.failure()) return {std::move(issue), pcm.frames()};
+    return remux_error("pcm_prefix", pcm.frames());
+  }
+  AVURLAsset* asset = [AVURLAsset URLAssetWithURL:source
+      options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  auto videos = [asset tracksWithMediaType:AVMediaTypeVideo];
+  auto track = videos.firstObject;
+  if (videos.count != 1 || [asset tracksWithMediaType:AVMediaTypeAudio].count ||
+      track.naturalTimeScale != track_scale || !CMTIME_IS_NUMERIC(track.timeRange.start) ||
+      CMTimeCompare(track.timeRange.duration, video_end) < 0) return remux_error("video_source");
+  const auto start = track.timeRange.start;
+#pragma clang diagnostic pop
+
+  NSError* error = nil;
+  auto reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
+  if (!reader) return remux_error("reader_create", 0, error);
+  auto output = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:nil];
+  output.alwaysCopiesSampleData = NO;
+  if (![reader canAddOutput:output]) return remux_error("reader_input", 0, reader.error);
+  [reader addOutput:output];
+  if (![reader startReading]) return remux_error("reader_start", 0, reader.error);
+  const CancelReader cleanup{reader};
+
+  Writer out;
+  if (!(layout.empty() ? out.open_video_source(target, &error) : out.open(target, &error, layout)))
+    return remux_error("writer_open", 0, error);
+  auto expected = kCMTimeZero;
+  const auto final_end = CMTimeAdd(start, limit);
+  FrameIndex written = 0;
+  std::optional<recording_media::Batch> pending;
+  bool video_done = false;
+  auto video_progress = RecordingClock::now();
+  auto audio_progress = video_progress;
+  while (!video_done || written < plan.frames) {
+    @autoreleasepool {
+      bool made_progress = false;
+      if (!video_done && out.video_ready()) {
+        if (CMTimeCompare(expected, video_end) >= 0) {
+          // The compressed tail already covers the final tick. Finish this
+          // input once so a long still does not pin the entire AAC stream.
+          if (!out.flush_final_video(final_end))
+            return remux_error("video_tail", written, out.writer.error);
+          video_done = true;
+        } else {
+          auto sample = [output copyNextSampleBuffer];
+          if (!sample) return remux_error("video_read", written, reader.error);
+          const auto count = CMSampleBufferGetNumSamples(sample);
+          if (count == 0) {
+            CFRelease(sample);
+            continue;
+          }
+          const auto offset = CMTimeSubtract(pts(sample), start);
+          const auto duration = CMSampleBufferGetDuration(sample);
+          const auto description = CMSampleBufferGetFormatDescription(sample);
+          const bool valid = count == 1 && description &&
+              CMFormatDescriptionGetMediaSubType(description) == kCMVideoCodecType_HEVC &&
+              CMTIME_IS_NUMERIC(offset) && CMTimeCompare(offset, expected) == 0 &&
+              CMTIME_IS_NUMERIC(duration) && duration.value > 0 &&
+              (CMTIME_IS_NUMERIC(out.first) || sync_sample(sample));
+          if (valid) out.receive(sample);
+          CFRelease(sample);
+          if (!valid) return remux_error("video_sample", written, reader.error);
+          if (out.failed) return remux_error(CMTIME_IS_NUMERIC(out.first) ? "video_copy" : "writer_start",
+                                              written, out.writer.error);
+          expected = CMTimeAdd(offset, duration);
+        }
+        video_progress = RecordingClock::now();
+        made_progress = true;
+      }
+
+      if (written < plan.frames) {
+        if (!pending) {
+          pending = pcm.read(std::min<FrameIndex>(1024, plan.frames - written));
+          if (!pending) {
+            if (auto issue = pcm.failure()) return {std::move(issue), pcm.frames()};
+            return remux_error("pcm_read", written);
+          }
+        }
+        // A track can accept independently. Never replace a partial batch,
+        // and never let the video or another AAC lane reset its deadline.
+        const auto result = out.offer_audio(*pending);
+        if (result == Writer::AudioWrite::failed)
+          return remux_error("aac_write", written, out.writer.error, out.blocked_audio_track());
+        if (result == Writer::AudioWrite::complete) {
+          written += pending->frame_count;
+          pending.reset();
+          audio_progress = RecordingClock::now();
+          made_progress = true;
+        } else if (result == Writer::AudioWrite::progressed) {
+          made_progress = true;
+        }
+      }
+      const auto now = RecordingClock::now();
+      if (!video_done && now - video_progress >= 8s)
+        return remux_error("video_write", written, out.writer.error, {}, true);
+      if (written < plan.frames && now - audio_progress >= 8s)
+        return remux_error("aac_write", written, out.writer.error, out.blocked_audio_track(), true);
+      if (!made_progress) std::this_thread::sleep_for(200us);
+    }
+  }
+  if (reader.status == AVAssetReaderStatusFailed) return remux_error("video_read", written, reader.error);
+  const bool sealed = plan.frames ? out.finish(final_end, {limit, plan.frames}) : out.finish(final_end);
+  if (!sealed) return remux_error("writer_finish", written, out.writer.error);
+  return {{}, written};
+}
+
+namespace {
+
+bool matches(CFDictionaryRef attachments, CFStringRef key, CFStringRef value) {
+  auto actual = CFDictionaryGetValue(attachments, key);
+  return actual && CFEqual(actual, value);
+}
+
+}  // namespace
+
+// Read the same compressed format description a decoder sees. Reading a
+// sample also distinguishes a valid but empty MP4 from a playable track.
+Time verified_recording_duration(NSURL* url, const ResolvedRecording& mode) {
+  if (!url.isFileURL) return 0ns;
+  AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  NSArray<AVAssetTrack*>* tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+  if (tracks.count != 1) return 0ns;
+  auto track = tracks.firstObject;
+  if (track.naturalTimeScale != track_scale || CMTimeCompare(track.timeRange.start, kCMTimeZero) != 0 ||
+      !CMTIME_IS_NUMERIC(track.timeRange.duration) || track.timeRange.duration.value <= 0) return 0ns;
+  const auto layout = recording_media::tracks_for({mode.audio.system, mode.audio.microphone});
+  const auto audio = [asset tracksWithMediaType:AVMediaTypeAudio];
+  const auto length = audio.count ? audio.firstObject.timeRange.duration : kCMTimeInvalid;
+  if (!valid_audio(asset, layout, length)) return 0ns;
+  if (audio.count) {
+    // The exact frame count was checked at seal time. Recheck both track
+    // grids when opening the candidate independently before publication.
+    const auto difference = CMTimeSubtract(length, track.timeRange.duration);
+    if (CMTimeCompare(difference, CMTimeMake(-1, track_scale)) < 0 ||
+        CMTimeCompare(difference, CMTimeAdd(CMTimeMake(1, audio_rate), CMTimeMake(1, track_scale))) > 0)
+      return 0ns;
+  }
+  auto description = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+  if (!description || CMFormatDescriptionGetMediaSubType(description) != kCMVideoCodecType_HEVC) return 0ns;
+  const auto dimensions = CMVideoFormatDescriptionGetDimensions(description);
+  const auto area = mode.selection.local_pixels;
+  if (dimensions.width != area.width || dimensions.height != area.height) return 0ns;
+  auto extensions = CMFormatDescriptionGetExtensions(description);
+  const bool hdr = mode.format.range == RecordingRange::hdr;
+  const auto primaries = hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 :
+      mode.format.sdr_gamut == RecordingSdrGamut::display_p3 ? kCVImageBufferColorPrimaries_P3_D65 :
+                                                             kCVImageBufferColorPrimaries_ITU_R_709_2;
+  const auto transfer = hdr ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_sRGB;
+  const auto matrix = hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+  if (!extensions || !matches(extensions, kCMFormatDescriptionExtension_ColorPrimaries, primaries) ||
+      !matches(extensions, kCMFormatDescriptionExtension_TransferFunction, transfer) ||
+      !matches(extensions, kCMFormatDescriptionExtension_YCbCrMatrix, matrix)) return 0ns;
+  auto atoms = (__bridge NSDictionary*)CFDictionaryGetValue(
+      extensions, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+  NSData* configuration = atoms[@"hvcC"];
+  if (configuration.length < 23) return 0ns;
+  const auto* bytes = static_cast<const std::uint8_t*>(configuration.bytes);
+  const auto expected_depth = hdr ? 2 : 0;
+  const auto expected_chroma = mode.chroma == RecordingChroma::yuv444 ? 3 : 1;
+  if (bytes[0] != 1 || (bytes[16] & 3) != expected_chroma ||
+      (bytes[17] & 7) != expected_depth || (bytes[18] & 7) != expected_depth) return 0ns;
+  auto reader = [[AVAssetReader alloc] initWithAsset:asset error:nullptr];
+  auto output = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:nil];
+  output.alwaysCopiesSampleData = NO;
+  if (![reader canAddOutput:output]) return 0ns;
+  [reader addOutput:output];
+  if (![reader startReading]) return 0ns;
+  CMTime end = kCMTimeInvalid;
+  const CMTime tick = CMTimeMake(1, track.naturalTimeScale);
+  for (;;) {
+    @autoreleasepool {
+      auto sample = [output copyNextSampleBuffer];
+      if (!sample) break;
+      if (CMSampleBufferGetNumSamples(sample) == 0) {
+        CFRelease(sample);
+        continue;
+      }
+      const CMTime start = pts(sample);
+      const CMTime duration = CMSampleBufferGetDuration(sample);
+      const CMTime decode = CMSampleBufferGetDecodeTimeStamp(sample);
+      const CMTime expected = CMTIME_IS_NUMERIC(end) ? end : track.timeRange.start;
+      const bool valid = CMTIME_IS_NUMERIC(start) && CMTIME_IS_NUMERIC(duration) &&
+          CMTimeCompare(duration, kCMTimeZero) > 0 &&
+          CMTimeCompare(CMTimeAbsoluteValue(CMTimeSubtract(expected, start)), tick) <= 0 &&
+          (!CMTIME_IS_NUMERIC(decode) || CMTimeCompare(decode, start) == 0) &&
+          (CMTIME_IS_NUMERIC(end) || sync_sample(sample)) &&
+          CMSampleBufferGetTotalSampleSize(sample) > 0;
+      end = CMTimeAdd(start, duration);
+      CFRelease(sample);
+      if (!valid) return 0ns;
+    }
+  }
+  if (reader.status != AVAssetReaderStatusCompleted || !CMTIME_IS_NUMERIC(end) ||
+      CMTimeCompare(CMTimeAbsoluteValue(CMTimeSubtract(end, CMTimeRangeGetEnd(track.timeRange))), tick) > 0)
+    return 0ns;
+  return media_time(track.timeRange.duration).value_or(0ns);
+#pragma clang diagnostic pop
 }
 
 }  // namespace hdrshot

@@ -1,6 +1,7 @@
 #include "platform/windows/windows_qt_ports.hpp"
 #include "platform/windows/windows_hotkey_binding.hpp"
 #include "platform/windows/windows_overlay_input.hpp"
+#include "ui/qt/toolbar_style.hpp"
 #include <windows.h>
 #include <shlobj.h>
 #include <QApplication>
@@ -13,6 +14,7 @@
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPointer>
+#include <QRegion>
 #include <QScreen>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -28,6 +30,75 @@
 #include <sstream>
 
 namespace hdrshot {
+namespace {
+// These controls must not take focus when they appear or follow the user.
+// Unlike the passive timer and the stop button, keyboard activation remains
+// possible. Native mouse activation is independent of keyboard navigation.
+class RecordingControlInput final : public QObject, QAbstractNativeEventFilter {
+ public:
+  RecordingControlInput(QWidget& widget, bool audio) : QObject(&widget), window_(&widget), audio_(audio) {
+    widget.installEventFilter(this);
+    QCoreApplication::instance()->installNativeEventFilter(this);
+    if (audio_) shape();
+  }
+  ~RecordingControlInput() override {
+    if (auto* app = QCoreApplication::instance()) app->removeNativeEventFilter(this);
+  }
+
+ private:
+  bool nativeEventFilter(const QByteArray&, void* message, qintptr* result) override {
+    const auto& msg = *static_cast<MSG*>(message);
+    if (msg.message != WM_MOUSEACTIVATE || !result || !window_ || !msg.hwnd ||
+        msg.hwnd != reinterpret_cast<HWND>(window_->internalWinId())) return false;
+    *result = MA_NOACTIVATE;
+    return true;
+  }
+
+  bool eventFilter(QObject*, QEvent* event) override {
+    if (audio_ && window_ && (event->type() == QEvent::WinIdChange || event->type() == QEvent::Show ||
+                             event->type() == QEvent::DevicePixelRatioChange)) shape();
+    return false;
+  }
+
+  void shape() const {
+    const auto hwnd = reinterpret_cast<HWND>(window_->internalWinId());
+    if (!hwnd) return;
+    // Rounding both edges independently matters at 125% and 150%. The gap
+    // must be outside the native region, including for other processes.
+    constexpr int size = toolbar_style::button_size;
+    constexpr int right = size + toolbar_style::spacing;
+    const auto scale = window_->devicePixelRatioF();
+    const int side = qRound(size * scale);
+    const auto region = CreateRectRgn(0, 0, side, side);
+    const auto second = CreateRectRgn(qRound(right * scale), 0, qRound((right + size) * scale), side);
+    const bool shaped = region && second && CombineRgn(region, region, second, RGN_OR) == COMPLEXREGION &&
+                        SetWindowRgn(hwnd, region, FALSE);
+    if (second) DeleteObject(second);
+    if (!shaped) {
+      if (region) DeleteObject(region);
+      window_->setMask(QRegion(0, 0, size, size) | QRegion(right, 0, size, size));
+    }
+  }
+
+  QPointer<QWidget> window_;
+  bool audio_;
+};
+
+void prepare_control(QWidget& window, bool audio) {
+  window.setAttribute(Qt::WA_ShowWithoutActivating);
+  window.setAttribute(Qt::WA_TransparentForMouseEvents, false);
+  window.setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
+  window.setWindowFlag(Qt::WindowTransparentForInput, false);
+  constexpr auto prepared = "windowsRecordingControlPrepared";
+  if (window.property(prepared).toBool()) return;
+  window.setProperty(prepared, true);
+  new RecordingControlInput(window, audio);
+}
+}  // namespace
+
+void WindowsQtWindowActivation::prepare_recording_audio(QWidget& window) { prepare_control(window, true); }
+void WindowsQtWindowActivation::prepare_cast_window(QWidget& window) { prepare_control(window, false); }
+
 void WindowsQtWindowActivation::activate(QWidget& window) {
   window.showNormal();
   const auto hwnd=reinterpret_cast<HWND>(window.winId());

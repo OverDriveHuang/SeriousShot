@@ -42,6 +42,23 @@ std::optional<FrameIndex> nanosecond_span(Interval span) {
   return delta;
 }
 
+std::optional<Time> map_capture_floor(const Timeline& timeline, Time source) {
+  // Validate the full span before Timeline::map subtracts signed durations.
+  // A pause or a tighter cutoff can also invalidate a known packet time.
+  const auto origin = timeline.origin();
+  if (!origin || (source != *origin && !nanosecond_span({*origin, source}))) return std::nullopt;
+  return timeline.map(source);
+}
+
+std::optional<Time> packet_capture_floor(const Timeline& timeline, const PcmBlock& packet) {
+  if (!packet.capture_floor || !map_capture_floor(timeline, *packet.capture_floor)) return std::nullopt;
+  // DeviceSpan may put the first native tap earlier than the reported
+  // timestamp. Compare before clipping the packet to an admitted window.
+  const auto first = packet.source_time.begin;
+  if (first != *packet.capture_floor && !map_capture_floor(timeline, first)) return std::nullopt;
+  return std::min(first, *packet.capture_floor);
+}
+
 // Computes floor(ticks * step / span) for 0 <= step <= span. Divide first
 // and handle the uncommon overflow case without relying on a 128-bit type.
 FrameIndex scale_floor(FrameIndex ticks, FrameIndex step, FrameIndex span) {
@@ -104,6 +121,20 @@ std::span<const float> native_samples(const PcmBlock& block, std::size_t channel
 }
 
 }  // namespace
+
+std::optional<std::int64_t> cast_capture_floor_us(const Timeline& timeline, const Batch& batch) {
+  constexpr unsigned cast_rate = 48'000;
+  if (!batch.capture_floor || !batch.frame_count) return std::nullopt;
+  const auto mapped = map_capture_floor(timeline, *batch.capture_floor);
+  if (!mapped) return std::nullopt;
+  // Bound the grid before converting a frame index to signed nanoseconds.
+  const auto end = frame_at_or_after(Time::max(), cast_rate);
+  if (batch.first_frame >= end || batch.frame_count > end - batch.first_frame) return std::nullopt;
+  const auto last = frame_time(batch.first_frame + batch.frame_count - 1, cast_rate);
+  if (*timeline.origin() > Time::max() - last) return std::nullopt;
+  const auto pts = frame_time(batch.first_frame, cast_rate);
+  return std::chrono::floor<std::chrono::microseconds>(std::min(*mapped, pts)).count();
+}
 
 std::optional<Time> DeviceSpan::source_at(FrameIndex device_frame) const {
   const auto duration = nanosecond_span(source_time);
@@ -190,27 +221,175 @@ Time Timeline::elapsed(Time through) const {
   return effective;
 }
 
+bool SourceIntervals::activate(std::uint64_t generation, Time at) {
+  if (active_ || generation <= last_generation_ || (last_boundary_ && at < *last_boundary_) ||
+      at == Time::max()) return false;
+  spans_.emplace(at, Span{Time::max(), generation});
+  active_ = true;
+  last_generation_ = generation;
+  last_boundary_ = at;
+  return true;
+}
+
+bool SourceIntervals::close(std::uint64_t generation, Time at) {
+  if (!active_ || generation != last_generation_ || at < *last_boundary_) return false;
+  auto tail = std::prev(spans_.end());
+  if (tail->first == at) spans_.erase(tail);
+  else tail->second.end = at;
+  active_ = false;
+  last_boundary_ = at;
+  return true;
+}
+
+std::uint64_t SourceIntervals::current() const {
+  return active_ ? last_generation_ : 0;
+}
+
+std::uint64_t SourceIntervals::generation_at(Time at) const {
+  const auto after = spans_.upper_bound(at);
+  if (after == spans_.begin()) return 0;
+  const auto& span = std::prev(after)->second;
+  return at < span.end ? span.generation : 0;
+}
+
+Time SourceIntervals::next_boundary(Time at) const {
+  const auto after = spans_.upper_bound(at);
+  if (after != spans_.begin() && at < std::prev(after)->second.end) return std::prev(after)->second.end;
+  return after != spans_.end() ? after->first : Time::max();
+}
+
+std::optional<Interval> SourceIntervals::window(std::uint64_t generation) const {
+  for (auto it = spans_.rbegin(); it != spans_.rend(); ++it) {
+    if (it->second.generation < generation) break;
+    if (it->second.generation == generation) return Interval{it->first, it->second.end};
+  }
+  return std::nullopt;
+}
+
+bool SourceIntervals::used_through(const Timeline& timeline, Time through) const {
+  if (!timeline.origin()) return false;
+  if (timeline.cutoff()) through = std::min(through, *timeline.cutoff());
+  if (first_used_) return *first_used_ < through;
+  const auto valid = timeline.intervals(through);
+  auto video = valid.begin();
+  for (const auto& [begin, span] : spans_) {
+    while (video != valid.end() && video->end <= begin) ++video;
+    if (video == valid.end()) break;
+    if (video->begin < span.end) return true;
+  }
+  return false;
+}
+
+void SourceIntervals::discard_consumed(const std::vector<Interval>& valid, Time through) {
+  auto video = valid.begin();
+  while (!spans_.empty() && spans_.begin()->second.end <= through) {
+    const auto& [begin, span] = *spans_.begin();
+    if (active_ && span.generation == last_generation_) break;
+    if (!first_used_) {
+      while (video != valid.end() && video->end <= begin) ++video;
+      if (video != valid.end() && video->begin < span.end) first_used_ = std::max(begin, video->begin);
+    }
+    spans_.erase(spans_.begin());
+  }
+}
+
+std::vector<Track> tracks_for(Selection selection) {
+  std::vector<Track> tracks;
+  const bool both = selection.system && selection.microphone;
+  if (both) tracks.push_back({TrackKind::mix, "Mix", 2, true, true});
+  if (selection.system) tracks.push_back({TrackKind::system, "System", 2, !both, both});
+  if (selection.microphone) tracks.push_back({TrackKind::microphone, "Microphone", 1, !both, both});
+  return tracks;
+}
+
+std::optional<float> peak_for(std::span<const float> samples) {
+  if (samples.empty()) return std::nullopt;
+  float peak{};
+  for (float value : samples) {
+    if (!std::isfinite(value)) return std::nullopt;
+    peak = std::max(peak, std::abs(value));
+  }
+  return std::min(1.f, peak);
+}
+
 Audio::Audio(std::uint64_t attempt, Selection selection, unsigned sample_rate, QueueLimits limits)
-    : attempt_(attempt), sample_rate_(sample_rate), limits_(limits) {
+    : attempt_(attempt), sample_rate_(sample_rate), limits_(limits), tracks_(tracks_for(selection)) {
   if (sample_rate_ == 0 || sample_rate_ > nanoseconds_per_second) {
     throw std::invalid_argument("recording PCM sample rate is outside the nanosecond time representation");
   }
-  const bool both = selection.system && selection.microphone;
-  if (both) tracks_.push_back({TrackKind::mix, "Mix", 2, true, true});
   if (selection.system) {
-    tracks_.push_back({TrackKind::system, "System", 2, !both, both});
     inputs_[0].channels = 2;
     inputs_[0].level.state = SourceState::waiting;
   }
   if (selection.microphone) {
-    tracks_.push_back({TrackKind::microphone, "Microphone", 1, !both, both});
     inputs_[1].channels = 1;
     inputs_[1].level.state = SourceState::waiting;
   }
 }
 
+Audio::Audio(std::uint64_t attempt, unsigned sample_rate, QueueLimits limits)
+    : Audio(attempt, {true, true}, sample_rate, limits) {
+  dynamic_ = true;
+  for (auto& input : inputs_) input.level = {};
+}
+
+bool Audio::activate(std::uint64_t attempt, Source source, std::uint64_t generation, Time at) {
+  if (!dynamic_ || !current(attempt) || source_index(source) >= inputs_.size() ||
+      (discarded_through_ && at < *discarded_through_)) return false;
+  auto& input = inputs_[source_index(source)];
+  if (!input.intervals.activate(generation, at)) return false;
+  // An earlier progress query may have looked ahead through an unused lane.
+  // It must not prove samples for the new generation.
+  if (input.covered_through && *input.covered_through > at) input.covered_through = at;
+  if (input.settled_through && *input.settled_through > at) input.settled_through = at;
+  input.level = {SourceState::available, 0.f};
+  input.metered.reset();
+  return true;
+}
+
+bool Audio::close(std::uint64_t attempt, Source source, std::uint64_t generation, Time at) {
+  if (!dynamic_ || !current(attempt) || source_index(source) >= inputs_.size() ||
+      (discarded_through_ && at < *discarded_through_)) return false;
+  auto& input = inputs_[source_index(source)];
+  if (!input.intervals.close(generation, at)) return false;
+  input.level = {};
+  input.metered.reset();
+  // Preserve the pre-close window on its original device clock. Do not shorten
+  // PcmBlock itself: that would rescale every sample of the retained prefix.
+  auto erase = input.blocks.lower_bound(at);
+  if (erase != input.blocks.begin()) {
+    auto& prefix = std::prev(erase)->second.source_time;
+    prefix.end = std::min(prefix.end, at);
+  }
+  while (erase != input.blocks.end()) {
+    const auto& packet = erase->second.packet;
+    if (packet.use_count() == 1) input.queued_frames -= packet->interleaved.size() / input.channels;
+    erase = input.blocks.erase(erase);
+  }
+  input.gaps.erase(input.gaps.lower_bound(at), input.gaps.end());
+  if (!input.gaps.empty()) input.gaps.rbegin()->second.end = std::min(input.gaps.rbegin()->second.end, at);
+  if (input.covered_through && *input.covered_through > at) input.covered_through = at;
+  if (input.settled_through && *input.settled_through > at) input.settled_through = at;
+  return true;
+}
+
+Selection Audio::used_through(const Timeline& timeline, Time through) const {
+  if (!dynamic_) return {inputs_[0].channels != 0, inputs_[1].channels != 0};
+  return {inputs_[0].intervals.used_through(timeline, through),
+          inputs_[1].intervals.used_through(timeline, through)};
+}
+
+std::uint64_t Audio::generation_at(Source source, Time at) const {
+  return source_index(source) < inputs_.size() ? inputs_[source_index(source)].intervals.generation_at(at) : 0;
+}
+
 Level Audio::level(Source source) const {
   return inputs_[source_index(source)].level;
+}
+
+Level Audio::take_level(Source source) {
+  auto& meter = inputs_[source_index(source)].level;
+  return {meter.state, std::exchange(meter.peak, 0.f)};
 }
 
 std::size_t Audio::queued_frames(Source source) const {
@@ -255,16 +434,19 @@ PushResult Audio::push(std::uint64_t attempt, Source source, const Timeline& tim
 }
 
 PushResult Audio::push_recovering(std::uint64_t attempt, Source source, const Timeline& timeline, PcmBlock&& block,
-                                  bool* has_native_sample) {
+                                  bool* has_native_sample, bool admitted_before_close) {
   bool unused{};
   if (!has_native_sample) has_native_sample = &unused;
   *has_native_sample = false;
-  return push_packet(attempt, source, timeline, std::move(block), has_native_sample);
+  return push_packet(attempt, source, timeline, std::move(block), has_native_sample, admitted_before_close);
 }
 
 PushResult Audio::push_packet(std::uint64_t attempt, Source source, const Timeline& timeline,
-                              PcmBlock&& block, bool* has_native_sample) {
+                              PcmBlock&& block, bool* has_native_sample, bool admitted_before_close) {
   if (!current(attempt)) return PushResult::obsolete;
+  if (source_index(source) >= inputs_.size()) return PushResult::invalid;
+  if (dynamic_ && (!block.generation || (!admitted_before_close &&
+      inputs_[source_index(source)].intervals.current() != block.generation))) return PushResult::obsolete;
   const auto channels = inputs_[source_index(source)].channels;
   if (channels == 0) return PushResult::not_selected;
   if (block.interleaved.empty() || block.interleaved.size() % channels != 0) return PushResult::invalid;
@@ -288,11 +470,14 @@ PushResult Audio::push_packet(std::uint64_t attempt, Source source, const Timeli
 }
 
 PushResult Audio::prove_silence(std::uint64_t attempt, Source source, const Timeline& timeline,
-                               Interval interval, Time observed_through) {
+                               Interval interval, Time observed_through, std::uint64_t generation) {
   if (!current(attempt)) return PushResult::obsolete;
+  if (source_index(source) >= inputs_.size()) return PushResult::invalid;
+  if (dynamic_ && (!generation || generation != inputs_[source_index(source)].intervals.current()))
+    return PushResult::obsolete;
   if (inputs_[source_index(source)].channels == 0) return PushResult::not_selected;
   if (interval.end > observed_through) return PushResult::invalid;
-  return enqueue(source, timeline, {interval, {}}, 0, nullptr);
+  return enqueue(source, timeline, {interval, {}, {}, generation}, 0, nullptr);
 }
 
 PushResult Audio::enqueue(Source source, const Timeline& timeline, PcmBlock&& block,
@@ -303,6 +488,13 @@ PushResult Audio::enqueue(Source source, const Timeline& timeline, PcmBlock&& bl
   const auto duration = nanosecond_span(block.source_time);
   if (!duration || frames > *duration) {
     return PushResult::invalid;
+  }
+  if (dynamic_) {
+    const auto bounds = input.intervals.window(block.generation);
+    if (!bounds) return PushResult::obsolete;
+    begin = std::max(begin, bounds->begin);
+    end = std::min(end, bounds->end);
+    if (begin >= end) return PushResult::discarded;
   }
   if (recovering) {
     if (timeline.origin()) begin = std::max(begin, *timeline.origin());
@@ -315,6 +507,11 @@ PushResult Audio::enqueue(Source source, const Timeline& timeline, PcmBlock&& bl
       return PushResult::discarded;
     }
     if (input.settled_through && begin < *input.settled_through) return PushResult::obsolete;
+  }
+
+  if (begin >= end) {
+    ++input.clipped_packets;
+    return PushResult::discarded;
   }
 
   // First accepted input wins. Never re-time or duplicate the payload when a
@@ -351,19 +548,25 @@ PushResult Audio::enqueue(Source source, const Timeline& timeline, PcmBlock&& bl
   for (const auto window : windows) {
     const auto inserted = input.blocks.emplace_hint(next, window.begin, Window{window, packet});
     const auto active_begin = timeline.recording_begin();
-    if (has_native_sample && !*has_native_sample) {
+    const bool current_input = !dynamic_ || input.intervals.current() == packet->generation;
+    if (current_input && has_native_sample && !*has_native_sample) {
       const auto begin_tap = std::max(window.begin, active_begin.value_or(window.begin));
       *has_native_sample = !native_samples(*packet, input.channels, {begin_tap, window.end}).empty();
     }
-    if (active_begin) observe_level(input, inserted->second, *active_begin);
+    if (active_begin && current_input) observe_level(input, inserted->second, *active_begin);
   }
   input.queued_frames += frames;
   return PushResult::accepted;
 }
 
-bool Audio::settle(std::uint64_t attempt, Source source, Time through) {
-  if (!current(attempt)) return false;
+bool Audio::settle(std::uint64_t attempt, Source source, Time through, std::uint64_t generation) {
+  if (!current(attempt) || source_index(source) >= inputs_.size()) return false;
   auto& input = inputs_[source_index(source)];
+  if (dynamic_) {
+    const auto span = input.intervals.window(generation);
+    if (!span || through <= span->begin) return false;
+    through = std::min(through, span->end);
+  }
   if (input.channels == 0 || (input.settled_through && through <= *input.settled_through)) return false;
   input.settled_through = through;
   return true;
@@ -382,9 +585,10 @@ bool Audio::advance_gaps(std::uint64_t attempt, Source source, const Timeline& t
   return expiry.added;
 }
 
-bool Audio::set_state(std::uint64_t attempt, Source source, SourceState state) {
-  if (!current(attempt) || state == SourceState::unselected) return false;
+bool Audio::set_state(std::uint64_t attempt, Source source, SourceState state, std::uint64_t generation) {
+  if (!current(attempt) || state == SourceState::unselected || source_index(source) >= inputs_.size()) return false;
   auto& input = inputs_[source_index(source)];
+  if (dynamic_ && (!generation || generation != input.intervals.current())) return false;
   if (input.channels == 0) return false;
   input.level = {state, state == SourceState::available ? input.level.peak : 0.0F};
   return true;
@@ -399,31 +603,39 @@ bool Audio::seal(std::uint64_t attempt) {
 Time Audio::coverage(Input& input, const std::vector<Interval>& intervals, Expiry* expiry) {
   for (const auto& interval : intervals) {
     auto position = std::max(interval.begin, input.covered_through.value_or(interval.begin));
-    if (position >= interval.end) continue;
-    const auto settled = expiry ? interval.end : std::min(interval.end, input.settled_through.value_or(position));
-    auto block = input.blocks.upper_bound(position);
-    if (block != input.blocks.begin() && std::prev(block)->second.source_time.end > position) --block;
-    while (position < settled) {
-      if (block != input.blocks.end() && block->first <= position) {
-        position = std::min(block->second.source_time.end, settled);
-        ++block;
+    while (position < interval.end) {
+      const auto end = dynamic_ ? std::min(interval.end, input.intervals.next_boundary(position)) : interval.end;
+      if (dynamic_ && !input.intervals.generation_at(position)) {
+        // A disabled lane is known silence, never a timeout or a source fault.
+        position = end;
+        input.covered_through = end;
         continue;
       }
-      if (!expiry || position >= expiry->through) break;
-      auto end = std::min(expiry->through, settled);
-      if (block != input.blocks.end()) end = std::min(end, block->first);
-      auto previous = input.gaps.rbegin();
-      if (position > interval.begin && previous != input.gaps.rend() && previous->second.end == position &&
-          previous->second.reason == expiry->reason) {
-        previous->second.end = end;
-      } else {
-        input.gaps.emplace_hint(input.gaps.end(), position, GapSpan{end, expiry->reason});
+      const auto settled = expiry ? end : std::min(end, input.settled_through.value_or(position));
+      auto block = input.blocks.upper_bound(position);
+      if (block != input.blocks.begin() && std::prev(block)->second.source_time.end > position) --block;
+      while (position < settled) {
+        if (block != input.blocks.end() && block->first <= position) {
+          position = std::min(block->second.source_time.end, settled);
+          ++block;
+          continue;
+        }
+        if (!expiry || position >= expiry->through) break;
+        auto gap_end = std::min(expiry->through, settled);
+        if (block != input.blocks.end()) gap_end = std::min(gap_end, block->first);
+        auto previous = input.gaps.rbegin();
+        if (position > interval.begin && previous != input.gaps.rend() && previous->second.end == position &&
+            previous->second.reason == expiry->reason) {
+          previous->second.end = gap_end;
+        } else {
+          input.gaps.emplace_hint(input.gaps.end(), position, GapSpan{gap_end, expiry->reason});
+        }
+        expiry->added = true;
+        position = gap_end;
       }
-      expiry->added = true;
-      position = end;
+      input.covered_through = position;
+      if (position < end) return position;
     }
-    input.covered_through = position;
-    if (position < interval.end) return position;
   }
   return intervals.back().end;
 }
@@ -450,6 +662,7 @@ Progress Audio::progress(const std::vector<Interval>& valid) {
 bool Audio::observe_level(Input& input, const Window& window, Time active_begin) {
   const auto span = window.source_time;
   const auto& block = *window.packet;
+  if (dynamic_ && input.intervals.current() != block.generation) return false;
   const bool already_metered = input.metered && input.metered->begin == active_begin && span.end <= input.metered->end;
   if (span.end <= active_begin || already_metered ||
       (input.level.state != SourceState::waiting && input.level.state != SourceState::available)) {
@@ -458,11 +671,12 @@ bool Audio::observe_level(Input& input, const Window& window, Time active_begin)
   float peak = 0;
   if (!block.interleaved.empty()) {
     const auto samples = native_samples(block, input.channels, {std::max(active_begin, span.begin), span.end});
-    if (samples.empty()) return false;
-    for (const auto value : samples) {
-      peak = std::max(peak, std::abs(value));
-    }
+    const auto value = peak_for(samples);
+    if (!value) return false;
+    peak = *value;
   }
+  if (dynamic_ && input.metered && input.metered->begin == active_begin)
+    peak = std::max(peak, input.level.peak);
   input.metered = Interval{active_begin, span.end};
   input.level = {SourceState::available, peak};
   return true;
@@ -470,8 +684,17 @@ bool Audio::observe_level(Input& input, const Window& window, Time active_begin)
 
 void Audio::refresh_levels(const Timeline& timeline) {
   const auto active_begin = timeline.recording_begin();
-  if (!active_begin || sealed_) return;
+  if (sealed_) return;
   for (auto& input : inputs_) {
+    if (dynamic_ && (!active_begin || !input.metered || input.metered->begin != *active_begin)) {
+      input.level.peak = 0;
+      input.metered.reset();
+    }
+    if (!active_begin) continue;
+    if (dynamic_) {
+      for (const auto& entry : input.blocks) observe_level(input, entry.second, *active_begin);
+      continue;
+    }
     const auto metered_end = (input.metered && input.metered->begin == *active_begin)
                                  ? input.metered->end : *active_begin;
     for (auto it = input.blocks.rbegin(); it != input.blocks.rend(); ++it) {
@@ -484,7 +707,7 @@ void Audio::refresh_levels(const Timeline& timeline) {
 }
 
 std::optional<Audio::Sample> Audio::sample(const Input& input, Time active_begin, Time source_time) const {
-  if (input.channels == 0) return Sample{};
+  if (input.channels == 0 || (dynamic_ && !input.intervals.generation_at(source_time))) return Sample{};
   const auto after = input.blocks.upper_bound(source_time);
   if (after == input.blocks.begin() || !member(std::prev(after)->second.source_time, source_time)) {
     const auto next = input.gaps.upper_bound(source_time);
@@ -503,7 +726,7 @@ std::optional<Audio::Sample> Audio::sample(const Input& input, Time active_begin
     return Sample{{}, true};
   }
   const auto first_lane = index * input.channels;
-  return Sample{{block.interleaved[first_lane], block.interleaved[first_lane + input.channels - 1]}};
+  return Sample{{block.interleaved[first_lane], block.interleaved[first_lane + input.channels - 1]}, false, &block};
 }
 
 void Audio::describe_gaps(Batch& batch, Source source, Interval interval, Time effective_begin) const {
@@ -533,6 +756,30 @@ void Audio::describe_gaps(Batch& batch, Source source, Interval interval, Time e
   }
 }
 
+FrameIndex Audio::advance_silent_through(const Timeline& timeline, Time closed_through) {
+  if (!dynamic_ || !timeline.origin()) return next_frame_;
+  const auto valid = timeline.intervals(closed_through);
+  const auto proof = progress(valid);
+  Time effective_begin{};
+  for (const auto& interval : valid) {
+    if (!proof.common_through || interval.begin >= *proof.common_through) break;
+    const auto end = std::min(interval.end, *proof.common_through);
+    const auto effective_end = effective_begin + (end - interval.begin);
+    const auto end_frame = frame_at_or_after(effective_end, sample_rate_);
+    while (next_frame_ < end_frame) {
+      const auto at = interval.begin + (frame_time(next_frame_, sample_rate_) - effective_begin);
+      if (inputs_[0].intervals.generation_at(at) || inputs_[1].intervals.generation_at(at)) break;
+      const auto next = std::min({end, inputs_[0].intervals.next_boundary(at),
+                                  inputs_[1].intervals.next_boundary(at)});
+      next_frame_ = frame_at_or_after(effective_begin + (next - interval.begin), sample_rate_);
+    }
+    if (next_frame_ < end_frame || end < interval.end) break;
+    effective_begin = effective_end;
+  }
+  discard_consumed(timeline, valid, closed_through, proof.common_through);
+  return next_frame_;
+}
+
 std::optional<Batch> Audio::pull(const Timeline& timeline, Time closed_through, std::size_t max_frames) {
   if (tracks_.empty() || !timeline.origin() || max_frames == 0) return std::nullopt;
 
@@ -548,12 +795,39 @@ std::optional<Batch> Audio::pull(const Timeline& timeline, Time closed_through, 
       continue;
     }
     if (!proof.common_through || interval.begin >= *proof.common_through) break;
-    const auto allowed_end = std::min(*proof.common_through, interval.end);
+    auto allowed_end = std::min(*proof.common_through, interval.end);
+    const auto first_time = interval.begin + (frame_time(next_frame_, sample_rate_) - effective_begin);
+    if (dynamic_) {
+      for (const auto& input : inputs_)
+        allowed_end = std::min(allowed_end, input.intervals.next_boundary(first_time));
+    }
     const auto end_frame = frame_at_or_after(effective_begin + (allowed_end - interval.begin), sample_rate_);
     if (end_frame <= next_frame_) break;
 
     const auto count = std::min<FrameIndex>(max_frames, end_frame - next_frame_);
     Batch batch{next_frame_, 0, {}, std::vector<std::vector<float>>(tracks_.size())};
+    // Track the original packet of every actual tap, including held and zero
+    // samples. A gap, an inactive source or alignment padding has no packet.
+    // Check a packet only once per lane while its taps keep contributing.
+    std::array<const PcmBlock*, 2> previous{};
+    bool unknown = false;
+    const auto contribute = [&](std::size_t index, const PcmBlock* packet) {
+      if (!packet || previous[index] == packet || unknown) return;
+      previous[index] = packet;
+      const auto floor = packet_capture_floor(timeline, *packet);
+      if (!floor) {
+        unknown = true;
+        batch.capture_floor.reset();
+      } else if (!batch.capture_floor || *floor < *batch.capture_floor) {
+        batch.capture_floor = floor;
+      }
+    };
+    for (std::size_t index = 0; index < inputs_.size(); ++index) {
+      const auto& input = inputs_[index];
+      batch.source_generation[index] = input.intervals.generation_at(first_time);
+      if (dynamic_ ? batch.source_generation[index] != 0 : input.channels != 0)
+        batch.active_mask |= static_cast<std::uint8_t>(1U << index);
+    }
     for (std::size_t index = 0; index < tracks_.size(); ++index) {
       batch.interleaved[index].reserve(count * tracks_[index].channels);
     }
@@ -565,6 +839,8 @@ std::optional<Batch> Audio::pull(const Timeline& timeline, Time closed_through, 
         missing_sample_ = MissingSample{system ? Source::microphone : Source::system, source_time};
         break;
       }
+      contribute(0, system->native);
+      contribute(1, microphone->native);
 
       for (std::size_t track = 0; track < tracks_.size(); ++track) {
         auto& samples = batch.interleaved[track];
@@ -588,6 +864,7 @@ std::optional<Batch> Audio::pull(const Timeline& timeline, Time closed_through, 
       ++batch.frame_count;
     }
     if (batch.frame_count != 0) {
+      if (!previous[0] && !previous[1]) batch.capture_floor = first_time;
       const auto fractional_end = next_frame_ % sample_rate_ * nanoseconds_per_second % sample_rate_;
       const auto rounded_end = frame_time(next_frame_, sample_rate_) + Time{fractional_end == 0 ? 0 : 1};
       batch.source_sample_end = interval.begin + (rounded_end - effective_begin);
@@ -622,6 +899,7 @@ void Audio::discard_consumed(const Timeline& timeline, const std::vector<Interva
   }
   const bool finished = timeline.cutoff() && earliest_needed == *timeline.cutoff();
   for (auto& input : inputs_) {
+    if (dynamic_) input.intervals.discard_consumed(valid, earliest_needed);
     for (auto it = input.blocks.begin(); it != input.blocks.end();) {
       const auto& block = it->second;
       const auto span = block.source_time;
@@ -645,7 +923,8 @@ void Audio::discard_consumed(const Timeline& timeline, const std::vector<Interva
 }
 
 FrameIndex Audio::target_frames(const Timeline& timeline, Time through) const {
-  return tracks_.empty() ? 0 : frame_at_or_after(timeline.elapsed(through), sample_rate_);
+  const auto used = used_through(timeline, through);
+  return used.system || used.microphone ? frame_at_or_after(timeline.elapsed(through), sample_rate_) : 0;
 }
 
 }  // namespace hdrshot::recording_media

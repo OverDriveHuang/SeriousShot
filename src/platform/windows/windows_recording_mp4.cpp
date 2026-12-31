@@ -294,6 +294,52 @@ struct Stream {
 };
 }  // namespace
 
+void verify_mp4_layout(const Path& destination, Time duration, FrameIndex frames, std::span<const Track> tracks) {
+  Stream file;
+  file.load(destination);
+  View movie(file.metadata);
+  const auto ticks = static_cast<U64>(duration.count() / 100);
+  auto mvhd = child(movie, "mvhd");
+  require(number(mvhd, 0, 1) == 1 && number(mvhd, 20) == movie_scale && number(mvhd, 24, 8) == ticks,
+          "MP4 movie clock mismatch");
+  // MF may reorder alternate tracks and reports only their channel counts.
+  // Check the actual track order, flags, names and playable PCM tail on disk.
+  size_t index{};
+  while (!movie.empty()) {
+    const auto size = number(movie, 0);
+    require(size >= 8 && size <= movie.size());
+    const auto kind = movie.substr(4, 4);
+    const auto data = movie.substr(8, size - 8);
+    movie.remove_prefix(size);
+    if (kind != "trak") continue;
+    require(index <= tracks.size(), "Unexpected MP4 track");
+    const auto* track = index ? &tracks[index - 1] : nullptr;
+    const auto tkhd = child(data, "tkhd");
+    require(number(tkhd, 0) == (track && !track->is_default ? 0x01000002 : 0x01000003) &&
+            number(tkhd, 28, 8) == ticks && number(tkhd, 46, 2) == (track && track->in_alternate_group),
+            "MP4 track flags or duration mismatch");
+    const auto media = child(data, "mdia");
+    const auto handler = child(media, "hdlr");
+    const View name = track ? track->name : "Video";
+    require(handler.size() == 25 + name.size() && handler.substr(8, 4) == (track ? "soun" : "vide") &&
+            handler.substr(24, name.size()) == name && handler.back() == '\0', "MP4 track name or order mismatch");
+    if (track) {
+      const auto mdhd = child(media, "mdhd");
+      require(number(mdhd, 0, 1) == 1 && number(mdhd, 20) == audio_sample_rate &&
+              number(mdhd, 24, 8) == frames, "AAC duration mismatch");
+      const auto times = child(child(child(media, "minf"), "stbl"), "stts");
+      const auto whole = frames / 1024;
+      const auto tail = frames % 1024;
+      require(number(times, 4) == (whole ? 1u : 0u) + (tail ? 1u : 0u) &&
+              (!whole || (number(times, 8) == whole && number(times, 12) == 1024)) &&
+              (!tail || (number(times, whole ? 16 : 8) == 1 && number(times, whole ? 20 : 12) == tail)),
+              "AAC packet duration mismatch");
+    }
+    ++index;
+  }
+  require(index == tracks.size() + 1, "Missing MP4 track");
+}
+
 void assemble_mp4(const Path& video, const Path& destination, Time duration, FrameIndex frames,
                   std::span<const Track> tracks, std::span<const Path> aac, std::span<const Time> video_pts) {
   require(duration.count() >= 100 && tracks.size() == aac.size(), "Invalid MP4 duration or tracks");

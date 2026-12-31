@@ -93,6 +93,33 @@ void parameters() {
   require(!normal.matches(sdr), "reject changed coded height");
   Parameters pq({512, 256, 60, true, false, 1});
   require(pq.video.mfx.QPP == normal.video.mfx.QPP + 12, "Main10 oneVPL QP offset");
+
+  constexpr Format cast{1920, 1080, 60, true, false, 1, 4000, 5000};
+  Parameters live(cast);
+  auto& rate = live.video.mfx;
+  require(live.matches(cast) && rate.RateControlMethod == MFX_RATECONTROL_VBR &&
+              rate.TargetKbps == 4000 && rate.MaxKbps == 5000, "cast negotiates bounded VBR");
+  rate.TargetKbps = 2000;
+  rate.MaxKbps = 2500;
+  require(!live.matches(cast), "changed bandwidth must fail");
+  rate.BRCParamMultiplier = 2;
+  require(live.matches(cast), "equivalent scaled bandwidth");
+  rate.MaxKbps = 2499;
+  require(!live.matches(cast), "scaled peak must still match exactly");
+  rate.MaxKbps = 2500;
+  rate.BRCParamMultiplier = 65535;
+  require(!live.matches(cast), "a large multiplier cannot truncate the readback");
+  rate.BRCParamMultiplier = 2;
+  rate.RateControlMethod = MFX_RATECONTROL_CQP;
+  require(!live.matches(cast), "no silent cast fallback to movie quality");
+  must_fail([] { Parameters bad({512, 256, 60, false, false, 1, 4000, 3500}); },
+            "QSV peak must cover target");
+  require(cast_kbps(6'666'000) == 6666 && cast_kbps(32'000'000) == 32000 &&
+              cast_kbps(65'535'000) == 65535, "decimal kbit/s has no hidden rounding");
+  for (const auto bps : {0u, 999u, 6'666'664u, 65'536'000u})
+    must_fail([bps] { (void)cast_kbps(bps); }, "reject unrepresentable cast budget");
+  must_fail([] { Parameters bad({512, 256, 60, false, false, 1, 4000, 65536}); },
+            "reject overflow before conversion to mfxU16");
 }
 
 // The 512x256 limited-range SPS is the same fixture used by the AMF test.
@@ -125,6 +152,7 @@ struct Driver {
   std::deque<mfxU64> queue;
   std::vector<std::int64_t> times;
   std::vector<bool> keyframes;
+  std::vector<mfxU16> input_types;
   std::vector<Bytes> packets;
   mfxBitstream* pending{};
   explicit Driver(Behavior b) : behavior(b) {}
@@ -140,7 +168,7 @@ struct Driver {
               keyframes.push_back(key);
             }};
   }
-  static mfxStatus MFX_CDECL encode(mfxSession session, mfxEncodeCtrl*, mfxFrameSurface1* surface,
+  static mfxStatus MFX_CDECL encode(mfxSession session, mfxEncodeCtrl* control, mfxFrameSurface1* surface,
                                     mfxBitstream* bits, mfxSyncPoint* point) {
     auto& d = *reinterpret_cast<Driver*>(session);
     require(reinterpret_cast<std::uintptr_t>(bits->Data) % 32 == 0, "32-byte bitstream alignment");
@@ -149,6 +177,7 @@ struct Driver {
     if (d.behavior == Behavior::never_ready || (d.behavior == Behavior::busy_once && d.calls == 1))
       return MFX_WRN_DEVICE_BUSY;
     if (surface) {
+      d.input_types.push_back(control ? control->FrameType : mfxU16{});
       d.queue.push_back(surface->Data.TimeStamp);
       if ((d.behavior == Behavior::delayed || d.behavior == Behavior::reorder) && d.queue.size() == 1)
         return MFX_ERR_MORE_DATA;
@@ -186,9 +215,11 @@ struct Driver {
   }
 };
 
-void successful_stream(Behavior mode) {
+void successful_stream(Behavior mode, bool manual_gop = false) {
   Driver d(mode);
-  Stream stream(sdr, d.session(), 4096, Driver::encode, Driver::sync);
+  auto format = sdr;
+  format.manual_gop = manual_gop;
+  Stream stream(format, d.session(), 4096, Driver::encode, Driver::sync);
   const auto sink = d.sink();
   mfxFrameSurface1 a{}, b{};
   stream.send(a, 0, sink);
@@ -208,6 +239,26 @@ void successful_stream(Behavior mode) {
           "retain exact media timestamps and IDR flags");
   require(d.packets == std::vector<Bytes>{first_packet(true), next_packet},
           "respect data offset, center SPS chroma and preserve picture bytes");
+  const auto predicted = static_cast<mfxU16>(manual_gop ? MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF : 0);
+  require(d.input_types == std::vector<mfxU16>{MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF, predicted},
+          "closed GOP explicitly controls each submitted frame without changing legacy input");
+}
+
+void reset_at_nonzero_pts() {
+  Driver d(Behavior::delayed);
+  auto cast = sdr;
+  cast.target_kbps = cast.peak_kbps = 2000;
+  Stream stream(cast, d.session(), 4096, Driver::encode, Driver::sync);
+  mfxFrameSurface1 first{};
+  const auto sink = d.sink();
+  stream.send(first, 12500000, sink);
+  require(d.times.empty(), "driver withholds first cast packet");
+  stream.finish(sink);
+  require(d.times == std::vector<std::int64_t>{12500000} && d.keyframes.front(),
+          "cast replacement session continues the original clock");
+  Driver other(Behavior::delayed);
+  Stream movie(sdr, other.session(), 4096, Driver::encode, Driver::sync);
+  must_fail([&] { movie.send(first, 12500000, other.sink()); }, "movie must still begin at zero");
 }
 
 // Real x265 SPS samples from 402x242 testsrc2 (with a conformance window).
@@ -294,10 +345,12 @@ void failures() {
 
 int main() {
   parameters();
+  reset_at_nonzero_pts();
   color_headers();
   must_fail([] { Encoder missing(nullptr, sdr); }, "reject missing D3D11 device");
   successful_stream(Behavior::busy_once);
   successful_stream(Behavior::delayed);
+  successful_stream(Behavior::delayed, true);
   interrupted(false);
   interrupted(true);
   failures();

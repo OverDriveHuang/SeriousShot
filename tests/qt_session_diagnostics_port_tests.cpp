@@ -501,6 +501,77 @@ void recording_switch_does_not_reconstruct_old_failures() {
 #endif
 }
 
+void recording_source_observations_are_private_on_disk() {
+  using Stage = RecordingSourceStage;
+  using Api = RecordingSourceApi;
+  using Error = RecordingSourceError;
+  constexpr auto mic = RecordingAudioSource::microphone;
+  QTemporaryDir dir;
+  QtSessionDiagnosticsPort sink(dir.path().toStdString());
+  HDRSHOT_CHECK(sink.start(build, "macOS").has_value());
+  const auto path = sink.exact_path();
+  RecordingDiagnostics log;
+  log.attach(&sink);
+  const auto disabled = RecordingClock::now();
+  const RecordingSourceFact old{3, mic, 1, {}, 5, 1, disabled, Error::unavailable,
+      {Stage::hardware_format, Api::audio_unit, -10868}};
+  log.source({15}, disabled, old);
+  HDRSHOT_CHECK(!read(path).contains("recording."));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  sink.set_detailed_logging(true);
+  log.attach(&sink);
+  log.source({15}, disabled, old);
+  const auto started = RecordingClock::now();
+  RecordingSourceFact fact{3, mic, 2, {}, 6, 1, started, Error::unavailable,
+      {.stage = Stage::bind, .api = Api::audio_unit, .os_status = -10879,
+       .device_match = false, .aggregate = true, .format_valid = true, .authorized = true}};
+  RecordingRequest request{};
+  request.attempt = SessionId{8};
+  request.capability_query = OperationId{7};
+  log.begin(request);
+  log.source({16}, started, fact);
+  fact.generation = 3;
+  fact.attempt = request.attempt;
+  fact.instance = 7;
+  fact.at = RecordingClock::now();
+  fact.error = Error::none;
+  fact.detail = {Stage::active};
+  log.source({17}, started, fact);
+  ++fact.sequence;
+  fact.detail = {.stage = Stage::first_packet, .format_valid = true};
+  log.source({17}, started, fact);
+  ++fact.sequence;
+  fact.error = Error::permission_denied;
+  fact.detail = {.stage = Stage::permission, .api = Api::av_capture, .authorized = false};
+  log.source({17}, started, fact);
+  ++fact.sequence;
+  fact.error = Error::disconnected;
+  fact.detail = {.stage = Stage::health, .api = Api::core_audio, .exception = true};
+  log.source({17}, started, fact);
+  log.observe({.kind = RecordingDiagnostic::Kind::fault, .source = mic,
+      .reason = "audio_render", .native_code = -50, .source_generation = 3});
+  log.finish(RecordingCancelled{});
+  const auto trace = read(path);
+  HDRSHOT_CHECK(!trace.contains("-10868") && !trace.contains("generation=") && !trace.contains("unknown"));
+  for (auto* required : {"session=0 op=16 recording.source failure code=capture_failed",
+                         "nativeCode=-10879 source=microphone reason=audio_source_unavailable",
+                         "nativeDomain=OSStatus phase=bind api=AudioUnit", "scope=3 sourceOperation=16",
+                         "sourceGeneration=2 sourceInstance=6 sourceSeq=1",
+                         "deviceMatch=0 aggregate=1 formatValid=1 authorized=1", "sourceNs=0",
+                         "session=8 op=7 recording.source active", "recording.source first_packet",
+                         "phase=permission api=AVCaptureDevice", "authorized=0",
+                         "phase=health api=CoreAudio", "exception=1", "reason=audio_source_disconnected",
+                         "nativeCode=-50 source=microphone reason=audio_render nativeDomain=OSStatus api=AudioUnitRender",
+                         "recording.result cancelled seq=7 firstFaultSeq=4"})
+    HDRSHOT_CHECK(trace.contains(required));
+  HDRSHOT_CHECK(trace.count("nativeCode=") == 2 && trace.count("firstFaultSeq=") == 4);
+  sink.set_detailed_logging(false);
+  log.attach(&sink);
+  const auto mark = read(path).size();
+  log.source({17}, started, fact);
+  HDRSHOT_CHECK(read(path).size() == mark);
+}
+
 void recording_sink_rejects_forged_fields_and_reports_unwritable_logs() {
   QTemporaryDir dir;
   HDRSHOT_CHECK(dir.isValid());
@@ -513,11 +584,18 @@ void recording_sink_rejects_forged_fields_and_reports_unwritable_logs() {
   log.attach(&sink);
   RecordingRequest request{};
   log.begin(request);
+  const auto at = RecordingClock::now();
+  const RecordingSourceFact preview{3, RecordingAudioSource::microphone, 1, {}, 1, 1, at,
+      RecordingSourceError::unavailable, {RecordingSourceStage::bind}};
+  log.source({4}, at, preview);
   HDRSHOT_CHECK(QFile::rename(target, dir.filePath("preserved")));
   HDRSHOT_CHECK(sink.start(build, "Windows").has_value());
   log.finish(RecordingCancelled{});
   const auto path = sink.exact_path();
   HDRSHOT_CHECK(read(path).contains("dropped=1"));
+  log.source({5}, at, {3, RecordingAudioSource::microphone, 2, {}, 2, 1, at,
+      RecordingSourceError::none, {RecordingSourceStage::active}});
+  HDRSHOT_CHECK(read(path).count("dropped=1") == 2);
   DiagnosticEvent forged{};
   forged.subsystem = "recording";
   forged.stage = forged.command = forged.error_code = "PrivateDevice_01";
@@ -526,6 +604,10 @@ void recording_sink_rejects_forged_fields_and_reports_unwritable_logs() {
       {"source", "PrivateDevice_01"}, {"nativeDomain", "PrivateDevice_01"}, {"position", "18446744073709551616"},
       {"prevPosition", "-1"}, {"rateHz", "4294967296"}, {"flags", "2x"}, {"queuedPackets", "-1"},
       {"incomplete", "2"}, {"durationNs", "-3"}, {"qpcDeltaNs", "1.5"}, {"pollIntervalNs", "-1"},
+      {"scope", "PrivateDevice_01"}, {"sourceOperation", "-2"}, {"sourceGeneration", "-1"},
+      {"sourceInstance", "18446744073709551616"}, {"sourceSeq", "2x"}, {"sourceNs", "-2"},
+      {"deviceMatch", "2"}, {"formatValid", "-1"}, {"exception", "PrivateDevice_01"},
+      {"aggregate", "01"}, {"authorized", "true"}, {"uid", "PrivateDevice_01"},
       {"hresult", "0x80070005"}, {"nativeCode", "2\nPrivateDevice_01"}};
   const auto mark = read(path).size();
   HDRSHOT_CHECK(sink.record(forged).has_value());
@@ -534,6 +616,8 @@ void recording_sink_rejects_forged_fields_and_reports_unwritable_logs() {
   const auto trace = read(path).mid(mark);
   HDRSHOT_CHECK(trace.count('\n') == 3);
   for (auto* forbidden : {"PrivateDevice", "position=", "prevPosition=", "rateHz=", "flags=", "queuedPackets=",
+                          "scope=", "sourceOperation=", "sourceGeneration=", "sourceInstance=", "sourceSeq=",
+                          "sourceNs=", "deviceMatch=", "formatValid=", "exception=", "aggregate=", "authorized=",
                           "incomplete=", "durationNs=", "qpcDeltaNs=", "pollIntervalNs=", "hresult=", "nativeCode="})
     HDRSHOT_CHECK(!trace.contains(forbidden));
 }
@@ -634,6 +718,7 @@ void native_codes_are_strict_and_mode_independent() {
 int main() {
   return hdrshot::test::run({
       {"recording event order, switch and privacy", recording_events_are_private_and_ordered_on_disk},
+      {"source observations and privacy on disk", recording_source_observations_are_private_on_disk},
       {"WASAPI codes and final cutoff on disk", recording_windows_native_and_cutoff_fields_on_disk},
       {"late recording errors across logging intervals", recording_switch_does_not_reconstruct_old_failures},
       {"recording sink failure and forged fields", recording_sink_rejects_forged_fields_and_reports_unwritable_logs},

@@ -9,11 +9,27 @@
 #include <QGuiApplication>
 #include <QPlatformSurfaceEvent>
 #include <QScreen>
+#include <QThread>
 #include <QWindow>
 #include <QTimer>
 #include <algorithm>
 #include <array>
 #include <utility>
+
+// AppKit can change a panel independently of the Qt surface. Observe the
+// policy synchronously, retaining the timed identity audit as a fallback.
+@interface SeriousShotCastPolicyObserver : NSObject
+@property(nonatomic, copy) void (^changed)(void);
+@end
+
+@implementation SeriousShotCastPolicyObserver
+- (void)observeValueForKeyPath:(NSString*)path ofObject:(id)object
+                        change:(NSDictionary*)change context:(void*)context {
+  auto check = self.changed;
+  if (check) check();
+}
+@end
+
 namespace hdrshot {
 void MacQtWindowActivation::activate(QWidget& window) {
   window.showNormal();
@@ -112,6 +128,10 @@ void MacQtRecordingWindowActivation::prepare_recording_toolbar(QWidget& window) 
   prepare_window(window, true, MouseHitTest::visible_pixels);
 }
 
+void MacQtRecordingWindowActivation::prepare_cast_window(QWidget& window) {
+  prepare_window(window, true, MouseHitTest::visible_pixels, MacQtNonactivatingWindow::Role::cast_control);
+}
+
 void MacQtRecordingWindowActivation::prepare_recording_stop(QWidget& window) {
   // The pointer-only Stop window receives the press. Disabling key focus
   // does not prevent AppKit from activating the application on that click.
@@ -134,7 +154,8 @@ void MacQtRecordingWindowActivation::watch_outside_menu_clicks(std::function<voi
   if (monitor) remove_outside_click_monitor_ = [monitor] { [NSEvent removeMonitor:monitor]; };
 }
 
-void MacQtRecordingWindowActivation::prepare_window(QWidget& window, bool use_panel, MouseHitTest hit_test) {
+void MacQtRecordingWindowActivation::prepare_window(QWidget& window, bool use_panel, MouseHitTest hit_test,
+                                                    MacQtNonactivatingWindow::Role role) {
   std::erase_if(panels_, [](const Panel& panel) { return panel.widget.isNull(); });
   auto* attached = find_panel(window);
   if (!attached) {
@@ -143,7 +164,7 @@ void MacQtRecordingWindowActivation::prepare_window(QWidget& window, bool use_pa
   }
   if (attached->window && !attached->window->owns(window)) attached->window.reset();
   if (!attached->window && use_panel)
-    attached->window = std::make_unique<MacQtNonactivatingWindow>(window);
+    attached->window = std::make_unique<MacQtNonactivatingWindow>(window, role);
   auto* native = native_view(window).window;
   native.hidesOnDeactivate = NO;
   if (hit_test == MouseHitTest::window_flags && attached->window && attached->window->owns(window))
@@ -220,10 +241,22 @@ constexpr NSWindowCollectionBehavior recording_behavior =
     NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
     NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorCanJoinAllApplications;
 
+constexpr NSWindowCollectionBehavior cycle_behavior =
+    NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorParticipatesInCycle;
+
 NSWindow* current_window(QWidget& widget) {
   const auto handle = widget.internalWinId();
   if (!handle) return nil;
   return ((__bridge NSView*)(reinterpret_cast<void*>(handle))).window;
+}
+
+bool on_display(QWindow* handle, NSWindow* native, DisplayId display) {
+  auto* screen = handle ? handle->screen() : nullptr;
+  auto* cocoa = screen ? screen->nativeInterface<QNativeInterface::QCocoaScreen>() : nullptr;
+  const auto key = NSDeviceDescriptionKey(@"NSScreenNumber");
+  return cocoa && display.value &&
+      [cocoa->nativeScreen().deviceDescription[key] unsignedIntValue] == display.value &&
+      [native.screen.deviceDescription[key] unsignedIntValue] == display.value;
 }
 }  // namespace
 
@@ -249,6 +282,12 @@ class MacQtRecordingWindows::Tracker final : public QObject {
   void set(RecordingWindowRole role, QWidget* widget, DisplayId display) {
     auto& entry = windows_[static_cast<std::size_t>(role)];
     if (entry.widget != widget || entry.display != display) {
+      if (check_) {
+        // The dynamic layer must never be folded into the fixed set, even
+        // if a caller reuses the widget or switches roles during retirement.
+        lose_cast();
+        return;
+      }
       if (attempt_) {
         retain_during_attempt(entry.native);
       }
@@ -296,7 +335,7 @@ class MacQtRecordingWindows::Tracker final : public QObject {
       identities.push_back(identity(entry));
     }
     if (const auto generation = exclusions_.prepare(id, display, identities)) {
-      attempt_ = Attempt{id, *generation, display, exclusions_.protection(id)};
+      attempt_ = Attempt{id, *generation, display, exclusions_.protection(id), std::move(identities)};
       identity_check_.start();
       return generation;
     }
@@ -307,11 +346,105 @@ class MacQtRecordingWindows::Tracker final : public QObject {
   void drain(SessionId id, RecordingProtectionGeneration generation) {
     if (!attempt_ || attempt_->id != id || attempt_->generation != generation) return;
     identity_check_.stop();
+    if (cast_check_.lock() == check_) cast_check_.reset();
+    check_.reset();
     attempt_.reset();
+    for (auto& control : controls_) retire(control);
     exclusions_.drain(id, generation);
     discard_masks();
     retired_windows_ = nil;
     check_identities();
+  }
+
+  bool register_cast_window(const CastWindowRegistration& ticket, std::function<void()> lost) {
+    const auto index = static_cast<std::size_t>(ticket.role);
+    if (thread() != QThread::currentThread() || QGuiApplication::platformName() != QStringLiteral("cocoa") ||
+        !border_lost_ || !lost || index >= controls_.size() || !attempt_ || attempt_->lost ||
+        ticket.generation <= attempt_->last_registration || !authorized(ticket) ||
+        !ticket.widget || !ticket.native_id || QWidget::find(ticket.native_id) != ticket.widget)
+      return false;
+    auto& widget = *ticket.widget;
+    if (!widget.isWindow() || widget.isVisible() || !widget.testAttribute(Qt::WA_ShowWithoutActivating) ||
+        widget.internalWinId() != ticket.native_id || !widget.windowHandle()) return false;
+    auto* native = current_window(widget);
+    if (!interactive(widget, native) || native.visible || !window_number(native) ||
+        !on_display(widget.windowHandle(), native, ticket.display)) return false;
+    for (const auto& fixed : windows_)
+      if (fixed.widget == &widget || fixed.native == native || fixed.number == window_number(native))
+        return false;
+    auto& slot = controls_[index];
+    for (const auto& other : controls_) {
+      if (&other != &slot && (other.panel.widget == &widget || other.panel.native == native ||
+                              other.panel.number == window_number(native))) return false;
+    }
+    if (slot.panel.widget && (slot.panel.widget->isVisible() || slot.panel.native.visible)) return false;
+    if (!check_) {
+      if (!cast_check_.expired() || !fixed_intact()) return false;
+      attempt_->fixed = attempt_->protection->windows();
+      check_ = std::make_shared<CastCheck>([this](QWidget* owner) {
+        return check_controls() && std::ranges::any_of(controls_, [owner](const Control& control) {
+          return control.ticket.generation && control.panel.widget == owner;
+        });
+      });
+      cast_check_ = check_;
+    }
+    if (!check_controls()) return false;
+    // Replacement is allowed only for a hidden, intact registration. Retire
+    // its observers before binding the new ticket, even on the same NSPanel.
+    const QPointer<QWidget> owner(&widget);
+    const auto current = check_;
+    retire(slot);
+    if (check_ != current || !attempt_ || attempt_->lost || slot.ticket.generation ||
+        !owner || owner->internalWinId() != ticket.native_id || current_window(*owner) != native ||
+        owner->isVisible() || native.visible || !owner->windowHandle()) return false;
+    attempt_->last_registration = ticket.generation;
+    slot.ticket = ticket;
+    slot.lost = std::move(lost);
+    auto& panel = slot.panel;
+    panel.widget = &widget;
+    panel.window_handle = widget.windowHandle();
+    panel.display = ticket.display;
+    panel.native = native;
+    panel.number = window_number(native);
+    widget.installEventFilter(this);
+    panel.window_handle->installEventFilter(this);
+    const auto gone = [this, ticket, index] {
+      if (controls_[index].ticket == ticket) lose_cast(&controls_[index]);
+    };
+    const auto inspect = [this, ticket, index] {
+      if (controls_[index].ticket == ticket) check_controls();
+    };
+    slot.destroyed = connect(&widget, &QObject::destroyed, this, gone);
+    slot.surface_destroyed = connect(panel.window_handle, &QObject::destroyed, this, gone);
+    slot.screen_changed = connect(panel.window_handle, &QWindow::screenChanged, this, inspect);
+    panel.close_observer = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowWillCloseNotification object:native queue:nil
+        usingBlock:^(NSNotification*) { gone(); }];
+    follow(panel, true);
+    if (slot.ticket != ticket || !check_controls()) {
+      if (slot.ticket == ticket) retire(slot);
+      return false;
+    }
+    slot.policy = [SeriousShotCastPolicyObserver new];
+    slot.policy.changed = ^{ inspect(); };
+    [native addObserver:slot.policy forKeyPath:@"collectionBehavior" options:0 context:nullptr];
+    [native addObserver:slot.policy forKeyPath:@"contentView" options:0 context:nullptr];
+    return true;
+  }
+
+  void unregister_cast_window(const CastWindowRegistration& ticket) {
+    const auto index = static_cast<std::size_t>(ticket.role);
+    if (thread() != QThread::currentThread() || index >= controls_.size() || !ticket.generation ||
+        controls_[index].ticket != ticket) return;
+    // A loss in the interval between audits must not disappear on withdrawal.
+    check_controls();
+    auto& control = controls_[index];
+    if (control.ticket != ticket) return;
+    if (control.panel.widget && control.panel.widget->isVisible()) {
+      lose_cast(&control);
+      return;
+    }
+    retire(control);
   }
 
  private:
@@ -328,10 +461,22 @@ class MacQtRecordingWindows::Tracker final : public QObject {
     NSWindow* native = nil;
     id close_observer = nil;
     NSWindowCollectionBehavior prior{};
+    NSWindowCollectionBehavior managed{};
+    __weak NSView* prior_responder = nil;
     std::uint32_t number{};
     std::optional<NSInteger> prior_border_level;
-    bool changed_behavior{};
+    BOOL prior_hides{};
     bool unavailable{};
+  };
+
+  struct Control {
+    CastWindowRegistration ticket;
+    Entry panel;
+    std::function<void()> lost;
+    QMetaObject::Connection destroyed;
+    QMetaObject::Connection surface_destroyed;
+    QMetaObject::Connection screen_changed;
+    SeriousShotCastPolicyObserver* policy = nil;
   };
 
   struct Attempt {
@@ -339,6 +484,9 @@ class MacQtRecordingWindows::Tracker final : public QObject {
     RecordingProtectionGeneration generation;
     DisplayId display;
     std::shared_ptr<const MacRecordingWindowProtection> protection;
+    std::vector<MacRecordingWindowIdentity> fixed;
+    std::uint64_t last_registration{};
+    bool lost{};
   };
 
   static std::uint32_t window_number(NSWindow* native) {
@@ -347,6 +495,85 @@ class MacQtRecordingWindows::Tracker final : public QObject {
 
   static MacRecordingWindowIdentity identity(const Entry& entry) {
     return {entry.display, entry.number, reinterpret_cast<std::uintptr_t>((__bridge void*)entry.native)};
+  }
+
+  static bool interactive(QWidget& widget, NSWindow* native) {
+    return widget.isWindow() && widget.testAttribute(Qt::WA_ShowWithoutActivating) &&
+        [native isKindOfClass:NSPanel.class] && native.level > NSNormalWindowLevel &&
+        (native.styleMask & NSWindowStyleMaskNonactivatingPanel) &&
+        native.contentView == (__bridge NSView*)reinterpret_cast<void*>(widget.internalWinId()) &&
+        static_cast<NSPanel*>(native).becomesKeyOnlyIfNeeded && native.canBecomeKeyWindow &&
+        !native.canBecomeMainWindow && !native.ignoresMouseEvents && !native.hidesOnDeactivate;
+  }
+
+  bool authorized(const CastWindowRegistration& ticket) const {
+    return attempt_ && attempt_->id == ticket.attempt && attempt_->display == ticket.display &&
+        attempt_->protection && attempt_->protection->ready_for_cast(ticket.scope) &&
+        exclusions_.protection(ticket.attempt) == attempt_->protection;
+  }
+
+  static bool intact(const Entry& entry) {
+    return entry.widget && entry.window_handle && entry.native && entry.number && !entry.unavailable &&
+        entry.widget->windowHandle() == entry.window_handle && current_window(*entry.widget) == entry.native &&
+        window_number(entry.native) == entry.number;
+  }
+
+  bool fixed_intact() const {
+    const auto& border = windows_[static_cast<std::size_t>(RecordingWindowRole::border)];
+    if (!intact(border) || border.display != attempt_->display ||
+        !on_display(border.window_handle, border.native, attempt_->display) ||
+        (border.native.collectionBehavior & recording_behavior_groups) != recording_behavior) return false;
+    return std::ranges::all_of(attempt_->fixed, [this](const auto& id) {
+      return std::ranges::any_of(windows_, [&id](const Entry& entry) {
+        return identity(entry) == id && intact(entry);
+      });
+    });
+  }
+
+  void lose_cast(Control* control = nullptr) {
+    if (!attempt_ || std::exchange(attempt_->lost, true)) return;
+    auto report = control ? std::move(control->lost) : std::function<void()>{};
+    // Closing the media gate must precede UI callbacks, which can withdraw
+    // every panel synchronously. A Hide can arrive after the UI cleared its ticket.
+    if (border_lost_) border_lost_(RecordingClock::now());
+    if (report) report();
+  }
+
+  bool check_controls() {
+    if (!attempt_ || attempt_->lost || !check_) return false;
+    if (!fixed_intact()) {
+      lose_cast();
+      return false;
+    }
+    for (auto& control : controls_) {
+      const auto& ticket = control.ticket;
+      if (!ticket.generation) continue;
+      const auto& panel = control.panel;
+      if (!authorized(ticket) || !intact(panel) || panel.widget != ticket.widget ||
+          panel.widget->internalWinId() != ticket.native_id || !interactive(*panel.widget, panel.native) ||
+          !on_display(panel.window_handle, panel.native, ticket.display) ||
+          (panel.native.collectionBehavior & (recording_behavior_groups | cycle_behavior)) !=
+              (recording_behavior | NSWindowCollectionBehaviorParticipatesInCycle)) {
+        lose_cast(&control);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void retire(Control& control) {
+    if (!control.ticket.generation) return;
+    control.ticket = {};
+    disconnect(control.destroyed);
+    disconnect(control.surface_destroyed);
+    disconnect(control.screen_changed);
+    control.lost = {};
+    if (control.policy) {
+      [control.panel.native removeObserver:control.policy forKeyPath:@"collectionBehavior"];
+      [control.panel.native removeObserver:control.policy forKeyPath:@"contentView"];
+      control.policy = nil;
+    }
+    reset(control.panel);
   }
 
   static void update_border_level(Entry& entry) {
@@ -393,10 +620,10 @@ class MacQtRecordingWindows::Tracker final : public QObject {
 
   void mask(NSWindow* native, RecordingWindowRole role) {
     if (!native || std::ranges::find(masked_, native, &MaskedWindow::native) != masked_.end()) return;
-    // The toolbar already passes input through at zero alpha. Keep its
-    // native per-pixel policy intact when the same panel is shown again.
+    // A write of even NO disables per-pixel hit testing for the panel's
+    // lifetime, including the five-point gap between the audio controls.
     std::optional<BOOL> prior_mouse_override;
-    if (role != RecordingWindowRole::toolbar) {
+    if (role != RecordingWindowRole::toolbar && role != RecordingWindowRole::audio) {
       prior_mouse_override = native.ignoresMouseEvents;
       native.ignoresMouseEvents = YES;
     }
@@ -419,21 +646,41 @@ class MacQtRecordingWindows::Tracker final : public QObject {
     native.ignoresMouseEvents = YES;
   }
 
+  static void follow(Entry& entry, bool keyboard) {
+    auto* native = entry.native;
+    const bool cycle = keyboard && native.canBecomeKeyWindow && native.level != NSNormalWindowLevel;
+    entry.managed = recording_behavior_groups | (cycle ? cycle_behavior : 0);
+    entry.prior = native.collectionBehavior & entry.managed;
+    entry.prior_hides = native.hidesOnDeactivate;
+    native.hidesOnDeactivate = NO;
+    if (cycle) {
+      // System window cycling should enter the original Qt view. Declaring
+      // the responder does not request activation or take keyboard focus.
+      entry.prior_responder = native.initialFirstResponder;
+      native.initialFirstResponder = native.contentView;
+    }
+    const auto desired = (native.collectionBehavior & ~entry.managed) | recording_behavior |
+        (cycle ? NSWindowCollectionBehaviorParticipatesInCycle : 0);
+    if (native.collectionBehavior != desired) native.collectionBehavior = desired;
+  }
+
   void detach_native(Entry& entry) {
     if (entry.close_observer) {
       [NSNotificationCenter.defaultCenter removeObserver:entry.close_observer];
       entry.close_observer = nil;
     }
-    if (auto* old = entry.native; old && entry.changed_behavior) {
-      const auto restored = (old.collectionBehavior & ~recording_behavior_groups) | entry.prior;
+    if (auto* old = entry.native; old && entry.managed) {
+      if (entry.managed & cycle_behavior) old.initialFirstResponder = entry.prior_responder;
+      const auto restored = (old.collectionBehavior & ~entry.managed) | entry.prior;
       if (old.collectionBehavior != restored) old.collectionBehavior = restored;
+      if (old.hidesOnDeactivate != entry.prior_hides) old.hidesOnDeactivate = entry.prior_hides;
     }
     if (entry.native && entry.prior_border_level && entry.native.level != *entry.prior_border_level)
       entry.native.level = *entry.prior_border_level;
     entry.prior_border_level.reset();
     entry.native = nil;
     entry.number = 0;
-    entry.changed_behavior = false;
+    entry.managed = 0;
   }
 
   void reset(Entry& entry) {
@@ -453,6 +700,7 @@ class MacQtRecordingWindows::Tracker final : public QObject {
   }
 
   void check_identities() {
+    if (check_) check_controls();
     std::vector<MacRecordingWindowIdentity> identities;
     for (std::size_t i = 0; i < windows_.size(); ++i) {
       auto& entry = windows_[i];
@@ -485,13 +733,8 @@ class MacQtRecordingWindows::Tracker final : public QObject {
     if (native && !entry.native) {
       entry.native = native;
       if (role == RecordingWindowRole::border) entry.prior_border_level = native.level;
-      if (role != RecordingWindowRole::selection) {
-        native.hidesOnDeactivate = NO;
-        entry.prior = native.collectionBehavior & recording_behavior_groups;
-        entry.changed_behavior = true;
-        const auto desired = (native.collectionBehavior & ~recording_behavior_groups) | recording_behavior;
-        if (native.collectionBehavior != desired) native.collectionBehavior = desired;
-      }
+      if (role != RecordingWindowRole::selection)
+        follow(entry, role == RecordingWindowRole::audio);
       entry.close_observer = [NSNotificationCenter.defaultCenter
           addObserverForName:NSWindowWillCloseNotification object:native queue:nil
           usingBlock:^(NSNotification* notice) {
@@ -521,6 +764,18 @@ class MacQtRecordingWindows::Tracker final : public QObject {
 
   bool eventFilter(QObject* watched, QEvent* event) override {
     const auto type = event->type();
+    const bool destroying = type == QEvent::Destroy || (type == QEvent::PlatformSurface &&
+        static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() ==
+            QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+    if (check_ && (destroying || type == QEvent::WinIdChange || type == QEvent::Show || type == QEvent::Hide)) {
+      for (auto& control : controls_) {
+        if (control.panel.widget != watched && control.panel.window_handle != watched) continue;
+        QPointer<QObject> owner(watched);
+        if (destroying) lose_cast(&control);
+        else check_controls();
+        return !owner;
+      }
+    }
     if (type == QEvent::Move || type == QEvent::Resize) {
       auto& border = windows_[static_cast<std::size_t>(RecordingWindowRole::border)];
       if (border.widget == watched || border.window_handle == watched) update_border_level(border);
@@ -531,9 +786,6 @@ class MacQtRecordingWindows::Tracker final : public QObject {
     for (std::size_t i = 0; i < windows_.size(); ++i) {
       auto& entry = windows_[i];
       if (entry.widget != watched && entry.window_handle != watched) continue;
-      const bool destroying = type == QEvent::Destroy || (type == QEvent::PlatformSurface &&
-          static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() ==
-              QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
       entry.unavailable = destroying;
       if (destroying && attempt_) retain_during_attempt(entry.native);
       check_identities();
@@ -545,6 +797,8 @@ class MacQtRecordingWindows::Tracker final : public QObject {
   MacRecordingWindowExclusions& exclusions_;
   std::function<void(RecordingClock::time_point)> border_lost_;
   std::array<Entry, static_cast<std::size_t>(RecordingWindowRole::count)> windows_;
+  std::array<Control, 3> controls_;
+  std::shared_ptr<CastCheck> check_;
   std::vector<MaskedWindow> masked_;
   NSMutableArray<NSWindow*>* retired_windows_ = nil;
   std::optional<Attempt> attempt_;
@@ -574,6 +828,15 @@ std::optional<RecordingProtectionGeneration> MacQtRecordingWindows::prepare_atte
 
 void MacQtRecordingWindows::drain_attempt(SessionId id, RecordingProtectionGeneration generation) {
   tracker_->drain(id, generation);
+}
+
+bool MacQtRecordingWindows::register_cast_window(const CastWindowRegistration& ticket,
+                                                std::function<void()> lost) {
+  return tracker_->register_cast_window(ticket, std::move(lost));
+}
+
+void MacQtRecordingWindows::unregister_cast_window(const CastWindowRegistration& ticket) {
+  tracker_->unregister_cast_window(ticket);
 }
 
 bool MacQtRecordingWindows::reduced_motion() const {

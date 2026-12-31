@@ -4,6 +4,7 @@
 #include "core/result.hpp"
 #include "ports/export_ports.hpp"
 
+#include <optional>
 #include <string>
 
 namespace hdrshot {
@@ -20,6 +21,8 @@ class SettingsWorkflow {
       UiLanguage language, SettingsStorePort& settings_store);
   [[nodiscard]] static Result<SettingsUpdateReceipt, Error> change_detailed_logging(
       bool enabled, SettingsStorePort& settings_store);
+  [[nodiscard]] static Result<SettingsUpdateReceipt, Error> save_analyzer_preferences(
+      std::string preferences_json, SettingsSnapshot& applied, SettingsStorePort& settings_store);
   [[nodiscard]] static Result<SettingsUpdateReceipt, Error> change_pinned_screenshot_defaults(
       PinnedScreenshotDefaults defaults, SettingsStorePort& settings_store);
   [[nodiscard]] static Result<SettingsUpdateReceipt, Error> change_default_folder(
@@ -38,7 +41,8 @@ class SettingsWorkflow {
       double gain, SettingsStorePort& settings_store);
 
   [[nodiscard]] static Result<SettingsUpdateReceipt, Error> change_windows_capture_compatibility(
-      bool gain_enabled, bool bypass_sdr_white_enabled, double gain,
+      std::optional<bool> gain_enabled, std::optional<bool> bypass_sdr_white_enabled,
+      std::optional<double> gain,
       SettingsStorePort& settings_store);
 
   [[nodiscard]] static Result<SettingsUpdateReceipt, Error> change_hdr_pq_precision(

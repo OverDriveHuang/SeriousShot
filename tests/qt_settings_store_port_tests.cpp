@@ -7,6 +7,7 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
 #include <QProcess>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -15,6 +16,7 @@
 #include <windows.h>
 #endif
 
+#include <optional>
 #include <string>
 #include <limits>
 #include <vector>
@@ -92,6 +94,9 @@ void ui_language_rejects_invalid_and_combined_patches_without_mutating() {
   for (const auto assign : {
        +[](SettingsPatch& patch) { patch.detailed_logging = false; },
        +[](SettingsPatch& patch) { patch.recording_range = RecordingRange::sdr; },
+       +[](SettingsPatch& patch) { patch.cast_preference = CastPreference::quality; },
+       +[](SettingsPatch& patch) { patch.cast_frame_rate = CastFrameRate::fps_60; },
+       +[](SettingsPatch& patch) { patch.pq_diffuse_white = PqDiffuseWhite::nits_100; },
        +[](SettingsPatch& patch) { patch.analysis_defaults = AnalysisDefaults{}; },
        +[](SettingsPatch& patch) { patch.pinned_screenshot_defaults = PinnedScreenshotDefaults{}; },
        +[](SettingsPatch& patch) { patch.windows_capture_bypass_sdr_white_enabled = false; }}) {
@@ -446,6 +451,43 @@ void windows_compatibility_preserves_independent_options() {
   HDRSHOT_CHECK(reloaded.value().windows_scrgb_gain == 0.0);
 #endif
 }
+
+#ifdef Q_OS_WIN
+void sparse_windows_edits_preserve_newer_ini_settings() {
+  using namespace hdrshot;
+  QTemporaryDir directory;
+  HDRSHOT_CHECK(directory.isValid());
+  const auto path = directory.filePath("settings.ini");
+  QtSettingsStorePort first(path.toStdString(), "Control+Shift+2", "/Pictures");
+  auto expected = first.load().value();
+  // A second writer saved a gain more precise than the editor's 12 decimal places.
+  QtSettingsStorePort second(path.toStdString(), "Control+Shift+2", "/Pictures");
+  SettingsPatch newer;
+  newer.pq_diffuse_white = expected.pq_diffuse_white = PqDiffuseWhite::nits_100;
+  newer.windows_scrgb_gain = expected.windows_scrgb_gain = 1.274008123456789;
+  newer.windows_capture_bypass_sdr_white_enabled = expected.windows_capture_bypass_sdr_white_enabled = true;
+  HDRSHOT_CHECK(second.save(newer).value().revision == ++expected.revision);
+
+  const auto verify = [&](const auto& saved) {
+    ++expected.revision;
+    HDRSHOT_CHECK(saved && saved.value().settings_revision == expected.revision);
+    // Read the committed bytes under a fresh path, outside QSettings' shared cache.
+    const auto copy = directory.filePath(QString::number(expected.revision) + ".ini");
+    HDRSHOT_CHECK(QFile::copy(path, copy));
+    QtSettingsStorePort reopened(copy.toStdString(), "unused", "/unused");
+    HDRSHOT_CHECK(reopened.load().value() == expected);
+  };
+  expected.windows_capture_gain_enabled = true;
+  verify(SettingsWorkflow::change_windows_capture_compatibility(
+      true, std::nullopt, std::nullopt, first));
+  expected.windows_capture_bypass_sdr_white_enabled = false;
+  verify(SettingsWorkflow::change_windows_capture_compatibility(
+      std::nullopt, false, std::nullopt, second));
+  expected.windows_scrgb_gain = 0.0;
+  verify(SettingsWorkflow::change_windows_capture_compatibility(
+      std::nullopt, std::nullopt, 0.0, first));
+}
+#endif
 
 void malformed_windows_compatibility_fails_without_writing() {
 #ifdef Q_OS_WIN
@@ -1083,6 +1125,267 @@ void recording_settings_roundtrip_and_independent_recovery() {
   HDRSHOT_CHECK(!raw.contains("recording/panelHotkey") && !raw.contains("recording/toggleHotkey"));
 }
 
+void cast_preferences_are_independent_and_recover_per_field() {
+  using namespace hdrshot;
+  QTemporaryDir directory;
+  HDRSHOT_CHECK(directory.isValid());
+  const auto path = directory.filePath("settings.ini");
+  QtSettingsStorePort store(path.toStdString(), "Command+Shift+2", "/Pictures");
+  const auto initial = store.load().value();
+  HDRSHOT_CHECK(initial.cast_preference == CastPreference::smooth);
+  HDRSHOT_CHECK(initial.cast_frame_rate == CastFrameRate::fps_30);
+  SettingsPatch recording;
+  recording.recording_chroma = RecordingChromaPreference::prefer_444;
+  recording.recording_frame_rate = RecordingFrameRate::fps_120;
+  recording.recording_quality = RecordingQuality::high;
+  recording.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+  HDRSHOT_CHECK(store.save(recording).has_value());
+  QSettings raw(path, QSettings::IniFormat);
+  HDRSHOT_CHECK(raw.value("schemaVersion").toInt() == 5);
+  HDRSHOT_CHECK(!raw.contains("cast/preference") && !raw.contains("cast/frameRate"));
+  auto expected = store.load().value();
+  HDRSHOT_CHECK(expected.cast_preference == CastPreference::smooth);
+  HDRSHOT_CHECK(expected.cast_frame_rate == CastFrameRate::fps_30);
+  const auto verify = [&](const SettingsPatch& patch) {
+    const auto saved = store.save(patch);
+    ++expected.revision;
+    HDRSHOT_CHECK(saved && saved.value().revision == expected.revision);
+    QtSettingsStorePort reopened(path.toStdString(), "ignored", "ignored");
+    HDRSHOT_CHECK(reopened.load().value() == expected);
+    raw.sync();
+    HDRSHOT_CHECK(raw.value("cast/preference") ==
+        (expected.cast_preference == CastPreference::quality ? "quality" : "smooth"));
+    HDRSHOT_CHECK(raw.value("cast/frameRate").toInt() == static_cast<int>(expected.cast_frame_rate));
+  };
+  SettingsPatch mixed;
+  mixed.cast_preference = expected.cast_preference = CastPreference::quality;
+  mixed.cast_frame_rate = expected.cast_frame_rate = CastFrameRate::fps_60;
+  mixed.recording_range = expected.recording_range = RecordingRange::hdr;
+  verify(mixed);
+  for (const auto preference : {CastPreference::smooth, CastPreference::quality}) {
+    SettingsPatch priority;
+    priority.cast_preference = expected.cast_preference = preference;
+    verify(priority);
+    for (const auto fps : {CastFrameRate::fps_30, CastFrameRate::fps_60}) {
+      SettingsPatch limit;
+      limit.cast_frame_rate = expected.cast_frame_rate = fps;
+      verify(limit);
+    }
+  }
+  SettingsPatch movie;
+  movie.recording_quality = expected.recording_quality = RecordingQuality::low;
+  movie.recording_frame_rate = expected.recording_frame_rate = RecordingFrameRate::fps_30;
+  verify(movie);
+  SettingsPatch language;
+  language.ui_language = expected.ui_language = UiLanguage::english;
+  verify(language);
+  for (bool invalid_fps : {false, true}) {
+    SettingsPatch invalid;
+    invalid.recording_range = RecordingRange::sdr;
+    invalid.cast_frame_rate = invalid_fps ? static_cast<CastFrameRate>(120) : CastFrameRate::fps_30;
+    invalid.cast_preference = invalid_fps ? CastPreference::smooth : static_cast<CastPreference>(-1);
+    const auto before = ini_bytes(path);
+    const auto saved = store.save(invalid);
+    HDRSHOT_CHECK(!saved && saved.error().code == ErrorCode::invalid_input);
+    HDRSHOT_CHECK(ini_bytes(path) == before && store.load().value() == expected);
+  }
+  raw.setValue("cast/preference", "bad");
+  raw.sync();
+  expected.cast_preference = CastPreference::smooth;
+  HDRSHOT_CHECK(store.load().value() == expected);
+  raw.setValue("cast/preference", "quality");
+  expected.cast_preference = CastPreference::quality;
+  expected.cast_frame_rate = CastFrameRate::fps_30;
+  for (auto bad : {"120", "60.0", "60fps", "", "-1"}) {
+    raw.setValue("cast/frameRate", bad);
+    raw.sync();
+    HDRSHOT_CHECK(store.load().value() == expected);
+  }
+  mixed.recording_quality = expected.recording_quality = RecordingQuality::medium;
+  mixed.cast_frame_rate = expected.cast_frame_rate = CastFrameRate::fps_60;
+  verify(mixed);
+}
+
+void shared_reference_white_uses_only_the_original_screenshot_key() {
+  using namespace hdrshot;
+  constexpr auto low = PqDiffuseWhite::nits_100;
+  constexpr auto standard = PqDiffuseWhite::nits_203;
+  QTemporaryDir directory;
+  HDRSHOT_CHECK(directory.isValid());
+  for (unsigned schema = 1; schema <= 5; ++schema) {
+    const auto path = directory.filePath(QString::number(schema) + ".ini");
+    QtSettingsStorePort store(path.toStdString(), "Command+Shift+2", "/Pictures");
+    QSettings raw(path, QSettings::IniFormat);
+    raw.setValue("schemaVersion", schema);
+    raw.setValue("revision", 41);
+    raw.setValue("unrelatedKey", "original");
+    if (schema > 1) raw.setValue("pqDiffuseWhiteNits", schema == 3 ? 203 : 100);
+    raw.setValue("cast/hdrReferenceWhiteNits", schema == 1 ? 100 : 203);
+    raw.setValue("recording/hdrReferenceWhiteNits", "bad");
+    raw.setValue("windowsScRgbGain", 0.25);
+    raw.sync();
+    HDRSHOT_CHECK(raw.status() == QSettings::NoError);
+    const auto before = ini_bytes(path);
+    auto expected = store.load().value();
+    HDRSHOT_CHECK(expected.schema_version == 5 && expected.revision == 41);
+    HDRSHOT_CHECK(expected.pq_diffuse_white == (schema == 1 || schema == 3 ? standard : low));
+#ifdef Q_OS_WIN
+    HDRSHOT_CHECK(expected.windows_scrgb_gain == 0.25 && expected.windows_capture_gain_enabled);
+    HDRSHOT_CHECK(!expected.windows_capture_bypass_sdr_white_enabled);
+#endif
+    HDRSHOT_CHECK(ini_bytes(path) == before);
+    SettingsPatch video;
+    video.recording_range = expected.recording_range = RecordingRange::hdr;
+    video.cast_frame_rate = expected.cast_frame_rate = CastFrameRate::fps_60;
+    HDRSHOT_CHECK(store.save(video).value().revision == ++expected.revision);
+    raw.sync();
+    HDRSHOT_CHECK(raw.value("schemaVersion").toUInt() == schema);
+    HDRSHOT_CHECK(raw.contains("pqDiffuseWhiteNits") == (schema > 1));
+    HDRSHOT_CHECK(!raw.contains("windowsCaptureCompatibilityVersion"));
+    HDRSHOT_CHECK(store.load().value() == expected);
+
+    for (const auto white : {low, low, standard, standard}) {
+      const auto saved = SettingsWorkflow::change_pq_diffuse_white(white, store);
+      expected.pq_diffuse_white = white;
+      ++expected.revision;
+      HDRSHOT_CHECK(saved && saved.value().settings_revision == expected.revision);
+      QtSettingsStorePort reopened(path.toStdString(), "unused", "/unused");
+      HDRSHOT_CHECK(reopened.load().value() == expected);
+      raw.sync();
+      HDRSHOT_CHECK(raw.value("schemaVersion").toUInt() == 5);
+      HDRSHOT_CHECK(raw.value("pqDiffuseWhiteNits").toInt() == static_cast<int>(white));
+      HDRSHOT_CHECK(raw.value("cast/hdrReferenceWhiteNits").toInt() == (schema == 1 ? 100 : 203));
+      HDRSHOT_CHECK(raw.value("recording/hdrReferenceWhiteNits") == "bad");
+      HDRSHOT_CHECK(raw.value("unrelatedKey") == "original");
+      if (schema == 5) {
+        const QStringList args{"--verify-white", path, QString::number(static_cast<int>(white)),
+                               QString::number(expected.revision)};
+        HDRSHOT_CHECK(QProcess::execute(QCoreApplication::applicationFilePath(), args) == 0);
+      }
+    }
+  }
+}
+
+void shared_reference_white_rejects_corruption_and_invalid_patches_atomically() {
+  using namespace hdrshot;
+  QTemporaryDir directory;
+  HDRSHOT_CHECK(directory.isValid());
+  const auto path = directory.filePath("white.ini");
+  QtSettingsStorePort store(path.toStdString(), "Command+Shift+2", "/Pictures");
+  QSettings raw(path, QSettings::IniFormat);
+  raw.setValue("pqDiffuseWhiteNits", 100);
+  raw.setValue("recording/hdrReferenceWhiteNits", 203);
+  raw.setValue("cast/hdrReferenceWhiteNits", "bad");
+  raw.sync();
+  const auto expected = store.load().value();
+  HDRSHOT_CHECK(expected.pq_diffuse_white == PqDiffuseWhite::nits_100);
+  const auto before = ini_bytes(path);
+  SettingsPatch mixed;
+  mixed.cast_preference = CastPreference::quality;
+  mixed.recording_quality = RecordingQuality::high;
+  for (const int bad : {0, 101, 65535}) {
+    mixed.pq_diffuse_white = static_cast<PqDiffuseWhite>(bad);
+    const auto saved = store.save(mixed);
+    HDRSHOT_CHECK(!saved && saved.error().code == ErrorCode::invalid_input);
+    HDRSHOT_CHECK(saved.error().safe_context.at("field") == "pqDiffuseWhiteNits");
+    HDRSHOT_CHECK(ini_bytes(path) == before && store.load().value() == expected);
+  }
+  const auto fresh_path = directory.filePath("new/settings.ini");
+  QtSettingsStorePort fresh(fresh_path.toStdString(), "Command+Shift+2", "/Pictures");
+  mixed.pq_diffuse_white = static_cast<PqDiffuseWhite>(0);
+  const auto invalid = fresh.save(mixed);
+  HDRSHOT_CHECK(!invalid && invalid.error().code == ErrorCode::invalid_input);
+  HDRSHOT_CHECK(!QFileInfo::exists(directory.filePath("new")));
+  mixed.pq_diffuse_white = PqDiffuseWhite::nits_100;
+  HDRSHOT_CHECK(fresh.save(mixed).value().revision == 1);
+  const auto first = fresh.load().value();
+  HDRSHOT_CHECK(first.pq_diffuse_white == PqDiffuseWhite::nits_100);
+  HDRSHOT_CHECK(first.cast_preference == CastPreference::quality);
+  HDRSHOT_CHECK(first.recording_quality == RecordingQuality::high);
+  const QSettings created(fresh_path, QSettings::IniFormat);
+  HDRSHOT_CHECK(!created.contains("cast/hdrReferenceWhiteNits"));
+  HDRSHOT_CHECK(!created.contains("recording/hdrReferenceWhiteNits"));
+  mixed.pq_diffuse_white = PqDiffuseWhite::nits_203;
+  for (const auto bad : {"", "101", "100.0", "100nit", "-1", "65636", "4294967396"}) {
+    raw.setValue("pqDiffuseWhiteNits", bad);
+    raw.sync();
+    const auto corrupt = ini_bytes(path);
+    const auto read = store.load();
+    HDRSHOT_CHECK(!read && read.error().code == ErrorCode::settings_corrupt);
+    HDRSHOT_CHECK(read.error().safe_context.at("field") == "pqDiffuseWhiteNits");
+    const auto saved = store.save(mixed);
+    HDRSHOT_CHECK(!saved && saved.error().code == ErrorCode::settings_corrupt);
+    HDRSHOT_CHECK(ini_bytes(path) == corrupt);
+  }
+}
+
+void failed_cast_writes_do_not_leak_into_recording_or_later_saves() {
+  using namespace hdrshot;
+  SettingsPatch priority, limit, white, mixed;
+  priority.cast_preference = CastPreference::quality;
+  limit.cast_frame_rate = CastFrameRate::fps_60;
+  white.pq_diffuse_white = PqDiffuseWhite::nits_100;
+  mixed = white;
+  mixed.cast_preference = priority.cast_preference;
+  mixed.cast_frame_rate = limit.cast_frame_rate;
+  mixed.recording_range = RecordingRange::sdr;
+  mixed.recording_quality = RecordingQuality::low;
+  for (const auto& patch : {priority, limit, white, mixed}) {
+    for (bool existing : {false, true}) {
+      QTemporaryDir directory;
+      HDRSHOT_CHECK(directory.isValid());
+      const auto path = directory.filePath("settings.ini");
+      {
+        QSettings raw(path, QSettings::IniFormat);
+        raw.setValue("unrelatedKey", "original");
+        if (existing) {
+          raw.setValue("cast/preference", "old-value");
+          raw.setValue("cast/frameRate", 30);
+          raw.setValue("recording/range", "hdr");
+          raw.setValue("pqDiffuseWhiteNits", 203);
+          raw.setValue("cast/hdrReferenceWhiteNits", 203);
+          raw.setValue("recording/hdrReferenceWhiteNits", 203);
+          raw.setValue("revision", 41);
+        }
+        raw.sync();
+        HDRSHOT_CHECK(raw.status() == QSettings::NoError);
+      }
+      QtSettingsStorePort store(path.toStdString(), "Command+Shift+2", "/Pictures");
+      const auto before = store.load().value();
+      const auto bytes = ini_bytes(path);
+      {
+        const ScopedIniWriteBlock blocked(path, directory.path());
+        const auto failed = store.save(patch);
+        HDRSHOT_CHECK(!failed && failed.error().code == ErrorCode::permission_denied);
+        HDRSHOT_CHECK(failed.error().safe_context.at("qtStatus") == std::to_string(QSettings::AccessError));
+        HDRSHOT_CHECK(ini_bytes(path) == bytes);
+        const auto blocked_read = store.load();
+        HDRSHOT_CHECK(blocked_read ? blocked_read.value() == before
+                                   : blocked_read.error().code == ErrorCode::permission_denied);
+        const QSettings second(path, QSettings::IniFormat);
+        HDRSHOT_CHECK(second.contains("revision") == existing);
+        HDRSHOT_CHECK(second.contains("cast/preference") == existing);
+        HDRSHOT_CHECK(second.contains("cast/frameRate") == existing);
+        HDRSHOT_CHECK(second.contains("pqDiffuseWhiteNits") == existing);
+        HDRSHOT_CHECK(second.value("pqDiffuseWhiteNits", 203).toInt() == 203);
+        HDRSHOT_CHECK(second.contains("cast/hdrReferenceWhiteNits") == existing);
+        HDRSHOT_CHECK(second.contains("recording/hdrReferenceWhiteNits") == existing);
+        HDRSHOT_CHECK(!second.contains("recording/quality"));
+      }
+      const auto recovered = store.load();
+      HDRSHOT_CHECK(recovered && recovered.value() == before);
+      SettingsPatch movie;
+      movie.recording_frame_rate = RecordingFrameRate::fps_120;
+      const auto saved = store.save(movie);
+      HDRSHOT_CHECK(saved && saved.value().revision == before.revision + 1);
+      const QStringList args{"--verify-cast-rollback", path, existing ? "existing" : "absent"};
+      HDRSHOT_CHECK(QProcess::execute(QCoreApplication::applicationFilePath(), args) == 0);
+      HDRSHOT_CHECK(store.save(limit).value().revision == before.revision + 2);
+      HDRSHOT_CHECK(store.load().value().cast_frame_rate == CastFrameRate::fps_60);
+    }
+  }
+}
+
 void invalid_completion_action_fails_explicitly() {
   QTemporaryDir directory;
   HDRSHOT_CHECK(directory.isValid());
@@ -1110,6 +1413,27 @@ int main(int argc, char** argv) {
     return hdrshot::test::run({{"readings from a saved language and selection",
         [&] { verify_saved_readings(app, args[2], args[3] == "en"); }}});
   }
+  if (args.size() == 5 && args[1] == "--verify-white") {
+    hdrshot::QtSettingsStorePort store(args[2].toStdString(), "unused", "/unused");
+    const auto loaded = store.load();
+    return loaded && static_cast<int>(loaded.value().pq_diffuse_white) == args[3].toInt() &&
+        loaded.value().revision == args[4].toULongLong() ? 0 : 1;
+  }
+  if (args.size() == 4 && args[1] == "--verify-cast-rollback") {
+    const QSettings raw(args[2], QSettings::IniFormat);
+    const bool prior = args[3] == "existing";
+    return raw.value("revision").toInt() == (prior ? 42 : 1) &&
+        raw.value("pqDiffuseWhiteNits").toInt() == 203 &&
+        (prior ? raw.value("cast/preference") == "old-value" &&
+                     raw.value("cast/hdrReferenceWhiteNits").toInt() == 203 &&
+                     raw.value("recording/hdrReferenceWhiteNits").toInt() == 203 &&
+                     raw.value("cast/frameRate").toInt() == 30 && raw.value("recording/range") == "hdr"
+               : !raw.contains("cast/preference") && !raw.contains("cast/frameRate") &&
+                     !raw.contains("cast/hdrReferenceWhiteNits") && !raw.contains("recording/hdrReferenceWhiteNits") &&
+                     !raw.contains("recording/range")) &&
+        !raw.contains("recording/quality") && raw.value("recording/frameRate").toInt() == 120 &&
+        raw.value("unrelatedKey") == "original" ? 0 : 1;
+  }
   if (args.size() == 5 && args[1] == "--verify-range") {
     const QSettings raw(args[2], QSettings::IniFormat);
     const auto expected = args[3] == "<absent>" ? QString{} : args[3];
@@ -1129,6 +1453,10 @@ int main(int argc, char** argv) {
   using hdrshot::test::TestCase;
   return hdrshot::test::run(std::vector<TestCase>{
       {"recording settings roundtrip and independent recovery", recording_settings_roundtrip_and_independent_recovery},
+      {"cast preferences and frame rate are independent, including mixed patches", cast_preferences_are_independent_and_recover_per_field},
+      {"shared HDR white keeps the original screenshot setting", shared_reference_white_uses_only_the_original_screenshot_key},
+      {"invalid HDR white never commits a partial patch", shared_reference_white_rejects_corruption_and_invalid_patches_atomically},
+      {"failed cast writes cannot leak into a later recording change", failed_cast_writes_do_not_leak_into_recording_or_later_saves},
       {"failed recording range and revision do not leak into a gamut save", failed_recording_range_write_cannot_leak_into_gamut_save},
       {"language preference is optional and changed only by a language patch", ui_language_is_optional_and_only_changes_on_a_language_patch},
       {"invalid and mixed language patches leave every key intact", ui_language_rejects_invalid_and_combined_patches_without_mutating},
@@ -1148,6 +1476,9 @@ int main(int argc, char** argv) {
       {"Qt settings rejects invalid Windows gain", invalid_windows_gain_never_commits},
       {"Qt settings migrates legacy Windows gain", legacy_windows_gain_migrates_without_enabling_bypass},
       {"Qt settings keeps Windows compatibility options independent", windows_compatibility_preserves_independent_options},
+#ifdef Q_OS_WIN
+      {"Sparse Windows edits preserve newer INI settings", sparse_windows_edits_preserve_newer_ini_settings},
+#endif
       {"Qt settings rejects malformed Windows compatibility", malformed_windows_compatibility_fails_without_writing},
       {"Qt settings migrates schema one", schema_one_migrates_old_format_and_defaults_diffuse_white},
       {"Qt settings migrates schema two", schema_two_defaults_hdr_pq_precision},

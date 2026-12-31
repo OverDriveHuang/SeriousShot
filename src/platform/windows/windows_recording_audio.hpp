@@ -110,14 +110,20 @@ class AudioWriter {
   AudioWriter(const std::filesystem::path& video_path, std::span<const recording_media::Track>);
   AudioWriter(const std::filesystem::path& video_path, std::span<const recording_media::Track>,
               EncodingOptions);
+  // Dynamic Audio uses three in-memory slots but does not decide file tracks
+  // until the final protected video prefix and the active intervals are known.
+  AudioWriter(const std::filesystem::path& video_path, EncodingOptions);
   ~AudioWriter();
   void note_video_pts(recording_media::Time pts);
   // After an encoder interruption, discard admitted inputs with no packet.
   // Map the first missing timestamp back across pauses to cap both tracks.
   void retain_video_prefix(std::size_t samples, recording_media::Timeline& timeline);
+  void retain_audio_prefix(recording_media::FrameIndex frames, recording_media::Timeline& timeline);
   // One producer checks capacity before pulling audio. The in-flight batch
   // occupies both frame and batch capacity until all tracks have flushed.
   [[nodiscard]] std::size_t writable_frames() const;
+  // Advance only to the absolute cursor proved by Audio::advance_silent_through.
+  void advance_silence(recording_media::FrameIndex);
   void write(recording_media::Batch);
   [[nodiscard]] recording_media::FrameIndex accepted_frames() const;
   // Poll on the producer thread to detect a stalled write even without a wake.
@@ -128,6 +134,9 @@ class AudioWriter {
   [[nodiscard]] std::optional<std::string> finish(
       const std::filesystem::path& destination, recording_media::Time duration,
       recording_media::FrameIndex target_frames);
+  [[nodiscard]] std::optional<std::string> finish(
+      const std::filesystem::path& destination, recording_media::Time duration,
+      recording_media::FrameIndex target_frames, recording_media::Selection used);
   [[nodiscard]] recording_media::FrameIndex written_frames() const;
   // Like recoverable_frames(), describes only the most recent finish().
   [[nodiscard]] std::optional<RecordingDiagnostic> encoding_fault() const;
@@ -135,6 +144,8 @@ class AudioWriter {
   [[nodiscard]] recording_media::FrameIndex recoverable_frames() const;
 
  private:
+  std::optional<std::string> finish_impl(const std::filesystem::path&, recording_media::Time,
+                                        recording_media::FrameIndex, std::optional<recording_media::Selection>);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

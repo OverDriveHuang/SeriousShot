@@ -7,6 +7,19 @@
 
 namespace hdrshot {
 
+namespace recording_source_log {
+inline constexpr const char* stages[]{
+    "command", "permission", "default_input", "device_alive", "identity", "bind", "hardware_format",
+    "client_format", "listener", "callback", "initialize", "start", "health", "active", "first_packet",
+    "running", "stopped"};
+inline constexpr const char* apis[]{"", "AVCaptureDevice", "CoreAudio", "AudioUnit", "AudioUnitRender"};
+inline constexpr const char* reasons[]{"", "audio_source_unsupported", "audio_source_permission",
+    "audio_source_disconnected", "audio_source_unavailable", "audio_source_interrupted"};
+static_assert(std::size(stages) == static_cast<std::size_t>(RecordingSourceStage::stopped) + 1);
+static_assert(std::size(apis) == static_cast<std::size_t>(RecordingSourceApi::audio_render) + 1);
+static_assert(std::size(reasons) == static_cast<std::size_t>(RecordingSourceError::interrupted) + 1);
+}  // namespace recording_source_log
+
 // Owned by the GUI session. The recording worker never touches the sink.
 // Sequence numbers describe delivery order, observedNs the native event time.
 class RecordingDiagnostics {
@@ -75,6 +88,25 @@ class RecordingDiagnostics {
     write("start", "requested", start_);
   }
 
+  void source(OperationId operation, RecordingClock::time_point started, const RecordingSourceFact& fact) noexcept {
+    using namespace recording_source_log;
+    const auto phase = static_cast<std::size_t>(fact.detail.stage);
+    const auto api = static_cast<std::size_t>(fact.detail.api);
+    const auto error = static_cast<std::size_t>(fact.error);
+    if (!enabled_ || fact.at < since_ || fact.at < started || fact.at > RecordingClock::now() ||
+        (fact.attempt && (fact.attempt != attempt_ || fact.at < start_)) ||
+        phase >= std::size(stages) || api >= std::size(apis) || error >= std::size(reasons)) return;
+    const bool first = fact.detail.stage == RecordingSourceStage::first_packet;
+    if (!error && !first && fact.detail.stage != RecordingSourceStage::active) return;
+    const SourceObservation observation{operation, started, fact};
+    // A synchronous refusal never owned a native instance. It must not
+    // establish a recording's first media fault or imply attempted capture.
+    const bool fault = fact.attempt && fact.instance && error;
+    const auto outcome = error ? (fault ? "observed" : "failure") : (first ? "first_packet" : "active");
+    write(fault ? "fault" : "source", outcome,
+          fact.at, nullptr, nullptr, nullptr, {}, {}, &observation);
+  }
+
   void observe(const RecordingDiagnostic& fact) {
     using Kind = RecordingDiagnostic::Kind;
     if (fact.at < since_) return;
@@ -132,6 +164,43 @@ class RecordingDiagnostics {
   }
 
  private:
+  struct SourceObservation {
+    OperationId operation;
+    RecordingClock::time_point started;
+    const RecordingSourceFact& fact;
+  };
+
+  static void add_source(DiagnosticEvent& event, const SourceObservation& observation) {
+    using namespace recording_source_log;
+    const auto& [operation, started, fact] = observation;
+    const auto& detail = fact.detail;
+    auto& fields = event.safe_context;
+    fields["source"] = fact.source == RecordingAudioSource::system ? "system" : "microphone";
+    fields["scope"] = std::to_string(fact.scope);
+    fields["sourceOperation"] = std::to_string(operation.value);
+    fields["sourceGeneration"] = std::to_string(fact.generation);
+    if (fact.instance) fields["sourceInstance"] = std::to_string(fact.instance);
+    fields["sourceSeq"] = std::to_string(fact.sequence);
+    fields["sourceNs"] = std::to_string(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(fact.at - started).count());
+    fields["phase"] = stages[static_cast<std::size_t>(detail.stage)];
+    if (detail.api != RecordingSourceApi::none) fields["api"] = apis[static_cast<std::size_t>(detail.api)];
+    if (fact.error != RecordingSourceError::none) {
+      event.error_code = to_string(fact.error == RecordingSourceError::permission_denied
+          ? ErrorCode::permission_denied : ErrorCode::capture_failed);
+      fields["reason"] = reasons[static_cast<std::size_t>(fact.error)];
+    }
+    if (detail.os_status) {
+      fields["nativeDomain"] = "OSStatus";
+      fields["nativeCode"] = std::to_string(*detail.os_status);
+    }
+    if (detail.device_match) fields["deviceMatch"] = *detail.device_match ? "1" : "0";
+    if (detail.aggregate) fields["aggregate"] = *detail.aggregate ? "1" : "0";
+    if (detail.format_valid) fields["formatValid"] = *detail.format_valid ? "1" : "0";
+    if (detail.authorized) fields["authorized"] = *detail.authorized ? "1" : "0";
+    if (detail.exception) fields["exception"] = "1";
+  }
+
   static const char* trigger(RecordingStopReason reason) {
     switch (reason) {
       case RecordingStopReason::user: return "user";
@@ -170,31 +239,35 @@ class RecordingDiagnostics {
              const RecordingDiagnostic* fact = nullptr, const Error* error = nullptr,
              const RecordingStop* stop = nullptr,
              std::optional<std::chrono::nanoseconds> duration = {},
-             std::optional<RecordingClock::time_point> cutoff = {}) noexcept {
+             std::optional<RecordingClock::time_point> cutoff = {},
+             const SourceObservation* source = nullptr) noexcept {
     if (!enabled_) return;
+    const bool preview = source && !source->fact.attempt;
+    auto& dropped = preview ? probe_dropped_ : dropped_;
     try {
       if (!port_->detailed_logging()) return;
       DiagnosticEvent event{};
       event.detail_only = true;
-      event.session_id = attempt_;
-      event.operation_id = operation_;
+      event.session_id = preview ? SessionId{} : attempt_;
+      event.operation_id = preview ? source->operation : operation_;
       event.subsystem = "recording";
       event.stage = stage;
       event.outcome = outcome;
       auto& fields = event.safe_context;
-      fields["seq"] = std::to_string(++seq_);
-      fields["observedNs"] = relative(at);
-      if (start_ < since_) fields["incomplete"] = "1";
+      if (source) add_source(event, *source);
+      fields["seq"] = std::to_string(preview ? source->fact.sequence : ++seq_);
+      fields["observedNs"] = preview ? fields.at("sourceNs") : relative(at);
+      if ((preview ? source->started : start_) < since_) fields["incomplete"] = "1";
       // Interleaving the two ingress FIFOs can deliver the earliest fault
       // second. A tie keeps the lower sequence, the final result is authoritative.
-      if ((!first_fault_ || at < first_fault_at_) &&
+      if (!preview && (!first_fault_ || at < first_fault_at_) &&
           (event.stage == "fault" || event.stage == "cleanup" ||
            (fact && fact->kind == RecordingDiagnostic::Kind::fatal) || error)) {
         first_fault_at_ = at;
         first_fault_ = seq_;
       }
-      if (first_fault_) fields["firstFaultSeq"] = std::to_string(first_fault_);
-      if (dropped_) fields["dropped"] = std::to_string(dropped_);
+      if (!preview && first_fault_) fields["firstFaultSeq"] = std::to_string(first_fault_);
+      if (dropped) fields["dropped"] = std::to_string(dropped);
       if (fact) {
         if (fact->cutoff) fields["cutoffNs"] = relative(*fact->cutoff);
         if (fact->error_code) event.error_code = to_string(*fact->error_code);
@@ -203,6 +276,10 @@ class RecordingDiagnostics {
         if (!fact->reason.empty()) fields["reason"] = fact->reason;
         if (!fact->phase.empty()) fields["phase"] = fact->phase;
         if (!fact->api.empty()) fields["api"] = fact->api;
+        if (fact->reason == "audio_render" && fact->source == RecordingAudioSource::microphone) {
+          fields["api"] = "AudioUnitRender";
+          if (fact->native_code) fields["nativeDomain"] = "OSStatus";
+        }
         event.error_origin = fact->origin;
         const auto add = [&](const char* key, auto value) {
           if (value) fields[key] = std::to_string(*value);
@@ -216,6 +293,7 @@ class RecordingDiagnostics {
         add("count", fact->count);
         add("hresult", fact->hresult);
         add("generation", fact->generation);
+        add("sourceGeneration", fact->source_generation);
         add("flags", fact->flags);
         add("prevPosition", fact->prev_position);
         add("position", fact->position);
@@ -239,9 +317,9 @@ class RecordingDiagnostics {
         if (stop->confirmed_pause) fields["pauseNs"] = relative(stop->confirmed_pause->at);
       }
       if (duration) fields["durationNs"] = std::to_string(duration->count());
-      if (!port_->record(event)) ++dropped_;
+      if (!port_->record(event)) ++dropped;
     } catch (...) {
-      ++dropped_;  // I/O failures must not change the recording outcome.
+      ++dropped;  // I/O failures must not change the recording outcome.
     }
   }
 

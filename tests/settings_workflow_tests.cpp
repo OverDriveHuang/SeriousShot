@@ -34,9 +34,11 @@ class RecordingSettingsStore final : public SettingsStorePort {
  public:
   SettingsSnapshot snapshot{1, 4, "Ctrl+Shift+S", "/Pictures"};
   std::optional<ErrorCode> save_error;
+  int load_calls{};
   std::vector<SettingsPatch> patches;
 
   Result<SettingsSnapshot, Error> load() override {
+    ++load_calls;
     return Result<SettingsSnapshot, Error>::success(snapshot);
   }
 
@@ -46,6 +48,8 @@ class RecordingSettingsStore final : public SettingsStorePort {
       return Result<SettingsReceipt, Error>::failure(test_error(
           *save_error, "RecordingSettingsStore", Retryability::after_user_action));
     }
+    if (patch.analyzer_preferences_json)
+      snapshot.analyzer_preferences_json = *patch.analyzer_preferences_json;
     if (patch.pinned_screenshot_defaults)
       snapshot.pinned_screenshot_defaults = *patch.pinned_screenshot_defaults;
     if (patch.global_capture_hotkey.has_value()) {
@@ -129,6 +133,49 @@ void default_folder_persists_only_folder() {
   HDRSHOT_CHECK(settings.snapshot.global_capture_hotkey == "Ctrl+Shift+S");
   HDRSHOT_CHECK(settings.patches.size() == 1);
   HDRSHOT_CHECK(!settings.patches.front().global_capture_hotkey.has_value());
+}
+
+void analyzer_preferences_leave_pending_capture_settings_unapplied() {
+  RecordingSettingsStore settings;
+  settings.snapshot.analyzer_preferences_json = R"({"grid":false})";
+  auto applied = settings.snapshot;
+  const auto before = applied;
+  // The settings window saved new capture settings but could not reload them.
+  ++settings.snapshot.revision;
+  settings.snapshot.pq_diffuse_white = PqDiffuseWhite::nits_100;
+  settings.snapshot.windows_scrgb_gain = 0.5;
+  settings.snapshot.windows_capture_gain_enabled = true;
+  settings.snapshot.windows_capture_bypass_sdr_white_enabled = true;
+  const auto pending = settings.snapshot;
+
+  const std::string preferences = R"({"grid":true})";
+  settings.save_error = ErrorCode::permission_denied;
+  const auto failed = SettingsWorkflow::save_analyzer_preferences(preferences, applied, settings);
+  HDRSHOT_CHECK(!failed);
+  HDRSHOT_CHECK(failed.error() == test_error(
+      ErrorCode::permission_denied, "RecordingSettingsStore", Retryability::after_user_action));
+  HDRSHOT_CHECK(settings.patches.size() == 1U && settings.load_calls == 0);
+  HDRSHOT_CHECK(applied == before && settings.snapshot == pending);
+
+  settings.save_error.reset();
+  const auto saved = SettingsWorkflow::save_analyzer_preferences(preferences, applied, settings);
+  HDRSHOT_CHECK(saved.has_value());
+  HDRSHOT_CHECK(settings.patches.size() == 2U && settings.load_calls == 0);
+  for (const auto& patch : settings.patches) {
+    HDRSHOT_CHECK(patch.analyzer_preferences_json == preferences);
+    HDRSHOT_CHECK(!patch.pq_diffuse_white && !patch.windows_scrgb_gain);
+    HDRSHOT_CHECK(!patch.windows_capture_gain_enabled);
+    HDRSHOT_CHECK(!patch.windows_capture_bypass_sdr_white_enabled);
+  }
+  auto expected_stored = pending;
+  expected_stored.analyzer_preferences_json = preferences;
+  ++expected_stored.revision;
+  HDRSHOT_CHECK(settings.snapshot == expected_stored);
+  HDRSHOT_CHECK(saved.value().settings_revision == expected_stored.revision);
+  auto expected_applied = before;
+  expected_applied.analyzer_preferences_json = preferences;
+  expected_applied.revision = expected_stored.revision;
+  HDRSHOT_CHECK(applied == expected_applied);
 }
 
 void hotkey_success_updates_system_then_settings() {
@@ -237,8 +284,43 @@ void windows_capture_compatibility_saves_one_complete_patch() {
   HDRSHOT_CHECK(!patch.pq_diffuse_white);
 }
 
+void windows_capture_compatibility_only_patches_edited_fields() {
+  RecordingSettingsStore settings;
+  constexpr double precise_gain = 1.274008123456789;
+  settings.snapshot.windows_scrgb_gain = precise_gain;
+  settings.snapshot.pq_diffuse_white = PqDiffuseWhite::nits_100;
+  const auto save = [&](std::optional<bool> enabled, std::optional<bool> bypass,
+                        std::optional<double> gain) {
+    const auto count = settings.patches.size();
+    const auto revision = settings.snapshot.revision;
+    const auto saved = SettingsWorkflow::change_windows_capture_compatibility(
+        enabled, bypass, gain, settings);
+    HDRSHOT_CHECK(saved && saved.value().settings_revision == revision + 1);
+    HDRSHOT_CHECK(settings.patches.size() == count + 1 && settings.load_calls == 0);
+    const auto& patch = settings.patches.back();
+    HDRSHOT_CHECK(patch.windows_capture_gain_enabled == enabled);
+    HDRSHOT_CHECK(patch.windows_capture_bypass_sdr_white_enabled == bypass);
+    HDRSHOT_CHECK(patch.windows_scrgb_gain == gain);
+    HDRSHOT_CHECK(!patch.pq_diffuse_white);
+  };
+  save(true, true, std::nullopt);
+  save(false, std::nullopt, std::nullopt);
+  HDRSHOT_CHECK(!settings.snapshot.windows_capture_gain_enabled);
+  HDRSHOT_CHECK(settings.snapshot.windows_capture_bypass_sdr_white_enabled);
+  save(std::nullopt, false, std::nullopt);
+  HDRSHOT_CHECK(!settings.snapshot.windows_capture_bypass_sdr_white_enabled);
+  save(false, false, std::nullopt);
+  HDRSHOT_CHECK(settings.snapshot.windows_scrgb_gain == precise_gain);
+  save(std::nullopt, std::nullopt, 0.0);
+  HDRSHOT_CHECK(settings.snapshot.windows_scrgb_gain == 0.0);
+}
+
 void windows_capture_compatibility_rejects_bad_gain_and_propagates_save_error() {
   RecordingSettingsStore settings;
+  const auto empty = SettingsWorkflow::change_windows_capture_compatibility(
+      std::nullopt, std::nullopt, std::nullopt, settings);
+  HDRSHOT_CHECK(!empty && empty.error().code == ErrorCode::invalid_input);
+  HDRSHOT_CHECK(settings.patches.empty() && settings.load_calls == 0);
   for (const double bad : {-0.01, 3.01, std::numeric_limits<double>::infinity(),
       std::numeric_limits<double>::quiet_NaN()}) {
     const auto result = SettingsWorkflow::change_windows_capture_compatibility(
@@ -368,6 +450,8 @@ int main() {
   return hdrshot::test::run(std::vector<TestCase>{
       {"pinned defaults validate every size and propagate persistence failure", pinned_defaults_validate_discrete_sizes_and_propagate_save_errors},
       {"default folder persists only folder", default_folder_persists_only_folder},
+      {"analyzer preferences do not apply pending capture settings",
+       analyzer_preferences_leave_pending_capture_settings_unapplied},
       {"hotkey success updates both", hotkey_success_updates_system_then_settings},
       {"hotkey conflict does not persist", hotkey_conflict_does_not_write_settings},
       {"settings failure rolls back hotkey", settings_failure_rolls_hotkey_back},
@@ -376,6 +460,7 @@ int main() {
       {"diffuse white persists independently", diffuse_white_persists_independently},
       {"Windows gain validation and independent persistence", windows_gain_is_bounded_and_independent},
       {"Windows compatibility saves one complete patch", windows_capture_compatibility_saves_one_complete_patch},
+      {"Windows compatibility only patches edited fields", windows_capture_compatibility_only_patches_edited_fields},
       {"Windows compatibility validates and reports save failure", windows_capture_compatibility_rejects_bad_gain_and_propagates_save_error},
       {"HDR PQ precision persists independently", hdr_pq_precision_persists_independently},
       {"invalid HDR PQ precision is rejected", invalid_hdr_pq_precision_is_rejected},

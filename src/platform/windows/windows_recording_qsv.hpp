@@ -12,6 +12,9 @@
 
 namespace hdrshot::qsv {
 
+// oneVPL uses whole decimal kbit/s. Never negotiate a different cast budget.
+unsigned cast_kbps(unsigned bps);
+
 constexpr unsigned surface_extent(unsigned visible) { return (visible + 15u) & ~15u; }
 
 enum class Backend { unsupported, nvidia, amd, intel };
@@ -28,6 +31,8 @@ struct Format {
   unsigned width, height, fps;
   bool hdr, p3;
   int quality;
+  unsigned target_kbps{}, peak_kbps{};  // Zero for recording (CQP).
+  bool manual_gop{};
   int primaries() const { return hdr ? 9 : p3 ? 12 : 1; }
   int transfer() const { return hdr ? 16 : 13; }
   int matrix() const { return hdr ? 9 : 1; }
@@ -48,6 +53,7 @@ struct Parameters {
 struct Sink {
   std::function<void()> accepted;
   std::function<void(void*, std::size_t, std::int64_t, bool)> stage;
+  bool force_idr{};
 };
 
 // One operation in flight. The encoder may accept input with no output yet.
@@ -93,6 +99,7 @@ class Encoder {
   Encoder(ID3D11Device* device, Format format);
   ~Encoder();
   void send(ID3D11Texture2D* texture, std::int64_t pts, const Sink& sink);
+  void change(unsigned target_kbps, unsigned peak_kbps, const Sink& sink);
   void finish(const Sink& sink);
 
  private:

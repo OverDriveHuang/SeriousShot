@@ -56,7 +56,9 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>在局域网内分享选区或观看你加入的投屏。</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>录屏时，SeriousShot 使用你选中的麦克风录音。</string>
+  <string>录屏或分享选区时，SeriousShot 使用你选中的麦克风录音。</string>
 </dict>
 </plist>

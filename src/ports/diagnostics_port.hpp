@@ -4,7 +4,9 @@
 #include "core/ids.hpp"
 #include "core/result.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <map>
 #include <string>
 #include <optional>
@@ -29,11 +31,20 @@ struct DiagnosticEvent {
 
 struct DiagnosticReceipt {
   std::uint64_t sequence{};
+  // Only while a background cast write has exclusive use of the file. A
+  // queued receipt confirms acceptance, not a successful device flush.
+  bool queued{};
 };
 
 class DiagnosticsPort {
  public:
   virtual ~DiagnosticsPort() = default;
+  // Optional, read-only switch for high-frequency observers. Odd revisions
+  // collect detail. A change fences async records, even across a quick off/on.
+  using DetailRevision = std::atomic<std::uint64_t>;
+  [[nodiscard]] virtual std::shared_ptr<const DetailRevision> detail_revision() const noexcept {
+    return {};
+  }
   virtual void set_detailed_logging(bool) {}
   [[nodiscard]] virtual bool detailed_logging() const { return false; }
   [[nodiscard]] virtual Result<DiagnosticReceipt, Error> record(

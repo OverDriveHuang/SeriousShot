@@ -1,18 +1,45 @@
 # SeriousShot
 
-Last updated: 2026-12-27 16:25:08 CST
+最后更新：2026-12-31 17:42:47 CST
 
 [简体中文](README.md) · English
 
-SeriousShot captures, annotates, and records the screen on macOS and Windows. It preserves HDR highlights and converts SDR screenshots to Display P3 with an embedded ICC profile.
+Use SeriousShot on macOS and Windows to capture, annotate, record, and share part of your screen over a local network. It preserves HDR highlights and converts SDR screenshots to Display P3 with an embedded ICC profile.
 
-[Download SeriousShot 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9) · Windows x64 ZIP and macOS arm64 DMG
+[Download SeriousShot 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0) · Windows x64 ZIP and macOS arm64 DMG
 
 - **[Capture magnifier](#capture-magnifier)** — Zoom in as you select an area. Check pixel coordinates, linear P3 values, and readings in nits.
 - **[Capture and annotate](#capture-and-annotate)** — Draw, write, or add shapes before you copy, save, or pin a screenshot.
 - **[Analyzer](#analyzer)** — Move samples, compare colors, and inspect the waveform, histogram, and vectorscope.
 - **[Screen recording](#screen-recording)** — Record HDR or SDR video with separate tracks for the mix, system audio, and microphone.
 - **[PNG and Ultra HDR JPEG](#sdr-and-hdr-output)** — Choose PNG for high precision or a gain-map JPEG with an SDR base image for ordinary viewers.
+- **[LAN casting](#lan-casting)** — Share an HDR or SDR region with one or more viewers you approve.
+
+## LAN casting
+
+Install SeriousShot 0.3.0 on both computers and connect them to the same local network. Macs and Windows PCs can both host and watch a session.
+
+Open **Settings → Cast → Sharing** to choose a priority and a frame rate limit. The defaults are **Prioritize motion** and **Up to 30 fps**. You can also choose **Prioritize quality** or **Up to 60 fps**. Both priorities use 4:2:0. The quality, chroma and frame rate settings under Recording apply only to recordings.
+
+<img src="docs/images/settings-cast-en-20261231-173908.png" alt="Cast settings, with the invitation and name above the priority, frame rate limit and estimated video bitrates" width="860">
+
+| Priority | 1080p reference video bitrate | 4K reference video bitrate | When bandwidth is limited |
+| --- | ---: | ---: | --- |
+| Prioritize motion | 4 Mbps | 8 Mbps | Increase compression first to keep motion smooth |
+| Prioritize quality | 8 Mbps | 16 Mbps | Lower the frame rate first to keep text and lines sharp |
+
+Still images usually use less bandwidth. The 60 fps option uses the same bandwidth budget. The host encodes the video once and sends a copy to each approved viewer, along with a single audio mix when sound is on. SeriousShot adjusts to the available upload capacity and viewer feedback. If bandwidth runs low, new requests may have to wait. They still need your approval when capacity returns. Existing connections can pause audio and video and resume automatically.
+
+1. Open the [recording panel](#screen-recording), select an area, choose HDR or SDR and click **Start sharing**. System audio and the microphone start off. You can toggle each source before or during sharing. Click **Copy invitation** and send the invitation to the intended viewer through a private channel. It contains the host IP and a session key.
+2. On the same local network, open **Settings → Cast**, paste the invitation, check your name and click **Connect**. The host sees your name and IP. Wait for the host to approve this connection.
+3. The viewer list opens when someone requests access and closes shortly after you handle the last request. Click the viewer count to reopen the list or remove someone. Viewers can mute playback. Their choice persists when the host turns audio back on.
+4. Use **Rejoin** to request access again while the same session is active. The app keeps the last successful invitation in memory. Each new connection needs approval.
+
+Use the mouse wheel or pinch to zoom. Drag a zoomed image to pan. The toolbar lets you switch between Fit and 1:1. The controls on the right collapse the viewer, toggle full screen, and close the window.
+
+System audio includes sounds from apps outside the shared region. Turning on the microphone selects the system default input. Once approved, new viewers may first see the most recent frame from that same region. Their audio starts after approval.
+
+Sharing does not save a video. Stop it from the orange toolbar. A session without viewers ends after ten minutes. Allow local network access only on a network you trust.
 
 ## Capture and format choices
 
@@ -28,7 +55,7 @@ Press the capture shortcut (`Ctrl+Shift+2` on Windows or `Command+Shift+2` on ma
 
 Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colors. Move or resize annotations, change their color or thickness, and undo or redo edits. To rotate a rectangle or ellipse, select it and drag just outside its bounding box.
 
-<img src="docs/images/annotation-toolbar-20261223-195931.png" alt="Brush selected with a seven-color palette and stroke width above the annotation, undo, redo, analysis, save, copy and pin controls" width="700">
+<img src="docs/images/annotation-toolbar-20261231-173835.png" alt="Brush selected with a seven-color palette and stroke width above the annotation, undo, redo, analysis, save, copy and pin controls" width="700">
 
 Click the green chart icon to **Analyze** or the pushpin to **Pin screenshot**. You can also save, choose Save As, or copy. By default, pressing `Enter` or double-clicking the selection copies it to the clipboard.
 
@@ -46,7 +73,7 @@ After saving an image or video, hover over the notification to keep it visible. 
 
 The magnifier follows your pointer before you select a region and while you drag or adjust the selection. Its crosshair marks one pixel in the frozen capture. The top left shows physical pixel coordinates on the current display. The top right shows the zoom level. The magnifier hides when you finish selecting and start annotating.
 
-<img src="docs/images/magnifier-en-20261223-195946.png" alt="The 8× magnifier over the SeriousShot icon, with the crosshair on pixel (32, 32) and linear P3 and YRGB readings below" width="260">
+<img src="docs/images/magnifier-en-20261231-174018.png" alt="The 8× magnifier over the SeriousShot icon, with the crosshair on pixel (32, 32) and linear P3 and YRGB readings below" width="260">
 
 The magnifier is on by default at **8×**. **Linear P3 · EDR** shows the source RGB values. **Linear YRGB / nit · P3** uses the analysis reference white. At the default 203 nit reference white, the green channel shown above reads 0.0720, or about 14.62 nits. These values describe the image signal. Measuring the light emitted by your screen requires a meter.
 
@@ -56,18 +83,20 @@ In **Settings → Analysis → Capture magnifier**, choose 4×, 8×, 12×, or 16
 
 1. **Select an area.** Press the recording shortcut (`Ctrl+Shift+9` on Windows or `Command+Shift+9` on macOS by default), or choose **Open recording panel** from the SeriousShot icon in the Windows system tray or macOS menu bar. Drag to select an area, or hover over a window and click when the red outline snaps to it. The recording area stays fixed on screen once recording starts.
 2. **Choose a mode.** Select **HDR · BT.2020-PQ** or **SDR (clipped)** on the toolbar. HDR is the initial default when both modes are available. SeriousShot remembers the last mode you explicitly selected. When the selected display is in SDR mode, HDR is grayed out and marked with a prohibition symbol. An automatic switch to SDR preserves your preference.
-3. **Choose audio sources.** The panel opens with **No Audio** selected. Choose **System Audio**, **Microphone**, or both. While SeriousShot checks the inputs, the toolbar keeps the current settings visible and **Start recording** is temporarily disabled. Allow microphone access if prompted.
+3. **Choose audio sources.** System audio and the microphone start off. Use the speaker and microphone buttons before recording, during recording, or while paused. A slash means the source is off. Five segments show the level of each active source. Audio from preview and pauses stays out of the file.
 4. **Start and stop.** Click **Start recording** or press the recording shortcut again. While the toolbar says **Waiting**, click **×** or press `Esc` to cancel. You can pause and resume during recording. Click **Stop and save** or press the shortcut again to finish. SeriousShot saves a hardware-encoded H.265 MP4 in the `Recordings` subfolder of your default save folder.
 
 In **Settings → Recording**, check the full save path, change the shortcut, or adjust quality and chroma preferences. The default is 4:2:0. If you choose **Prefer 4:4:4** and it is unavailable for a recording, SeriousShot lets you know and tries 4:2:0. The SDR gamut defaults to BT.709 (BT.709-sRGB). You can choose Display P3 (P3-sRGB) instead. Your choice persists across restarts. Set the frame rate limit to 30, 60, or 120 fps. Actual frame rate depends on how often the screen changes and how fast the hardware can process it.
 
-<img src="docs/images/settings-recording-en-20261223-195946.png" alt="Recording settings on macOS with shortcut, chroma, frame rate, quality, gamut and recording folder" width="860">
+<img src="docs/images/settings-recording-en-20261231-173908.png" alt="Recording settings on macOS with shortcut, chroma, frame rate, quality, gamut and recording folder" width="860">
 
 ### Audio tracks and meters
 
 Selecting both sources saves three tracks named `Mix`, `System`, and `Microphone`. The file marks `Mix` as the default. Some Windows players select `System` first. Switch to `Mix` to hear both sources.
 
-If an audio source drops out during recording, its meter turns red. Silence fills the gap until the original input returns. The other source continues on its own track and in the mix. Video keeps recording even if both sources drop out. Ordinary silence does not turn the meter red. On macOS, changing microphones or revoking access during a recording will not switch the recording to another microphone.
+The tracks reflect the sources you actually turned on while recording. With both sources off throughout, the file contains only video. Using one source adds its track. Using both adds all three tracks, even if the sources were on at different times. A track is silent before you turn it on and whenever it is off or unavailable. An active but quiet source still counts. Previewing a source, using it only during a pause or waiting for permission adds no track.
+
+If one source fails, the video and the other source keep recording. Check the message on the affected button and click to retry when ready. If the microphone disconnects, the app will not switch devices automatically. Choose the default input in system settings, then turn the microphone back on.
 
 ### Windows recording requirements and limitations
 
@@ -104,7 +133,7 @@ SeriousShot uses highlight brightness and coverage to tone map the SDR base. A f
 
 Choose **Analyze** on the capture toolbar or **Open in Analyzer** in a pinned window. The upper left shows the source and readings, with pinned swatches below. Toggle the three scopes on the right independently. Drag the dividers to resize panels, or zoom and pan within a scope.
 
-![Analyzer showing a rectangular mask, hover and mask readings, two paired swatches, a waveform, an RGB histogram and a Lab vectorscope](docs/images/analyzer-en-20261223-195946.png)
+![Analyzer showing a rectangular mask, hover and mask readings, two paired swatches, a waveform, an RGB histogram and a Lab vectorscope](docs/images/analyzer-en-20261231-173908.png)
 
 ### Sample and compare colors
 
@@ -127,44 +156,44 @@ Use the arrows beside the save and copy buttons at the top right to choose **Ori
 
 ## Settings
 
-The examples below show macOS. The bottom of Settings also has **Check for Updates**, **Verbose logs (debug)**, and **Open Log Folder**.
+These screenshots show Settings on macOS. [Recording](#screen-recording) and [Cast](#lan-casting) have separate tabs. At the bottom you can check for updates, enable verbose logging, or open the log folder.
 
-In **General**, choose whether to launch at login and where to save files. The [Recording](#screen-recording) tab has separate video settings.
+In **General → Capture and output**, set **PQ HDR reference white** to 100 or 203 nits. The default is 203 nits. This setting applies to HDR PNGs, HDR recordings, and HDR casts. The Analyzer and capture magnifier use a separate analysis reference white. In General, you can also choose whether to launch at login and where to save files.
 
-<img src="docs/images/settings-general-en-20261223-195946.png" alt="General settings with the language switch, launch at login, and save folder" width="860">
+<img src="docs/images/settings-general-en-20261231-173908.png" alt="General settings with PQ HDR reference white, launch at login, and save folder" width="860">
 
 The interface supports Simplified Chinese and English. Until you choose a language, SeriousShot uses Simplified Chinese for Chinese system languages and English for all other languages. Choose **中** or **EN** at the top right of Settings to save your preference. Click the restart message beside the buttons and confirm to restart the app and apply the language.
 
 **Launch at login** is off by default. When enabled, SeriousShot starts in the Windows notification area or macOS menu bar with both shortcuts ready. Opening the app manually shows Settings. Quitting preserves the next-login preference. If Windows has disabled the startup entry, turn SeriousShot on in Windows **Settings → Apps → Startup**. The checkbox refreshes when you return to the app.
 
-In **Screenshot**, set the capture shortcut, actions for Enter and double-click, and the output format. PNG offers HDR precision and reference white settings. JPEG has its own quality setting. Windows also offers capture brightness compatibility for Windows 10. These settings take effect immediately.
+In **Screenshot**, choose a capture shortcut, the actions for Enter and double-click, and the output format. Set HDR precision for PNG or image quality for JPEG. Changes take effect immediately.
 
-<img src="docs/images/settings-screenshot-en-20261220-025324.png" alt="Screenshot shortcut, completion actions, output format, and HDR PNG settings" width="860">
+<img src="docs/images/settings-screenshot-en-20261231-173908.png" alt="Screenshot shortcut, completion actions, output format, and HDR PNG settings" width="860">
 
 In **Analysis**, set the capture magnifier, default readings, HDR and SDR working spaces, reference white, Blur, and the sample area and readings for the Analyzer eyedropper. The magnifier and the Analyzer eyedropper have separate default readings.
 
-<img src="docs/images/settings-analysis-en-20261220-025324.png" alt="Analysis settings for the capture magnifier, working spaces, reference white, and Analyzer eyedropper" width="860">
+<img src="docs/images/settings-analysis-en-20261231-173908.png" alt="Analysis settings for the capture magnifier, working spaces, reference white, and Analyzer eyedropper" width="860">
 
 In **Pinned**, set whether new windows stay on top and their initial short edge. Choose 450 to 800 DIP, with 500 DIP as the default. DIP are logical pixels that follow display scaling. You can still adjust each window after opening it.
 
-<img src="docs/images/settings-pinned-en-20261223-195946.png" alt="Pinned settings with always-on-top and default short edge" width="860">
+<img src="docs/images/settings-pinned-en-20261231-173908.png" alt="Pinned settings with always-on-top and default short edge" width="860">
 
 ## Getting started
 
 ### Windows
 
-Download the [Windows x64 ZIP for 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
+Download the [Windows x64 ZIP for 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
 
 ### macOS
 
-Download the [macOS arm64 DMG for 0.2.9](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.2.9). It requires an Apple silicon Mac running macOS 15.5 or later.
+Download the [macOS arm64 DMG for 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0). It requires an Apple silicon Mac running macOS 15.5 or later.
 
 1. Open the DMG and drag **SeriousShot.app** into **Applications**.
 2. Launch SeriousShot from Applications and set the capture shortcut and output format.
 3. Press the capture shortcut. When prompted, allow SeriousShot in **System Settings → Privacy & Security → Screen & System Audio Recording**. Some macOS versions call this **Screen Recording**. Follow any system prompt to quit and reopen the app.
 4. Press the shortcut again, select an area, and add any annotations. Copy or save the result, or open the Analyzer.
 
-**Updating from 0.2.8 or earlier?** Replace the app manually once to install 0.2.9. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
+**Updating from 0.2.8 or earlier?** Replace the app manually once to install 0.3.0. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
 
 Starting with 0.2.9, SeriousShot downloads and verifies the full installer in the background. Choose **Install and Restart** to let Sparkle update the app in place and reopen it. Choose **Later** or close the prompt to keep this version, even when you quit. Finish any recording or other active work first. macOS may ask for permission. If installation fails, check for updates again or download the full DMG from the releases page.
 
@@ -222,7 +251,7 @@ The maintainer observed the following capture results on specific devices.
 
 HDR previews require a compatible display and system configuration. On Windows, color handling differs across Legacy SDR, Auto Color Management (ACM), and HDR. Legacy SDR uses the display's ICC profile for pixel conversion. Unrecognized display modes use the Legacy path. Systems without borderless capture use the bordered capture API.
 
-Some Windows 10 systems can produce captures that are too bright, dark, or washed out. On affected Windows 10 21H2 systems, capture values were approximately twice the expected linear values. If this happens, enable **Win 10 brightness fix** in **Settings → Screenshot**. It is off by default. You can adjust scRGB gain (0–3, default 0.5) and choose whether to skip SDRWhiteLevel normalization for HDR capture independently. The tested Windows 11 systems did not need this setting.
+Some Windows 10 systems can produce captures that are too bright, dark, or washed out. On affected Windows 10 21H2 systems, capture values were approximately twice the expected linear values. If this happens, enable **Win 10 brightness fix** in **Settings → General → Capture and output**. It is off by default and applies to new screenshots, recordings, and casts. You can adjust scRGB gain (0–3, default 0.5) and choose whether to skip SDRWhiteLevel normalization for HDR capture independently. The tested Windows 11 systems did not need this setting.
 
 ## Development and feedback
 
@@ -230,6 +259,8 @@ See the [build instructions](docs/BUILDING.md) to build from source. When report
 
 ## License
 
-SeriousShot is available under the [MIT License](LICENSE). Copyright (c) 2026 OverDrive. Modification, distribution, and commercial use are permitted under the license, with the copyright and license notices retained.
+SeriousShot’s own source code is available under the [MIT License](LICENSE). Copyright (c) 2026 OverDrive. Modification, distribution, and commercial use are permitted under the license, with the copyright and license notices retained.
 
 Third-party components have their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The cast module includes modified Moonlight code under GPLv3. Both viewers use FFmpeg shared libraries under LGPL 2.1 or later. [Cast component sources and build instructions](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-cast-sources.tar.xz).

@@ -3,6 +3,378 @@
 <TS version="2.1" language="zh_CN" sourcelanguage="zh_CN">
     <context>
         <name></name>
+        <message id="settings.tab.cast">
+            <source>Cast</source>
+            <translation>投屏</translation>
+        </message>
+        <message id="cast.join.title">
+            <source>Join a share</source>
+            <translation>加入分享</translation>
+        </message>
+        <message id="cast.join.invitation">
+            <source>Invitation</source>
+            <translation>分享邀请</translation>
+        </message>
+        <message id="cast.join.placeholder">
+            <source>Paste an invitation or session key</source>
+            <translation>粘贴完整邀请或本场密钥</translation>
+        </message>
+        <message id="cast.join.paste">
+            <source>Paste</source>
+            <translation>粘贴</translation>
+        </message>
+        <message id="cast.join.name">
+            <source>My name</source>
+            <translation>我的名称</translation>
+        </message>
+        <message id="cast.join.name_prompt">
+            <source>Enter your name</source>
+            <translation>请输入名称</translation>
+        </message>
+        <message id="cast.join.name_help">
+            <source>Required. Defaults to your computer name.</source>
+            <translation>必填，默认使用电脑名称。</translation>
+        </message>
+        <message id="cast.join.rejoin">
+            <source>Rejoin</source>
+            <translation>再次加入</translation>
+        </message>
+        <message id="cast.join.rejoin_help">
+            <source>Restore the last invitation and connect now</source>
+            <translation>填入上次观看的邀请并立即连接</translation>
+        </message>
+        <message id="cast.join.host">
+            <source>Host IP  %1</source>
+            <translation>分享方 IP  %1</translation>
+        </message>
+        <message id="cast.join.invalid">
+            <source>Paste the full invitation. Check the IP and key length.</source>
+            <translation>请粘贴完整邀请，检查 IP 格式和密钥长度。</translation>
+        </message>
+        <message id="cast.join.description">
+            <source>An invitation includes the host IP and session key.</source>
+            <translation>完整邀请包含分享方 IP 和密钥。</translation>
+        </message>
+        <message id="cast.join.kept">
+            <source>    Clipboard empty. Current invitation kept.</source>
+            <translation>    剪贴板为空，保留当前邀请。</translation>
+        </message>
+        <message id="cast.join.empty">
+            <source>Clipboard is empty. Copy an invitation first.</source>
+            <translation>剪贴板为空，请先复制邀请。</translation>
+        </message>
+        <message id="cast.join.required">
+            <source>Enter a name to connect.</source>
+            <translation>填写名称后才能连接。</translation>
+        </message>
+        <message id="cast.join.privacy">
+            <source>The host will see this name and your IP address.</source>
+            <translation>分享方会看到此名称和你的 IP 地址。</translation>
+        </message>
+        <message id="cast.join.connect">
+            <source>Connect</source>
+            <translation>连接</translation>
+        </message>
+        <message id="cast.join.last">
+            <source>Last share</source>
+            <translation>上次观看</translation>
+        </message>
+        <message id="cast.join.trying">
+            <source>Trying</source>
+            <translation>连接中</translation>
+        </message>
+        <message id="cast.join.contact">
+            <source>Contacting the host…</source>
+            <translation>正在联系分享方…</translation>
+        </message>
+        <message id="cast.join.cancel">
+            <source>Cancel</source>
+            <translation>取消</translation>
+        </message>
+        <message id="cast.join.waiting">
+            <source>Waiting</source>
+            <translation>等待允许</translation>
+        </message>
+        <message id="cast.join.sent">
+            <source>Request sent. Closing Settings cancels it.</source>
+            <translation>申请已发送。关闭设置会取消申请。</translation>
+        </message>
+        <message id="cast.join.withdraw">
+            <source>Cancel request</source>
+            <translation>取消申请</translation>
+        </message>
+        <message id="cast.join.viewing">
+            <source>Viewing</source>
+            <translation>观看中</translation>
+        </message>
+        <message id="cast.join.active">
+            <source>Closing Settings won’t stop playback.</source>
+            <translation>关闭设置不会中断观看。</translation>
+        </message>
+        <message id="cast.join.show">
+            <source>Show viewer</source>
+            <translation>回到观看窗口</translation>
+        </message>
+        <message id="cast.join.left">
+            <source>Left</source>
+            <translation>已退出</translation>
+        </message>
+        <message id="cast.join.last_ip">
+            <source>Last host IP  %1</source>
+            <translation>上次分享方 IP  %1</translation>
+        </message>
+        <message id="cast.join.failed">
+            <source>Failed</source>
+            <translation>连接失败</translation>
+        </message>
+        <message id="cast.join.network">
+            <source>Check that the devices can reach each other and the host is still sharing.</source>
+            <translation>请确认两台设备能互相连接，且对方仍在分享。</translation>
+        </message>
+        <message id="cast.join.retry">
+            <source>Retry</source>
+            <translation>重试连接</translation>
+        </message>
+        <message id="cast.join.key">
+            <source>Key</source>
+            <translation>密钥不符</translation>
+        </message>
+        <message id="cast.join.mismatch">
+            <source>The key doesn’t match this share. Ask the host to send the current invitation.</source>
+            <translation>已联系到分享方，但密钥不匹配。请让分享方发送当前邀请。</translation>
+        </message>
+        <message id="cast.join.ended">
+            <source>Ended</source>
+            <translation>已结束</translation>
+        </message>
+        <message id="cast.join.stopped">
+            <source>The host stopped sharing. Ask them to start a new share and send you an invitation.</source>
+            <translation>分享方已停止分享。对方重新开始后，请粘贴新邀请。</translation>
+        </message>
+        <message id="cast.join.cancelled">
+            <source>Stopped</source>
+            <translation>已取消</translation>
+        </message>
+        <message id="cast.join.again">
+            <source>Request cancelled. You can ask again.</source>
+            <translation>申请已取消，可重新申请。</translation>
+        </message>
+        <message id="cast.join.declined">
+            <source>Declined</source>
+            <translation>未获允许</translation>
+        </message>
+        <message id="cast.join.decline_help">
+            <source>The host declined your request. Contact the host first.</source>
+            <translation>分享方拒绝了本次申请。请先联系分享方。</translation>
+        </message>
+        <message id="cast.join.removed">
+            <source>Removed</source>
+            <translation>已移除</translation>
+        </message>
+        <message id="cast.join.remove_help">
+            <source>The host removed you. Contact them before requesting access again.</source>
+            <translation>分享方已将你移出观看。如需加入，请先联系分享方。</translation>
+        </message>
+        <message id="cast.join.expired">
+            <source>No reply</source>
+            <translation>等待超时</translation>
+        </message>
+        <message id="cast.join.timeout">
+            <source>Your request expired. Check with the host before trying again.</source>
+            <translation>分享方未及时回应，申请已取消。请联系对方后再试。</translation>
+        </message>
+        <message id="cast.join.ask">
+            <source>Request again</source>
+            <translation>再次申请</translation>
+        </message>
+        <message id="cast.join.offline">
+            <source>Offline</source>
+            <translation>连接中断</translation>
+        </message>
+        <message id="cast.join.lost">
+            <source>Lost connection to %1. Check your network.</source>
+            <translation>已与 %1 断开。请检查网络后再试。</translation>
+        </message>
+        <message id="cast.join.unsupported">
+            <source>Playback</source>
+            <translation>无法播放</translation>
+        </message>
+        <message id="cast.join.decoder">
+            <source>This device cannot play this video format. Ask the host to change the settings.</source>
+            <translation>本机无法播放此画面规格。请联系分享方更改设置。</translation>
+        </message>
+        <message id="cast.join.incompatible">
+            <source>Incompatible</source>
+            <translation>版本不兼容</translation>
+        </message>
+        <message id="cast.join.protocol">
+            <source>Both devices need compatible sharing components. Check the SeriousShot version and installation on both devices.</source>
+            <translation>两台设备需要兼容的分享组件。请检查两端的严肃截图版本和安装。</translation>
+        </message>
+        <message id="cast.join.identity">
+            <source>Identity</source>
+            <translation>验证失败</translation>
+        </message>
+        <message id="cast.join.unverified">
+            <source>Could not verify the host. Confirm the invitation with the host.</source>
+            <translation>无法核实分享方身份。请向对方确认本场邀请。</translation>
+        </message>
+        <message id="cast.join.deferred">
+            <source>The host needs more bandwidth. Your request is still pending.</source>
+            <translation>分享方上行带宽不足，暂时无法加入。申请仍在等待批准。</translation>
+        </message>
+        <message id="cast.join.approved">
+            <source>Approved</source>
+            <translation>已获准</translation>
+        </message>
+        <message id="cast.join.first_frame">
+            <source>Waiting for the first frame. Closing Settings will disconnect you.</source>
+            <translation>正在等待画面。关闭设置将退出观看。</translation>
+        </message>
+        <message id="cast.join.left_early">
+            <source>You can request access again.</source>
+            <translation>如需观看，请重新申请。</translation>
+        </message>
+        <message id="cast.join.paused">
+            <source>Paused</source>
+            <translation>已暂停</translation>
+        </message>
+        <message id="cast.join.suspended_early">
+            <source>Low bandwidth. Waiting to resume. Closing Settings will disconnect you.</source>
+            <translation>带宽不足，正在等待恢复。关闭设置将退出观看。</translation>
+        </message>
+        <message id="cast.join.suspended">
+            <source>Low bandwidth. Audio and video will resume when bandwidth recovers.</source>
+            <translation>带宽不足，音画已暂停。带宽恢复后将自动继续。</translation>
+        </message>
+        <message id="cast.join.pause_cause_early">
+            <source>%1. Waiting to resume. Closing Settings will disconnect you.</source>
+            <translation>%1，正在等待恢复。关闭设置将退出观看。</translation>
+        </message>
+        <message id="cast.join.pause_cause">
+            <source>%1. Audio and video will resume automatically.</source>
+            <translation>%1，音画恢复后将自动继续。</translation>
+        </message>
+        <message id="settings.cast.title">
+            <source>Sharing</source>
+            <translation>分享设置</translation>
+        </message>
+        <message id="settings.cast.preference">
+            <source>Priority</source>
+            <translation>分享偏好</translation>
+        </message>
+        <message id="settings.cast.smooth">
+            <source>Prioritize motion (default)</source>
+            <translation>流畅优先（默认）</translation>
+        </message>
+        <message id="settings.cast.quality">
+            <source>Prioritize quality</source>
+            <translation>画质优先</translation>
+        </message>
+        <message id="settings.cast.smooth_help">
+            <source>Keep motion smooth when bandwidth drops. Best for demos and video.</source>
+            <translation>带宽不足时优先保持动作连贯，适合演示操作和播放视频。</translation>
+        </message>
+        <message id="settings.cast.quality_help">
+            <source>Send fewer frames when bandwidth drops to keep text and details clear.</source>
+            <translation>带宽不足时先降低帧率，尽量保持文字和细节清晰。</translation>
+        </message>
+        <message id="settings.cast.fps">
+            <source>Frame rate</source>
+            <translation>帧率上限</translation>
+        </message>
+        <message id="settings.cast.fps_30">
+            <source>Up to 30 fps (default)</source>
+            <translation>最高 30 fps（默认）</translation>
+        </message>
+        <message id="settings.cast.fps_60">
+            <source>Up to 60 fps</source>
+            <translation>最高 60 fps</translation>
+        </message>
+        <message id="settings.hdr_reference_white">
+            <source>PQ HDR reference white</source>
+            <translation>PQ HDR 参考白</translation>
+        </message>
+        <message id="settings.hdr_reference_white.default">
+            <source>203 nit (default)</source>
+            <translation>203 nit（默认）</translation>
+        </message>
+        <message id="settings.cast.bitrate">
+            <source>Video bitrate</source>
+            <translation>视频码率</translation>
+        </message>
+        <message id="settings.cast.automatic">
+            <source>Automatic  ·  1080p  %1 Mbps  ·  4K  %2 Mbps</source>
+            <translation>自动调节  ·  1080p  %1 Mbps  ·  4K  %2 Mbps</translation>
+        </message>
+        <message id="settings.cast.bitrate_help">
+            <source>Estimates per viewer for motion on a fast connection. Actual rates vary with available bandwidth.</source>
+            <translation>以上为带宽充足时每位观众的动态画面参考值，实际码率随可用带宽调整。</translation>
+        </message>
+        <message id="settings.cast.save_failed">
+            <source>Could not save sharing settings (%1).</source>
+            <translation>无法保存分享设置（%1）。</translation>
+        </message>
+        <message id="settings.cast.unverified">
+            <source>Could not save or verify sharing settings (%1). Showing the last known values.</source>
+            <translation>无法保存或核实分享设置（%1）。当前显示上次确认的值。</translation>
+        </message>
+        <message id="settings.cast.saved">
+            <source>Sharing settings saved.</source>
+            <translation>分享设置已保存。</translation>
+        </message>
+        <message id="cast.viewer.title">
+            <source>Viewing — SeriousShot</source>
+            <translation>投屏观看 · 严肃截图</translation>
+        </message>
+        <message id="cast.viewer.live">
+            <source>Live</source>
+            <translation>直播中</translation>
+        </message>
+        <message id="cast.viewer.move">
+            <source>Drag to move viewer</source>
+            <translation>拖动观看窗口</translation>
+        </message>
+        <message id="cast.viewer.mute">
+            <source>Mute</source>
+            <translation>静音</translation>
+        </message>
+        <message id="cast.viewer.mapping_on">
+            <source>Tone mapping on. Click to turn off.</source>
+            <translation>色调映射已开启，点击关闭</translation>
+        </message>
+        <message id="cast.viewer.collapse">
+            <source>Collapse viewer</source>
+            <translation>收起观看窗口</translation>
+        </message>
+        <message id="cast.viewer.full">
+            <source>Full screen</source>
+            <translation>全屏</translation>
+        </message>
+        <message id="cast.viewer.leave">
+            <source>Leave</source>
+            <translation>退出观看</translation>
+        </message>
+        <message id="cast.viewer.unmute">
+            <source>Unmute</source>
+            <translation>取消静音</translation>
+        </message>
+        <message id="cast.viewer.mapping_off">
+            <source>Tone mapping off. Highlights may clip. Click to turn on.</source>
+            <translation>色调映射已关闭，高光可能丢失。点击开启</translation>
+        </message>
+        <message id="cast.viewer.exit_full">
+            <source>Exit full screen</source>
+            <translation>退出全屏</translation>
+        </message>
+        <message id="cast.viewer.expand">
+            <source>Expand viewer</source>
+            <translation>展开观看窗口</translation>
+        </message>
+        <message id="cast.viewer.short_map">
+            <source>SDR</source>
+            <translation>映射</translation>
+        </message>
         <message id="capture.export.jpeg_limit">
             <source>Image %1 × %2 exceeds the JPEG limit of %3 px per side. Reduce the selection or use PNG.</source>
             <translation>图像 %1 × %2 超出 JPEG 单边 %3 像素的限制。请缩小选区或改用 PNG。</translation>
@@ -1002,6 +1374,10 @@
             <source>General</source>
             <translation>通用</translation>
         </message>
+        <message id="settings.section.capture_output">
+            <source>Capture and output</source>
+            <translation>采集与输出</translation>
+        </message>
         <message id="settings.login.label">
             <source>Launch at login</source>
             <translation>登录时自动启动</translation>
@@ -1066,13 +1442,9 @@
             <source>Format</source>
             <translation>保存为</translation>
         </message>
-        <message id="settings.diffuse_white.hint">
-            <source>Applies to HDR Display P3 PQ output only.</source>
-            <translation>只影响 HDR 的 Display P3 PQ 输出；SDR 输出不使用此值。</translation>
-        </message>
-        <message id="settings.diffuse_white.label">
-            <source>PQ Diffuse White</source>
-            <translation>Diffuse White 在 PQ 中的亮度</translation>
+        <message id="settings.hdr_reference_white.hint">
+            <source>Applies to HDR PNGs, HDR recordings and HDR screen sharing.</source>
+            <translation>用于 HDR PNG、HDR 录屏和 HDR 投屏。</translation>
         </message>
         <message id="settings.png_precision.highest">
             <source>Very high (16-bit PQ)</source>
@@ -1116,7 +1488,7 @@
         </message>
         <message id="settings.windows_compatibility.accessible">
             <source>Win 10 capture brightness fix</source>
-            <translation>Win 10 截图亮度兼容</translation>
+            <translation>Win 10 采集亮度兼容</translation>
         </message>
         <message id="settings.windows_compatibility.hint">
             <source>Enable if brightness is incorrect</source>
@@ -1124,11 +1496,11 @@
         </message>
         <message id="settings.windows_compatibility.label">
             <source>Win 10 brightness fix</source>
-            <translation>Win 10 截图亮度兼容</translation>
+            <translation>Win 10 采集亮度兼容</translation>
         </message>
         <message id="settings.windows_compatibility.gain_hint">
-            <source>scRGB RGB gain for Windows capture (0–3). Default: 0.5.</source>
-            <translation>Windows 截图源的 scRGB RGB 增益（0–3）；默认 0.5。</translation>
+            <source>scRGB gain (0–3, default 0.5) applies only when checked. It affects screenshots, new recordings and new screen shares you start on this PC.</source>
+            <translation>scRGB 增益（0–3，默认 0.5）仅在勾选后生效，适用于截图、新开始的录屏和本机新发起的投屏。</translation>
         </message>
         <message id="settings.windows_compatibility.bypass">
             <source>Skip SDRWhiteLevel normalization for HDR capture.</source>
@@ -1400,25 +1772,25 @@ Current app: %1</source>
             <source>Output format updated.</source>
             <translation>保存格式已更新。</translation>
         </message>
-        <message id="settings.diffuse_white.save_failed">
-            <source>Could not update PQ Diffuse White.</source>
-            <translation>PQ Diffuse White 更新失败。</translation>
+        <message id="settings.hdr_reference_white.save_failed">
+            <source>Could not update HDR reference white.</source>
+            <translation>HDR 参考白更新失败。</translation>
         </message>
-        <message id="settings.diffuse_white.saved">
-            <source>PQ Diffuse White updated.</source>
-            <translation>PQ Diffuse White 已更新。</translation>
+        <message id="settings.hdr_reference_white.saved">
+            <source>HDR reference white updated.</source>
+            <translation>HDR 参考白已更新。</translation>
         </message>
         <message id="settings.windows_compatibility.gain_invalid">
             <source>Win 10 brightness fix: scRGB gain must be a finite number from 0 to 3.</source>
-            <translation>Windows 10 截图亮度兼容：scRGB gain 须为 0 至 3 的有限小数。</translation>
+            <translation>Windows 10 采集亮度兼容要求 scRGB gain 为 0 至 3 的有限小数。</translation>
         </message>
         <message id="settings.windows_compatibility.save_failed">
             <source>Could not update Win 10 capture compatibility.</source>
-            <translation>Windows 10 截图亮度兼容设置更新失败。</translation>
+            <translation>Windows 10 采集亮度兼容设置更新失败。</translation>
         </message>
         <message id="settings.windows_compatibility.saved">
             <source>Win 10 capture compatibility updated.</source>
-            <translation>Windows 10 截图亮度兼容设置已更新。</translation>
+            <translation>Windows 10 采集亮度兼容设置已更新。</translation>
         </message>
         <message id="settings.png_precision.save_failed">
             <source>Could not update HDR PNG precision.</source>
@@ -1866,13 +2238,65 @@ Details: %1</source>
             <source>Microphone</source>
             <translation>麦克风</translation>
         </message>
-        <message id="recording.audio.both">
-            <source>%1 + %2</source>
-            <translation>%1＋%2</translation>
+        <message id="recording.audio.cancel">
+            <source>%1. Click to cancel.</source>
+            <translation>%1，点击取消。</translation>
         </message>
-        <message id="recording.audio.none">
-            <source>No Audio</source>
-            <translation>无声</translation>
+        <message id="recording.audio.denied">
+            <source>Access denied</source>
+            <translation>未获授权</translation>
+        </message>
+        <message id="recording.audio.disconnected">
+            <source>Device lost</source>
+            <translation>设备断开</translation>
+        </message>
+        <message id="recording.audio.interrupted">
+            <source>Interrupted</source>
+            <translation>采集受阻</translation>
+        </message>
+        <message id="recording.audio.not_supported">
+            <source>Unsupported</source>
+            <translation>不支持</translation>
+        </message>
+        <message id="recording.audio.off">
+            <source>Off. Click to turn on.</source>
+            <translation>已关闭，点击开启。</translation>
+        </message>
+        <message id="recording.audio.on">
+            <source>On. %1. Click to turn off.</source>
+            <translation>已开启，%1。点击关闭。</translation>
+        </message>
+        <message id="recording.audio.opening">
+            <source>Opening…</source>
+            <translation>正在开启…</translation>
+        </message>
+        <message id="recording.audio.paused">
+            <source>Recording paused. Click to turn off.</source>
+            <translation>录屏已暂停，点击关闭音源。</translation>
+        </message>
+        <message id="recording.audio.retained">
+            <source>Selected for the next start. Input is off. Click to deselect.</source>
+            <translation>已选中，下次开始时启用。当前未采集，点击取消选择。</translation>
+        </message>
+        <message id="recording.audio.retry">
+            <source>%1. Click to retry.</source>
+            <translation>%1，点击重试。</translation>
+        </message>
+        <message id="recording.audio.selected">
+            <source>Selected</source>
+            <translation>已选中</translation>
+        </message>
+        <message id="recording.audio.unavailable">
+            <source>Unavailable</source>
+            <translation>不可用</translation>
+        </message>
+        <message id="recording.audio.waiting">
+            <source>Awaiting access</source>
+            <translation>等待授权</translation>
+        </message>
+        <message id="recording.video_summary">
+            <source>  ·  Recording  %1  ·  %2  ·  %3 fps</source>
+            <translation>  ·  录制  %1  ·  %2  ·  %3 fps</translation>
         </message>
         <message id="recording.audio.label">
             <source>Audio</source>
@@ -1901,26 +2325,6 @@ Details: %1</source>
         <message id="recording.audio.input_failed">
             <source>Audio could not be recorded. Check your audio sources and try again.</source>
             <translation>未能录制声音，请检查音源后重试。</translation>
-        </message>
-        <message id="recording.audio.allow_microphone">
-            <source>Allow microphone access</source>
-            <translation>允许访问麦克风</translation>
-        </message>
-        <message id="recording.audio.check_microphone">
-            <source>Check microphone access again</source>
-            <translation>重新检查麦克风权限</translation>
-        </message>
-        <message id="recording.audio.waiting_permission">
-            <source>Waiting for microphone permission…</source>
-            <translation>正在等待麦克风授权…</translation>
-        </message>
-        <message id="recording.audio.meter_permission">
-            <source>Permission needed</source>
-            <translation>需要授权</translation>
-        </message>
-        <message id="recording.audio.meter_unavailable">
-            <source>Source unavailable</source>
-            <translation>音源不可用</translation>
         </message>
         <message id="recording.audio.meter_level">
             <source>Audio level %1 of 5</source>
@@ -1995,6 +2399,10 @@ Details: %1</source>
             <source>Could not protect the recording controls. Try recording again.</source>
             <translation>未能将录制控件排除在画面之外，请重试。</translation>
         </message>
+        <message id="recording.toolbar.move">
+            <source>Drag to move the toolbar</source>
+            <translation>拖动工具栏</translation>
+        </message>
         <message id="recording.stop_save">
             <source>Stop and save</source>
             <translation>停止并保存</translation>
@@ -2036,6 +2444,174 @@ Details: %1</source>
         <message id="settings.recording.file_type_value">
             <source>MP4 (H.265 hardware encoding)</source>
             <translation>MP4（H.265 硬编码）</translation>
+        </message>
+        <message id="cast.host.start">
+            <source>Start sharing</source>
+            <translation>开始分享</translation>
+        </message>
+        <message id="cast.host.stop">
+            <source>Stop sharing</source>
+            <translation>停止分享</translation>
+        </message>
+        <message id="cast.host.invite">
+            <source>Invite</source>
+            <translation>邀请</translation>
+        </message>
+        <message id="cast.host.viewer">
+            <source>%1 viewer</source>
+            <translation>%1 人观看</translation>
+        </message>
+        <message id="cast.host.viewers">
+            <source>%1 viewers</source>
+            <translation>%1 人观看</translation>
+        </message>
+        <message id="cast.host.request">
+            <source>%1 request</source>
+            <translation>%1 条申请</translation>
+        </message>
+        <message id="cast.host.requests">
+            <source>%1 requests</source>
+            <translation>%1 条申请</translation>
+        </message>
+        <message id="cast.host.preparing">
+            <source>Preparing…</source>
+            <translation>正在准备…</translation>
+        </message>
+        <message id="cast.host.time">
+            <source>Shared %1</source>
+            <translation>已分享 %1</translation>
+        </message>
+        <message id="cast.host.idle">
+            <source>Ends in %1</source>
+            <translation>%1 后停止</translation>
+        </message>
+        <message id="cast.host.title">
+            <source>Invite viewers</source>
+            <translation>邀请观看</translation>
+        </message>
+        <message id="cast.host.ip">
+            <source>Host IP</source>
+            <translation>本机 IP</translation>
+        </message>
+        <message id="cast.host.key">
+            <source>Session key</source>
+            <translation>本场密钥</translation>
+        </message>
+        <message id="cast.host.copy_hint">
+            <source>Copies both IP and key</source>
+            <translation>一次复制 IP 和密钥</translation>
+        </message>
+        <message id="cast.host.copy">
+            <source>Copy invitation</source>
+            <translation>复制邀请</translation>
+        </message>
+        <message id="cast.host.copied">
+            <source>Copied</source>
+            <translation>已复制</translation>
+        </message>
+        <message id="cast.host.copy_failed">
+            <source>Copy failed. Try again.</source>
+            <translation>未能复制，请重试。</translation>
+        </message>
+        <message id="cast.host.empty">
+            <source>No viewers yet</source>
+            <translation>暂时无人观看</translation>
+        </message>
+        <message id="cast.host.watching">
+            <source>Watching</source>
+            <translation>正在观看</translation>
+        </message>
+        <message id="cast.host.pending">
+            <source>Join requests</source>
+            <translation>申请加入</translation>
+        </message>
+        <message id="cast.host.remove">
+            <source>Remove</source>
+            <translation>移除</translation>
+        </message>
+        <message id="cast.host.deny">
+            <source>Deny</source>
+            <translation>拒绝</translation>
+        </message>
+        <message id="cast.host.allow">
+            <source>Allow</source>
+            <translation>允许加入</translation>
+        </message>
+        <message id="cast.host.audio_retry">
+            <source>Viewers can’t hear you. Turn audio off and back on to retry.</source>
+            <translation>观众听不到声音。请关闭音源，再重新打开。</translation>
+        </message>
+        <message id="cast.host.audio_unavailable">
+            <source>Audio not sent</source>
+            <translation>声音未发送</translation>
+        </message>
+        <message id="cast.host.confirming">
+            <source>Waiting for confirmation</source>
+            <translation>等待确认</translation>
+        </message>
+        <message id="cast.host.deferred">
+            <source>Waiting for bandwidth</source>
+            <translation>等待带宽恢复</translation>
+        </message>
+        <message id="cast.host.paused">
+            <source>Stream paused</source>
+            <translation>传输暂停</translation>
+        </message>
+        <message id="cast.host.paused_bandwidth">
+            <source>Low bandwidth</source>
+            <translation>带宽不足</translation>
+        </message>
+        <message id="cast.host.paused_decoder">
+            <source>Decoder busy</source>
+            <translation>播放受限</translation>
+        </message>
+        <message id="cast.host.paused_encoder">
+            <source>Encoder busy</source>
+            <translation>编码受限</translation>
+        </message>
+        <message id="cast.host.paused_reason">
+            <source>Paused · %1</source>
+            <translation>已暂停 · %1</translation>
+        </message>
+        <message id="cast.host.protection">
+            <source>Sharing stopped because the controls could not be hidden from viewers.</source>
+            <translation>无法向观众隐藏控制窗口，分享已停止。</translation>
+        </message>
+        <message id="cast.host.unavailable">
+            <source>Sharing unavailable. %1</source>
+            <translation>暂时无法分享。%1</translation>
+        </message>
+        <message id="cast.host.unsafe_audio">
+            <source>Sharing stopped because audio could not be turned off safely.</source>
+            <translation>无法确认已安全关闭声音，分享已停止。</translation>
+        </message>
+        <message id="cast.host.partly_paused">
+            <source>%1 paused</source>
+            <translation>%1 人暂停</translation>
+        </message>
+        <message id="cast.host.network_error">
+            <source>Could not share. Check local network access and try again.</source>
+            <translation>未能分享，请检查局域网访问权限后重试。</translation>
+        </message>
+        <message id="cast.host.capture_error">
+            <source>Could not start sharing. Check screen recording permission and try again.</source>
+            <translation>未能开始分享，请检查屏幕录制权限后重试。</translation>
+        </message>
+        <message id="cast.host.incompatible">
+            <source>The sharing components are incompatible or unavailable. Check the SeriousShot installation on this device.</source>
+            <translation>分享组件不兼容或不可用。请检查本机的严肃截图安装。</translation>
+        </message>
+        <message id="cast.host.video_unsupported">
+            <source>Sharing ended because the encoded video exceeded the supported sharing format limits.</source>
+            <translation>分享已结束。编码后的视频超出了支持的分享规格。</translation>
+        </message>
+        <message id="cast.host.network_lost">
+            <source>Sharing ended. Check the local network before starting again.</source>
+            <translation>分享已结束。请检查局域网连接后重新分享。</translation>
+        </message>
+        <message id="cast.host.source_lost">
+            <source>Sharing ended. Check the display and screen recording permission.</source>
+            <translation>分享已结束。请检查显示器和屏幕录制权限。</translation>
         </message>
 </context>
 </TS>

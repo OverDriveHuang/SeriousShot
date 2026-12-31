@@ -1,13 +1,13 @@
 {
   "schema": 2,
-  "timestamp": "2026-12-27T01:32:48+08:00",
+  "timestamp": "2026-12-31T17:50:47+08:00",
   "files": {
     ".gitignore": {
       "sha256": "a597949325c45b4825a879e493f15b76ab5f4f3b8404d3fedde3c39c0c0f1d37",
       "mode": 420
     },
     "CMakeLists.txt": {
-      "sha256": "41c1a9568f0d8b456180acb3ec32878ecc248ba957089b1ba33501ca681adbcc",
+      "sha256": "f4864442b8dded0a5b0156646dab7fd1038f6cbf7003ec94c24b8052164f4765",
       "mode": 420
     },
     "CMakePresets.json": {
@@ -19,15 +19,15 @@
       "mode": 420
     },
     "README.en.md": {
-      "sha256": "fb266c1fe818c7a88f5cddde681615562b7fe15952beb896d0e81e5c1b8aa8b4",
+      "sha256": "4968f247933cca467e43c08497df39cdd4337987fa75ad13b8337b720ab56cde",
       "mode": 420
     },
     "README.md": {
-      "sha256": "58db476ef5bad43bf92d9b8a35178d723a0393f39d1e39bae599f9adc2f1dc51",
+      "sha256": "364116cc292785c0ba26e6d017b836e086a8d7b3fdb83a828ec023317c3ca408",
       "mode": 420
     },
     "THIRD_PARTY_NOTICES.md": {
-      "sha256": "683595d72286d7da1889410683ead3ce27b176a84f88831f0312d85be67cb7a8",
+      "sha256": "1f4f9a753f3c6137d78eb666347a588c0b21b2a79c348162f27ae2e47810258e",
       "mode": 420
     },
     "assets/color_profiles/CC0-1.0.txt": {
@@ -66,8 +66,16 @@
       "sha256": "bf1cfac2e2792b6e1e995ce103d70796aecaf2ec7e4c5fe5474f7acec7b4a677",
       "mode": 420
     },
+    "assets/licenses/Opus-COPYING.txt": {
+      "sha256": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+      "mode": 420
+    },
     "assets/licenses/Qt-Translations-BSD-3-Clause.txt": {
       "sha256": "b7254238555f1c59890398ccd0e464a8d35daa986fc2dfd5c9e8303a99098f70",
+      "mode": 420
+    },
+    "assets/licenses/Skia-RWTMO-LICENSE.txt": {
+      "sha256": "5f787c1dee3c56547f09ccc2906ab5f5293c4d8dd6c8654e573216c38e908dbd",
       "mode": 420
     },
     "assets/licenses/libarchive-COPYING.txt": {
@@ -90,6 +98,38 @@
       "sha256": "ce773122de4ed89b3885a4b6ff4978440b2caf92c31c048ab38f1a54e348ba6e",
       "mode": 420
     },
+    "cmake/cast/deploy_macos.cmake": {
+      "sha256": "d4ea2f50e3faf5ee20f2c665bc6df0735f415437862404e2cddc822a7f78f420",
+      "mode": 420
+    },
+    "cmake/cast/env-osx-arm64.lock": {
+      "sha256": "059f2a68b3b319fd83458a519fb9c9d695ff47b1984459008344110f2d4386c9",
+      "mode": 420
+    },
+    "cmake/cast/mac_ffmpeg.cmake": {
+      "sha256": "dc76799cdffdaee92ca4bc7f02f69d83da1b970d5d898c8da89d9a7a6f15da1a",
+      "mode": 420
+    },
+    "cmake/cast/mac_runtime.py": {
+      "sha256": "000b3410c3ad6a92619d50c055b10d6e8d4471f0702f74e678e24284d47ce9c1",
+      "mode": 420
+    },
+    "cmake/cast/moon.cmake": {
+      "sha256": "f6309f3dd285d9349d584ab72eea62490a25e0d9761ccf32f24bf87576a2b5f2",
+      "mode": 420
+    },
+    "cmake/cast/quic-osx-arm64.txt": {
+      "sha256": "c590a5e35d9135c1939e36c50add82347915ab1ec6c5e787edc9777d30a8f71e",
+      "mode": 420
+    },
+    "cmake/cast/targets.cmake": {
+      "sha256": "31b888aede40d7a0136d96352ead26bdda54a29f63a9ec35266f91f7cd059c21",
+      "mode": 420
+    },
+    "cmake/cast/verify_runtime.py": {
+      "sha256": "47fa3c76f1f23e8377c0a547123e81f9b92ec8155c0c6a873708794df644fb97",
+      "mode": 420
+    },
     "cmake/display_p3_icc_profile.cpp.in": {
       "sha256": "3a54b780d6c467c32f8f70043bc620178bbe642fff6b127463f5280b6d131322",
       "mode": 420
@@ -107,11 +147,11 @@
       "mode": 420
     },
     "cmake/macos/HDRShotInfo.plist.in": {
-      "sha256": "b09111eea6ef108b304a0a9c2b5ba4d705f1c166164e486f0738247487fcedb2",
+      "sha256": "245ba572a8c9bc45b63cb6f63c8620f0d4a558ea337e59d6e503f7e4522b5ef7",
       "mode": 420
     },
     "cmake/macos/en.lproj/InfoPlist.strings": {
-      "sha256": "bb8ca68d3ce3350db4514e8dfe2ada18f027ea92bfc546d7d93ddc338c733c7c",
+      "sha256": "f0da451e28875037c29aa7390753068664ebc45da2553ce2258bd6553e7114f7",
       "mode": 420
     },
     "cmake/macos/sparkle.cmake": {
@@ -119,15 +159,15 @@
       "mode": 420
     },
     "cmake/macos/zh-Hans.lproj/InfoPlist.strings": {
-      "sha256": "b32cc3eda5858021cf486715038dc2eb34b6583b3624dc6a999626de37e0a0cc",
+      "sha256": "32afb3424d8ebf5d292f3613b46fe78f11dae96097cddcc2fcc5eb29e7ac0b3b",
       "mode": 420
     },
     "cmake/ui_language.cmake": {
-      "sha256": "cea6c27cf51b7d1256be066fdf048993d715b7ddc9a05db56ad3f29854c3daf0",
+      "sha256": "cc7b4dc7ffe55ab9c87438ea93add5049022b1c4537e7a38d44841302f91bf08",
       "mode": 420
     },
     "cmake/ui_language_sources.txt": {
-      "sha256": "3a40adb25a13570a349dd4f26aa9a6d3cf5df432c8d5f607e6e8a5ccfe8e7fee",
+      "sha256": "f27c2771737a90605149cc97924193d8cbb0571037134e1fe7dc181724383f6a",
       "mode": 420
     },
     "cmake/update_dependencies.cmake": {
@@ -139,11 +179,15 @@
       "mode": 420
     },
     "cmake/windows.cmake": {
-      "sha256": "2ef9e79b2a1435a1885bb0a0e818588dc15ed5d28731ef73bdd96fa606398fa4",
+      "sha256": "06a269daaa02d75e3eaa1c78ad5620e84a10e0cb7cec8b58a266730cca15b580",
       "mode": 420
     },
     "cmake/windows_analysis.cmake": {
       "sha256": "0faab308324b9b9c7d8347630fc2b1c59c7ff4cd39954267f4832764770b1211",
+      "mode": 420
+    },
+    "cmake/windows_cast.cmake": {
+      "sha256": "d751a7d4b0d319f8470c4f16d018e0294aef43910db60f6168d3692f0c85d953",
       "mode": 420
     },
     "cmake/windows_msvc.cmake": {
@@ -155,7 +199,7 @@
       "mode": 420
     },
     "docs/BUILDING.md": {
-      "sha256": "5c93cdee41bcb780dfeae7ca695ff1ae8e730176c480c4f3f25749159d1e0b16",
+      "sha256": "6eea1ad7a0e777ff55bc48b4a88cd31d60a68a153aa8bd6197c99db624e1d06a",
       "mode": 420
     },
     "docs/UPDATES.md": {
@@ -174,12 +218,20 @@
       "sha256": "5d085dafc688f300ef296749ed56ac53a5fd4c1b2d4c473fae2e125382f00057",
       "mode": 420
     },
+    "docs/images/analyzer-en-20261231-173908.png": {
+      "sha256": "cef89871de29e1325f8da28d80ca75ee22734d9eee901db088d6e8b865691ea9",
+      "mode": 420
+    },
     "docs/images/analyzer-zh-CN-20261220-025314.png": {
       "sha256": "54e8c7e00c006dc027cd6f2d8385a05e32c284c69825c60f25594e5f2b2b52f0",
       "mode": 420
     },
     "docs/images/analyzer-zh-CN-20261223-195931.png": {
       "sha256": "b055839e847d165101d98afefd932a41889d7b635a84a990a879cbb88107147c",
+      "mode": 420
+    },
+    "docs/images/analyzer-zh-CN-20261231-173835.png": {
+      "sha256": "7ef0ade1576aad2a4171acda6d7781da04888c719f05fe87fb69f95253888cce",
       "mode": 420
     },
     "docs/images/annotation-toolbar-20261029-150731.png": {
@@ -190,12 +242,24 @@
       "sha256": "22e2dd256909951bb8435de6c6bce8f3f61197c81be3c3bde56a2944348c44b0",
       "mode": 420
     },
+    "docs/images/annotation-toolbar-20261231-173835.png": {
+      "sha256": "42a3e381363fe39af0763c3b56aee9d82de4100187a66a63d669b74ecef9ee23",
+      "mode": 420
+    },
     "docs/images/magnifier-en-20261223-195946.png": {
       "sha256": "6e629ea6ed03ae91301a64547cbf5d33d17dc5abbd401b4bbb757930cf4c7ba8",
       "mode": 420
     },
+    "docs/images/magnifier-en-20261231-174018.png": {
+      "sha256": "bde0a20a9c5c22ff1b5292d70c5a407919ef6e5b6df8022701fc985a8c07e775",
+      "mode": 420
+    },
     "docs/images/magnifier-zh-CN-20261223-195931.png": {
       "sha256": "4c3b0f30b1a97af9b2197f3157ed3ffc3e15217298a0b45f89796125e876d432",
+      "mode": 420
+    },
+    "docs/images/magnifier-zh-CN-20261231-173956.png": {
+      "sha256": "a4e14a6cd45ddd6bec00e2d8230a2fab35dfd06142af98d90a9b93f468dc8346",
       "mode": 420
     },
     "docs/images/settings-analysis-20261031-155505.png": {
@@ -218,12 +282,44 @@
       "sha256": "79afd12a3e9139aeae4aff403566f28cc78c208a46645701dcb2287474a48fcb",
       "mode": 420
     },
+    "docs/images/settings-analysis-en-20261228-100427.png": {
+      "sha256": "e47baebd7315f631d3d1192de37820e7027a0b7cddafd23308b7319ffbed4d5a",
+      "mode": 420
+    },
+    "docs/images/settings-analysis-en-20261231-173908.png": {
+      "sha256": "e47baebd7315f631d3d1192de37820e7027a0b7cddafd23308b7319ffbed4d5a",
+      "mode": 420
+    },
     "docs/images/settings-analysis-zh-CN-20261218-190510.png": {
       "sha256": "e4f9d3f6e28ad6adec2c67a079f7bf663d4c30710b7abc059cf5e7c0dd78a4e6",
       "mode": 420
     },
     "docs/images/settings-analysis-zh-CN-20261220-025314.png": {
       "sha256": "d3344881260639222cd63ea63156930336f61acd9972300893462799ef0cf421",
+      "mode": 420
+    },
+    "docs/images/settings-analysis-zh-CN-20261228-100421.png": {
+      "sha256": "c131e8d9c4d7d82c32cf435801c9109b9b099a2eca4e00b15c08be20b9ac031d",
+      "mode": 420
+    },
+    "docs/images/settings-analysis-zh-CN-20261231-173835.png": {
+      "sha256": "c131e8d9c4d7d82c32cf435801c9109b9b099a2eca4e00b15c08be20b9ac031d",
+      "mode": 420
+    },
+    "docs/images/settings-cast-en-20261228-100427.png": {
+      "sha256": "00384a69e9a6733693777c7356bd6fcf0e73c8c91e83f563fbafb3e25b61b5dc",
+      "mode": 420
+    },
+    "docs/images/settings-cast-en-20261231-173908.png": {
+      "sha256": "00384a69e9a6733693777c7356bd6fcf0e73c8c91e83f563fbafb3e25b61b5dc",
+      "mode": 420
+    },
+    "docs/images/settings-cast-zh-CN-20261228-100421.png": {
+      "sha256": "7dab51d1e8be8e6d711b861e4d1d77acdc5f1e3de4a0ad7f1ee51464024c2462",
+      "mode": 420
+    },
+    "docs/images/settings-cast-zh-CN-20261231-173835.png": {
+      "sha256": "7dab51d1e8be8e6d711b861e4d1d77acdc5f1e3de4a0ad7f1ee51464024c2462",
       "mode": 420
     },
     "docs/images/settings-general-20261031-155505.png": {
@@ -242,12 +338,28 @@
       "sha256": "cff81a8575f7d14ab82a22727243f5fe674776e7af3768329ba0f635d391ee6d",
       "mode": 420
     },
+    "docs/images/settings-general-en-20261228-100427.png": {
+      "sha256": "d3acba7960c34fd77c5c59dbac86f1da82277872d8fe9c69cdcd065239e422ab",
+      "mode": 420
+    },
+    "docs/images/settings-general-en-20261231-173908.png": {
+      "sha256": "db39744e373ac4b553124c8470eeeea71838f6b5c1b2036645783b569f7923d1",
+      "mode": 420
+    },
     "docs/images/settings-general-zh-CN-20261218-190510.png": {
       "sha256": "38b8898b4cf0dd131cb05195f141610cd075fc1a128ae188903ba762074edfce",
       "mode": 420
     },
     "docs/images/settings-general-zh-CN-20261223-195931.png": {
       "sha256": "cb3d986b2cd4b6d7066b99c70c04522946dd84674a079e9c2efbc9ee33dc50bb",
+      "mode": 420
+    },
+    "docs/images/settings-general-zh-CN-20261228-100421.png": {
+      "sha256": "d7c06d28f3d2593eaedc0322496abb6da5b91a89a295159ae9c6b3d7b34bdf10",
+      "mode": 420
+    },
+    "docs/images/settings-general-zh-CN-20261231-173835.png": {
+      "sha256": "e00137dbc84beb728d0802063c255118070d630158b2c9111724e300e4e5cac1",
       "mode": 420
     },
     "docs/images/settings-pinned-20261031-155505.png": {
@@ -266,12 +378,28 @@
       "sha256": "8f1980fc7191e9407b40645c24ae75ec682476e4a1a45d354026eda126565041",
       "mode": 420
     },
+    "docs/images/settings-pinned-en-20261228-100427.png": {
+      "sha256": "da831aa359323ef936e90a702076dc65944bb515346aa659603e61131f1abd97",
+      "mode": 420
+    },
+    "docs/images/settings-pinned-en-20261231-173908.png": {
+      "sha256": "da831aa359323ef936e90a702076dc65944bb515346aa659603e61131f1abd97",
+      "mode": 420
+    },
     "docs/images/settings-pinned-zh-CN-20261218-190510.png": {
       "sha256": "a88939acbe52283ec048b01c865c91804870de975790bc8e0f701d9e43ab5418",
       "mode": 420
     },
     "docs/images/settings-pinned-zh-CN-20261223-195931.png": {
       "sha256": "98e3d1c4107f06c9ce13abbcbe89599215c9711ed5564b27897dd5c9b7f5878d",
+      "mode": 420
+    },
+    "docs/images/settings-pinned-zh-CN-20261228-100421.png": {
+      "sha256": "99176b850aca94733cd51f82fa848725b0baabafad6072f3def7bb87217c5b30",
+      "mode": 420
+    },
+    "docs/images/settings-pinned-zh-CN-20261231-173835.png": {
+      "sha256": "99176b850aca94733cd51f82fa848725b0baabafad6072f3def7bb87217c5b30",
       "mode": 420
     },
     "docs/images/settings-recording-en-20261218-190515.png": {
@@ -282,12 +410,28 @@
       "sha256": "240054d5743698abbc8b89c5c3cd83ff5cf85cb3a97107a8449afaff114e091d",
       "mode": 420
     },
+    "docs/images/settings-recording-en-20261228-100427.png": {
+      "sha256": "e197a113bbee7de8b9ec8c7bab0710e333779fb148591067ebb7ec9053abe251",
+      "mode": 420
+    },
+    "docs/images/settings-recording-en-20261231-173908.png": {
+      "sha256": "e197a113bbee7de8b9ec8c7bab0710e333779fb148591067ebb7ec9053abe251",
+      "mode": 420
+    },
     "docs/images/settings-recording-zh-CN-20261218-190510.png": {
       "sha256": "39852a5bcc33a65db5d884b81ed388dc7c5260a1fa051c50b8529be86beab9bc",
       "mode": 420
     },
     "docs/images/settings-recording-zh-CN-20261223-195931.png": {
       "sha256": "daab38facdd23cb8ae584c06e4ebc46f927a857a9f289fb9648b801dc2fbfee4",
+      "mode": 420
+    },
+    "docs/images/settings-recording-zh-CN-20261228-100421.png": {
+      "sha256": "f293ccf764cc3af04ad7558d091e0b8a835344c1775a429311fea50a68d6a203",
+      "mode": 420
+    },
+    "docs/images/settings-recording-zh-CN-20261231-173835.png": {
+      "sha256": "f293ccf764cc3af04ad7558d091e0b8a835344c1775a429311fea50a68d6a203",
       "mode": 420
     },
     "docs/images/settings-screenshot-en-20261218-190515.png": {
@@ -298,12 +442,28 @@
       "sha256": "420147795ec8e7fb73e45c585f575b3b8fe2d59d67675a6869e04e011ae435e9",
       "mode": 420
     },
+    "docs/images/settings-screenshot-en-20261228-100427.png": {
+      "sha256": "1edc31d90a1aa761db0e3c9e94f2ec92cd9dca88da9214a0169e2349a86211c7",
+      "mode": 420
+    },
+    "docs/images/settings-screenshot-en-20261231-173908.png": {
+      "sha256": "8df77b08c11e552688ba63daf8ea7751783e0f175fe3f159f5e0368d9bdb05f3",
+      "mode": 420
+    },
     "docs/images/settings-screenshot-zh-CN-20261218-190510.png": {
       "sha256": "80b7dcac417b4780ab4d88f386965e66732cc7e7c0662f3b5b2b2e2773cca3a3",
       "mode": 420
     },
     "docs/images/settings-screenshot-zh-CN-20261220-025314.png": {
       "sha256": "0b79fc3c7590f7eb2cce68bd6c5e5bc0ecd4d15f16fee0dbef643bc6c5d08f7d",
+      "mode": 420
+    },
+    "docs/images/settings-screenshot-zh-CN-20261228-100421.png": {
+      "sha256": "ef763d75cc042ac04f4b71318ad2b1c15862c22dcbc797837f32979f52d0dc4e",
+      "mode": 420
+    },
+    "docs/images/settings-screenshot-zh-CN-20261231-173835.png": {
+      "sha256": "994ccd571ddde579fa999cdf498fb30f790a6b520c3f04c3d660a6a735a82407",
       "mode": 420
     },
     "scripts/analyzer_gamut_samples.cpp": {
@@ -320,6 +480,10 @@
     },
     "scripts/build-windows.ps1": {
       "sha256": "02f397902fa2ba92013f23782a00a51bce92adc5a8a118b26f3be2bd90891c25",
+      "mode": 420
+    },
+    "scripts/build_macos_cast_runtime.sh": {
+      "sha256": "7ba529b233c4b920bfe044f7c2a362f4fecea4dc08d3c8c3f7eccc8b1227064b",
       "mode": 420
     },
     "scripts/build_update_dependencies.py": {
@@ -344,6 +508,18 @@
     },
     "scripts/macos_update_poc.py": {
       "sha256": "0906593eda49f499b003dec004d112e17d3d6ce07e014da5212527f49e855d1e",
+      "mode": 420
+    },
+    "scripts/package_windows_cast.py": {
+      "sha256": "1d7e0ef5569dcc589da09b3f9b813f875b4c718ad11455975d06164389f479bb",
+      "mode": 420
+    },
+    "scripts/package_windows_cast_preview.ps1": {
+      "sha256": "de6b0cfb587c0b04b4c03d08b2a0bee9b4d9ad69c0ca4a9b42ffa3903e0c3bc9",
+      "mode": 420
+    },
+    "scripts/package_windows_release.py": {
+      "sha256": "f9939c344c6be6cdd371e51ff9560be76d1f158febd066e2e795a8ae0b52fc82",
       "mode": 420
     },
     "scripts/record_performance.py": {
@@ -551,15 +727,15 @@
       "mode": 420
     },
     "src/application/recording_diagnostics.hpp": {
-      "sha256": "6653fc21eeeea2d8cfddce840b3d49856c46cd60cb2dda7d96995abbab51e26f",
+      "sha256": "2914cf4bb04d6dd1290332f85c630eb86fa107837c6706375634f70b7dbdff1a",
       "mode": 420
     },
     "src/application/recording_media.cpp": {
-      "sha256": "7bcd5946d5eed181b7cb48a066a650af04ba560fa5d0e34cea84ca0c0170bc54",
+      "sha256": "30e3ebf1fdc206ff5ad003382d4ddea7e13f5e30e89192032f2c19fe8b762473",
       "mode": 420
     },
     "src/application/recording_media.hpp": {
-      "sha256": "e5ea013493900d2f24bb592cbbff0c2bf142bada3e651496cbb7f0cf9b2ec2c2",
+      "sha256": "c4a6f051a3c3020588737a519055403f4611982847a2ab8ad31de7ac090a78dd",
       "mode": 420
     },
     "src/application/recording_mix.hpp": {
@@ -567,11 +743,11 @@
       "mode": 420
     },
     "src/application/recording_session.cpp": {
-      "sha256": "6b91bbaa5f3618d56f3830401176f490a4a5e2b591deb92d0170a6b61961f63c",
+      "sha256": "6a85b945c3025609c0f62b190ff92ff5688a7ba05550a724b97ea15ee58364e1",
       "mode": 420
     },
     "src/application/recording_session.hpp": {
-      "sha256": "70e642f5889c67506aa2a91860ea104059b8a459a8e5c4d1c746b67044b7f946",
+      "sha256": "458ba97d90098761f121f1e47293f37cd3e0fdcf1238f39cabf571cd45580587",
       "mode": 420
     },
     "src/application/selection_history.cpp": {
@@ -583,11 +759,11 @@
       "mode": 420
     },
     "src/application/settings_workflow.cpp": {
-      "sha256": "c19a84363211e628a65aaa00a7bd1f481e524e48e77277b5f1bc6952d9349f9d",
+      "sha256": "34d9580cd6aa08f45b86f845721cfa6a59d2f78b99ee8e7592dfc1d79e765603",
       "mode": 420
     },
     "src/application/settings_workflow.hpp": {
-      "sha256": "c270eea1493e6295f5a42b0dfd235221efef16eb37a610079ba2654fc0311922",
+      "sha256": "b93382af30ba229bf63204e8cfea77915a452db296c8af2a333b32d16a32f4d5",
       "mode": 420
     },
     "src/application/update_coordinator.cpp": {
@@ -596,6 +772,46 @@
     },
     "src/application/update_coordinator.hpp": {
       "sha256": "7a07707b093507a388840270b4499ae5833ee14dc71ca0cfb79a6552d2d6320b",
+      "mode": 420
+    },
+    "src/cast/moon/depacketizer.patch": {
+      "sha256": "00a781960e94f551b7c8e43733df62819a8ed36a5eb26fd034232abc974b1de2",
+      "mode": 420
+    },
+    "src/cast/moon/ssm.h": {
+      "sha256": "c3bd72c722a37e4b50a051111e0c646d5c20bb84a424ba2f77f41106dcf53afb",
+      "mode": 420
+    },
+    "src/cast/moon/ssm_hevc.c": {
+      "sha256": "43b3b8dbdfa15c94fac14bf69aaf034662d8f45dc67257232a3c2167088de424",
+      "mode": 420
+    },
+    "src/cast/moon/ssm_internal.h": {
+      "sha256": "3b9b444a50765c5aca13f10fa308ee2a53deb662e7e50f747a3f5cd58b754ea1",
+      "mode": 420
+    },
+    "src/cast/moon/ssm_opus.c": {
+      "sha256": "1811d32cd2205ac576ded79782735e14c9e6fd54894e30242e2b263ffc781ad2",
+      "mode": 420
+    },
+    "src/cast/moon/ssm_packet.c": {
+      "sha256": "58b93e6edea1eaa5e1f6c9e0c32ea3b1595e1e05086c4ff3f597859089054bc7",
+      "mode": 420
+    },
+    "src/cast/moon/ssm_platform.c": {
+      "sha256": "67b966a611ef2b5b353542e971e74da8f6d62b3ace7c75ae46adfdc7ad7eb33c",
+      "mode": 420
+    },
+    "src/cast/moon/ssm_receiver.c": {
+      "sha256": "e56ac61799ed3c91eb89aa3df1025d3571d9dd516d2b3846443e5e96781d5e60",
+      "mode": 420
+    },
+    "src/cast/ssm_transport.py": {
+      "sha256": "c2536b17d5c2fb3141f36477abec4e339f85d83cff8aec35c8bc2e29b168f442",
+      "mode": 420
+    },
+    "src/cast/worker.py": {
+      "sha256": "2c46fc04f457885f08208c474644796e207c20df1ef9674cb8d0a793daa3e729",
       "mode": 420
     },
     "src/core/build_metadata.hpp": {
@@ -950,6 +1166,10 @@
       "sha256": "cc728944c1b257409218ab7396b02e53f73246ae5867515b39ca8668cf32e818",
       "mode": 420
     },
+    "src/platform/cast_rwtmo.inc": {
+      "sha256": "3c6fa501cbfc7fcbd83e1ff6e694216e44853c0ee7bffaf86081793cf940b670",
+      "mode": 420
+    },
     "src/platform/cpu/cpu_analysis_port.cpp": {
       "sha256": "35a998b564b77c0e3df14e6aac0eef92a168131cbeadef4f044d1b4b272c0b5e",
       "mode": 420
@@ -1000,6 +1220,30 @@
     },
     "src/platform/macos/macos_capture_ports.mm": {
       "sha256": "fd851a1dd2a0dddada26fb455b2bc99b8097b2d08f1da77b4eb997b6bfe3b988",
+      "mode": 420
+    },
+    "src/platform/macos/macos_cast_decoder.hpp": {
+      "sha256": "11c0073a507f1ad5ce594fce929770e69e9852881c1d44752481c14c3b6fbd49",
+      "mode": 420
+    },
+    "src/platform/macos/macos_cast_ffmpeg.hpp": {
+      "sha256": "1fe8122102ab36842209586f874d9d48bb71ea38bdfef601146ac2cc855c166d",
+      "mode": 420
+    },
+    "src/platform/macos/macos_cast_ffmpeg.mm": {
+      "sha256": "a78109e4d18885d079ea17338f81d68e76e32a8714b18fb2530fefb665723b13",
+      "mode": 420
+    },
+    "src/platform/macos/macos_cast_network.cpp": {
+      "sha256": "bb41db9d0ababa900e12116423034061a85858c017fc248d0f1d704f519db15f",
+      "mode": 420
+    },
+    "src/platform/macos/macos_cast_player.mm": {
+      "sha256": "8bf1b2077cdb2a011bf4c6a6c8bbca10818fdcbe9f70a19f83292278d030aaf8",
+      "mode": 420
+    },
+    "src/platform/macos/macos_cast_sender.hpp": {
+      "sha256": "37cfe6f33f9a147b3d558ac0e8c7f88e24d7d256312aa3c4e18513818d4b8aac",
       "mode": 420
     },
     "src/platform/macos/macos_export_ports.hpp": {
@@ -1066,6 +1310,18 @@
       "sha256": "71bbeabf1f250a5cc162d75df98dcaf6c54eea23152fedd712cf009bca88f91c",
       "mode": 420
     },
+    "src/platform/macos/macos_microphone.hpp": {
+      "sha256": "3b20fefc7e109a4e4d30f049e1f5297891d44b215c342a99cc59037c3f47e2a7",
+      "mode": 420
+    },
+    "src/platform/macos/macos_microphone_identity.hpp": {
+      "sha256": "59b89e9ce2c54d285483311aa735864f4be9d0ed1062a47d94b9dc34634ee13f",
+      "mode": 420
+    },
+    "src/platform/macos/macos_microphone_queue.hpp": {
+      "sha256": "e6f388059a9f27b87ddf39f1dd7f11f152e35e5538a747d8546a29e4812c102e",
+      "mode": 420
+    },
     "src/platform/macos/macos_physical_memory.cpp": {
       "sha256": "913725e180eaecea2965cd31a7027150dbc9fbca67df4e839ca2246e1b834730",
       "mode": 420
@@ -1095,11 +1351,11 @@
       "mode": 420
     },
     "src/platform/macos/macos_qt_nonactivating_window.hpp": {
-      "sha256": "41beab52d5813d04acc60cfad21404a5b40d75d6280a7c1b8c427e0d7dbcb770",
+      "sha256": "76bb903cb16725bfe342cf33ef037d8b8f54b97e6058f6ab14a1317ae8ae8849",
       "mode": 420
     },
     "src/platform/macos/macos_qt_nonactivating_window.mm": {
-      "sha256": "06ca024bdbb44417d04aed0b945f5ef26bad7be48e950ee6602e458d09ea341d",
+      "sha256": "70e6e020d0432d936b3f4564359d171648cb624ed06163af57cfdf2e4fe1702d",
       "mode": 420
     },
     "src/platform/macos/macos_qt_overlay_window.hpp": {
@@ -1131,11 +1387,11 @@
       "mode": 420
     },
     "src/platform/macos/macos_qt_window_activation.hpp": {
-      "sha256": "d4517abfc2eb89b255029a30844f00d19daa2a1ddc0f60586bc9bd06e0cdd833",
+      "sha256": "41d4a59ca333e49179cf732597f20a4b806aae01b9d006f1b0a29c68788f6b8d",
       "mode": 420
     },
     "src/platform/macos/macos_qt_window_activation.mm": {
-      "sha256": "fc4bdb250cba7c9f9771aad675f1e35e23b52c74c118ba2bff28e2f10f589356",
+      "sha256": "3e58a69e82b4a41a248651b66deec50544dcfd97d0562225e60aac3451b78998",
       "mode": 420
     },
     "src/platform/macos/macos_quit_filter.hpp": {
@@ -1143,31 +1399,35 @@
       "mode": 420
     },
     "src/platform/macos/macos_recording_audio.hpp": {
-      "sha256": "b5ba92ee97a14d7b5824728630d8e5b8bf4b4066899f5b45d6d73e01f0778df7",
+      "sha256": "48eac92e183d5d6a986526c222c8aa75cfebfed43e03bac67e948f53ef9b9348",
       "mode": 420
     },
     "src/platform/macos/macos_recording_audio.mm": {
-      "sha256": "6eaab6d1ef1d1f40ed7107d17f1caa01f155967c4d7d3c928597655da196c41d",
+      "sha256": "d3c6466b0eb5239960d741af8317c9f1bcd8f9acd5b1992fcb0f652cb124ca8b",
       "mode": 420
     },
     "src/platform/macos/macos_recording_color.hpp": {
-      "sha256": "39c86f95e6d645753b3112a7dd208223a560eb04102fd277e85f2a7fa3d33069",
+      "sha256": "045d1a251547166ce6359d688e5537629bb95c44427877e45554fd5a1d3642ca",
+      "mode": 420
+    },
+    "src/platform/macos/macos_recording_inputs.hpp": {
+      "sha256": "caada47247e4191e4859ced253ea2d24300e7b6a7dad81e1e9f80102ca2649df",
       "mode": 420
     },
     "src/platform/macos/macos_recording_port.hpp": {
-      "sha256": "d8f9facc55e49424c994d127fe7cfbf871aa49d4f78fc32e5c35556beb7202db",
+      "sha256": "3ff3d4672cfd2197251843bf4511694737e68ae622f82c2207b5c1292b598084",
       "mode": 420
     },
     "src/platform/macos/macos_recording_port.mm": {
-      "sha256": "98608f1d2518b29277f34a7e2971856f8db186d724e9a0d0a9ac67114c599ee6",
+      "sha256": "49c7907cb0fc517adbbf03443fd254c8fb9c0e675e6641e765472ba4f4dcfc46",
       "mode": 420
     },
     "src/platform/macos/macos_recording_writer.hpp": {
-      "sha256": "6997bdccf4185f93142cb4842cf64ba48379ef66c4cc4e2646c0efb9112f77f6",
+      "sha256": "5f2e8b8bcf213676c1b81e19fd19fc83f328637cca0c45dc205481ee0f8a4251",
       "mode": 420
     },
     "src/platform/macos/macos_recording_writer.mm": {
-      "sha256": "fbfa58bbd629c764940128155fee278f1fab3d86b162df78dc9e2cf20020ecb6",
+      "sha256": "2c5e84af7c3d0d3e4aa25d7104803dede50ccda1d817d0d0785550477b954283",
       "mode": 420
     },
     "src/platform/macos/macos_shared_source_buffer.hpp": {
@@ -1232,6 +1492,38 @@
     },
     "src/platform/physical_memory.hpp": {
       "sha256": "d73d308013725ca1890b85915cbe9e6acf273f0cbc1e971ec0f75ff4cf49fb6b",
+      "mode": 420
+    },
+    "src/platform/qt/cast_lan.cpp": {
+      "sha256": "aad4b4480eea1c4df4cef9981b7556ef06da6608888d3cf50bc16cca7003e4e4",
+      "mode": 420
+    },
+    "src/platform/qt/cast_lan.hpp": {
+      "sha256": "42fb7841eed82c3580d3901992ef83df2f1c8dc9136749c9c9c3a24d44fe6690",
+      "mode": 420
+    },
+    "src/platform/qt/cast_receiver.cpp": {
+      "sha256": "dcc17dc3463cd3494aef37276d50720471f9e116faeb6611ecfef7c4134737c7",
+      "mode": 420
+    },
+    "src/platform/qt/cast_trace_fields.hpp": {
+      "sha256": "461c3715f9c59f2841e81e1cb549854cda42d22c3e2415de5f602952f0a779c5",
+      "mode": 420
+    },
+    "src/platform/qt/cast_trace_session.cpp": {
+      "sha256": "44bcdd80d0a55dbbcc429961d743095a178458e4ecd9017b281a9adc214d65db",
+      "mode": 420
+    },
+    "src/platform/qt/cast_trace_session.hpp": {
+      "sha256": "f81a4347d7fa3469ee48ce06732381ad3d109e4dfb346f0623ecf02f762064b7",
+      "mode": 420
+    },
+    "src/platform/qt/cast_transport.cpp": {
+      "sha256": "e8394288559144686b1df01de67a97e8efc4e0e5f58fad2edc6b1db5ff3a2067",
+      "mode": 420
+    },
+    "src/platform/qt/cast_transport.hpp": {
+      "sha256": "d793c28b703104d1e77fa4f243ec34d74a9a802feb0c7648e6ba0dabe064584d",
       "mode": 420
     },
     "src/platform/qt/qt_application_restart.cpp": {
@@ -1302,6 +1594,10 @@
       "sha256": "bbc36af9f5870bc819bd483e1845a06f38d3af74e39421a5c7cb67ce9bbed5dd",
       "mode": 420
     },
+    "src/platform/qt/qt_recording_lifecycle.hpp": {
+      "sha256": "a0b8a1c3680fd1839e3c08860af41da7170b6b950c944f38a7805a34e3c5f643",
+      "mode": 420
+    },
     "src/platform/qt/qt_selection_history.cpp": {
       "sha256": "5ee3fb25e5e861f9f8cbb3db75b438f3e35d04629c6f6b9071cd22fdcbe3ff68",
       "mode": 420
@@ -1311,15 +1607,15 @@
       "mode": 420
     },
     "src/platform/qt/qt_session_diagnostics_port.cpp": {
-      "sha256": "09063426c66adbf1c9851c24a4433559b62752fcbe7475497fb2d8323537078b",
+      "sha256": "00ac1fcd2839e8d5d251322cb16c3e2c1f1127ef80a780cca05684ed86fa04e7",
       "mode": 420
     },
     "src/platform/qt/qt_session_diagnostics_port.hpp": {
-      "sha256": "fa2fbb1af334ddf1682a0f02673cbdeb995105da7406f9157e33b4bf9b974b57",
+      "sha256": "97a3c8576ceea4c186c024b6e98db510bcd3596a134daea56c0a4d9183eeb9ae",
       "mode": 420
     },
     "src/platform/qt/qt_settings_store_port.cpp": {
-      "sha256": "96e5083a0810f54911cb8308b8455ae8337005bce9bd7e95ddd4c83f0787d962",
+      "sha256": "f7ebb73df73606c319f83d1bcaa6c46683aa718867337217a371213c91608a55",
       "mode": 420
     },
     "src/platform/qt/qt_settings_store_port.hpp": {
@@ -1458,6 +1754,106 @@
       "sha256": "a0dedb6fa688c4b0dd63239c4e497a2122a8a3c1f3d8bebae7e5f9638f36bedc",
       "mode": 420
     },
+    "src/platform/windows/windows_cast_admission.hpp": {
+      "sha256": "cb6af9287d654ea1ff1614463ff0a11d37523de044387c3a351f2552fbbb6b39",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_audio.cpp": {
+      "sha256": "93195670ad5d887ff2c96f3cea4a0166c16d53f7cf10e8951c39bc91075013ff",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_audio.hpp": {
+      "sha256": "c836aa544d5dc83fb353a9e5d4d48c1b293c4884421650a255c3565072c8d24c",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_audio_limits.hpp": {
+      "sha256": "051e4baa53992d894cf2d516728b9d541b7fdccf26994ccb1f165bba18a31cd0",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_mix.hpp": {
+      "sha256": "89d2ed6fcf5132f7e9f4792c95f74f8deb4931e8089063b7cade35783dbe482f",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_moonlight_playout.hpp": {
+      "sha256": "8773cfe2cae73c9b04c595aad21a1da7f1cd1ace1089384a2778c921627f2286",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_neighbor.cpp": {
+      "sha256": "b10a3e75f296bf050df985ed210113f18a6f4a43e17c3fa9d21d237fd4eaa7ba",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_neighbor.hpp": {
+      "sha256": "7856d749123a2b6b9ae4a54714f250223628ff6cc3bf5b81fd61f948c7bec1fa",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_playback.hpp": {
+      "sha256": "5d2b74f631861364780543f231fdbdb24c4ca46ff9508ca1d9358d1b261ef895",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_player.cpp": {
+      "sha256": "9ba901f1678af7b684863a59db11a70641e2192b6df52e987880b95885c80714",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_player_impl.hpp": {
+      "sha256": "3f2d81726bc5b367c821cfc93033d9a9f96308ab13583250e916167ec0220f77",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_protection.hpp": {
+      "sha256": "b86fd088c6b4b160164193cb49b9bfadb9898fb04e627269aac995aa66e031b0",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_queue.hpp": {
+      "sha256": "08b44d9c7fa985f52d442d2b7117eefe1225f63cf83fef3cdfa4ca6bbf6bb203",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_sender.hpp": {
+      "sha256": "e91c0b118771061d6af9a2fdaaf380db0ede1f3e6e957530ad8c569fc4403760",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_sender_format.hpp": {
+      "sha256": "8d13ee179e04cc00038cb68ce254c5b1e30a45c0cabd87d34565b30f9e32bbb5",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_sender_hevc.hpp": {
+      "sha256": "ac6c9ad4a242263331a41fbd033cbf074d8564213f8a5316174f1b5dbef4cd11",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video.cpp": {
+      "sha256": "28dd1e83a97fe5cf7d49c55730326a7c320c1b2a87b8dbca86fd5240f225610b",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video.hpp": {
+      "sha256": "3baa7404cd514eb6c8b4ad9708c06bb0aa6cf1f60dec96b585e8b3e5fbbc68ed",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video_bitstream.hpp": {
+      "sha256": "8889a9968c36286d2b2bc1a39cda9294ff80824391d8d6cb0cd1462f106f203a",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video_decoder.hpp": {
+      "sha256": "c693d5b92f4898f22f5c475c74d9ad28ada86da5a0655d34ddffbe8786e75efa",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video_layout.hpp": {
+      "sha256": "2ffef514dc2c42e6c209ca18d1ecb8ac10076255a83f21a4de9624fd50234d6a",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video_moonlight.hpp": {
+      "sha256": "d78708a00e419806af1564f62fc54ccc344c766460f102abd108fb9fb6bf3333",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video_pixels.hpp": {
+      "sha256": "aee3900544a5774c12e73bc2b00e3507a7924a19e2c954b70913776681f3c41b",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_video_test.hpp": {
+      "sha256": "fb22c629945aafc75374765dbce407cd22bd3d900a499ee8530ab7aaed771fe5",
+      "mode": 420
+    },
+    "src/platform/windows/windows_cast_worker.cpp": {
+      "sha256": "bc9b23b39e867d1c2d80bce80c8e0cfc199bd9af13fcce8eef61d8eb1de1eb75",
+      "mode": 420
+    },
     "src/platform/windows/windows_color.cpp": {
       "sha256": "48274fd8858be1a4b678cf3a0db1f5765029463a54ce10097967f8f7ab1c3260",
       "mode": 420
@@ -1467,7 +1863,7 @@
       "mode": 420
     },
     "src/platform/windows/windows_d3d.hpp": {
-      "sha256": "42459fa04b8d87c084404037ec00591c0da099dd06aa481e1ae479b11fbbaaf2",
+      "sha256": "57e16522b81320d1e4895f1d49218df7cef36607947318b80d2531ed3e592151",
       "mode": 420
     },
     "src/platform/windows/windows_d3d_export.cpp": {
@@ -1599,11 +1995,11 @@
       "mode": 420
     },
     "src/platform/windows/windows_qt_ports.cpp": {
-      "sha256": "a662d7b62554f5741c260e4b7d64b4376ad10300acc88666a8996cf6a347076e",
+      "sha256": "b0410d349faaedb1f45329d5b95958679c9111d528be029e56a1fd347f081e92",
       "mode": 420
     },
     "src/platform/windows/windows_qt_ports.hpp": {
-      "sha256": "bfa95644f7e03b4ca2a18b42116f8f2fef6da95ba8f4d5c904847cd5648764d0",
+      "sha256": "b52c8da06de8d00024305839c00f1942c349e4f25f30ecb7e78c5088fcdb2e6f",
       "mode": 420
     },
     "src/platform/windows/windows_qt_save_feedback.cpp": {
@@ -1707,23 +2103,23 @@
       "mode": 420
     },
     "src/platform/windows/windows_recording_audio.cpp": {
-      "sha256": "b7bf35f9e3f4b40703caea2830816654a7ce6ae2457dde3b3dfc457115a8637c",
+      "sha256": "38302c8564ece90c4ec67fe5752a00d9f1a2922f58e3faceb2654e892f99614d",
       "mode": 420
     },
     "src/platform/windows/windows_recording_audio.hpp": {
-      "sha256": "e7d177c6dcf31757e98047663613b8c9e7723e3533ba3f3a8595fe9e8706425b",
+      "sha256": "b91a9e74871d6b61865e35c9b25d611b28b1a51e1a9f6d4c9d5ec51cbec8be68",
       "mode": 420
     },
     "src/platform/windows/windows_recording_candidate.hpp": {
-      "sha256": "1322674644d489490bca666da29be914935206ddc6eb3bb2dfb701736b8587b4",
+      "sha256": "ca5da5c1d838064976134288de0fc746da89a4cf8f541024a7adf44e1fea4d49",
       "mode": 420
     },
     "src/platform/windows/windows_recording_mp4.cpp": {
-      "sha256": "c6f9fb9af1b5c72b91a100ec4445f2ead38a21233399098f022086af9d2fbae5",
+      "sha256": "f201715ab1b5dcfa0d469bda36bf19faf2313f1c1b7218c49edf698f8023f7d6",
       "mode": 420
     },
     "src/platform/windows/windows_recording_mp4.hpp": {
-      "sha256": "baa1165413f4ae6cab1ed9f9d00d939a7551b7dbcfdd3c338ef5529ae5ec7162",
+      "sha256": "a9268ca418df65c64c946fd2478ae2ef0b4010bd6d4db397745fc57a95c8506a",
       "mode": 420
     },
     "src/platform/windows/windows_recording_nvencode_api.hpp": {
@@ -1731,23 +2127,43 @@
       "mode": 420
     },
     "src/platform/windows/windows_recording_port.cpp": {
-      "sha256": "eb885572e84555a1525ef36ba4a7174e7895d816240eea49bdfc9c7622c72c3c",
+      "sha256": "0e6c67e999656e34885997f9e11ba92e3256736c9ebac3a70c77037f5d0daf78",
       "mode": 420
     },
     "src/platform/windows/windows_recording_port.hpp": {
-      "sha256": "416712d68e543456505563ac4093221b1a724a36344c5faa1c21cb8b57e78d3e",
+      "sha256": "c5ad05989630507d40a55591a10b2faa686d41b20138b6aab3c51c0411c8b256",
       "mode": 420
     },
     "src/platform/windows/windows_recording_qsv.cpp": {
-      "sha256": "4d41f22a97a28f4f9ffee05a6ae7aec5ab9707be8e86a1b62e9cd4ce865f6609",
+      "sha256": "fc1382f1a2bdf9b6b9cc3b6a19ab4c75415e45c4d196b1f40da14a2f430a1225",
       "mode": 420
     },
     "src/platform/windows/windows_recording_qsv.hpp": {
-      "sha256": "1489a9ea3d7f995f94b918a49491795b9b3708cf2330b575c684cd5c4ad6b694",
+      "sha256": "0310bd27efcad2b9ebecfefda5e3ed63cb791529b7591e0f1666b0b58206a4ba",
       "mode": 420
     },
     "src/platform/windows/windows_recording_recovery.hpp": {
-      "sha256": "ca9d3b9c563f0c3e5e78dd84490055c3224144999e4ceaa97f7156252ebe4806",
+      "sha256": "9df0167f256fcbf67d15e6418dc18dd71cca3fe140133a1daf597963ff894467",
+      "mode": 420
+    },
+    "src/platform/windows/windows_recording_sources.cpp": {
+      "sha256": "77e4e19fd472dd7551302049538bd95980c5b7b695bf3541f459530fafdbeb19",
+      "mode": 420
+    },
+    "src/platform/windows/windows_recording_sources.hpp": {
+      "sha256": "784ad1230c3432e867993c90f54f5f24affd76eeb32624d7ff2aadb9c7491f20",
+      "mode": 420
+    },
+    "src/platform/windows/windows_recording_sources_device.hpp": {
+      "sha256": "18c6ab3a7be4ff7688511f91dce9d52337977b9ddc717cbf9284776a1194b559",
+      "mode": 420
+    },
+    "src/platform/windows/windows_recording_spool.hpp": {
+      "sha256": "b42b757ed641e6c788896214425b724e7e9c1c877eebc1866241cba32bbf7c71",
+      "mode": 420
+    },
+    "src/platform/windows/windows_recording_timeline.hpp": {
+      "sha256": "3ea0a6df8dbb758d835e0c0ceada098171ac0f34e4cf2f12cd985c2701e109ed",
       "mode": 420
     },
     "src/platform/windows/windows_recording_trace.hpp": {
@@ -1755,11 +2171,11 @@
       "mode": 420
     },
     "src/platform/windows/windows_recording_video.cpp": {
-      "sha256": "9a6081b65645d6d46f1acc6ddf11ca69995d98b987dbb82177baeb9517d9e8ba",
+      "sha256": "f926b9d9426c5bb792a799b60dd503279e729bf1f2f5b59b1f9e8e76c852087f",
       "mode": 420
     },
     "src/platform/windows/windows_recording_video.hpp": {
-      "sha256": "372fb30c0e1feec96774bc0017afb7a73a36a31fc728e665ea8d48020bfe59fe",
+      "sha256": "2f9b47ffcfe945df848ae78cb361fe60de910168e5376b9e735405458d80b70e",
       "mode": 420
     },
     "src/platform/windows/windows_recording_video_amf_vui.hpp": {
@@ -1767,7 +2183,11 @@
       "mode": 420
     },
     "src/platform/windows/windows_recording_video_detail.hpp": {
-      "sha256": "ed138123440d415a3d909a4fa180917ff841d1e9b348520504dd09380df9c0c1",
+      "sha256": "df0af2dcf8d21fcb41d5326e33529a8adc8fb74d677a33f54fa1227c0f8dbbe7",
+      "mode": 420
+    },
+    "src/platform/windows/windows_recording_video_refresh.hpp": {
+      "sha256": "04cb28d28187bd1533314650426e897db48e6700a33110d884b4e780f579dbae",
       "mode": 420
     },
     "src/platform/windows/windows_recording_wake.hpp": {
@@ -1775,11 +2195,11 @@
       "mode": 420
     },
     "src/platform/windows/windows_recording_window.cpp": {
-      "sha256": "281f2a34543aa3c5ddcc9dcd0c447da4f35db061d7b33df4135b53bad9eba92e",
+      "sha256": "c2ac63e7aa03fb3f091163cdd987892bbfc709b87fcff02edc9faddd22d87ca6",
       "mode": 420
     },
     "src/platform/windows/windows_recording_window.hpp": {
-      "sha256": "bbef6887a7176978458ba3164deec8cdc5d1922044acadba931384f6c9e3f72f",
+      "sha256": "3174388a0c25737619d91af4d2f034b10959e5ff6a6a9ac0f2944614f1277c80",
       "mode": 420
     },
     "src/platform/windows/windows_shader_cache.hpp": {
@@ -1826,12 +2246,20 @@
       "sha256": "47ca891e86d68e83325fa0a4e2c32b3bdbcb9543d4f320db1455682bcf291f06",
       "mode": 420
     },
+    "src/ports/cast.hpp": {
+      "sha256": "c8d3b7eb4920efe426d6fd01384a564c34d324dd85a563996001df95ba33b3c9",
+      "mode": 420
+    },
+    "src/ports/cast_trace.hpp": {
+      "sha256": "7d59809a67174e25a69a94f9c6848181ebaa7740b624a5896b49ff22994893bd",
+      "mode": 420
+    },
     "src/ports/clean_composition_port.hpp": {
       "sha256": "8ec2b5d2587aa8a037afadcdc0d18e072ba28573e08be87866c28e1bc5a0a1ec",
       "mode": 420
     },
     "src/ports/diagnostics_port.hpp": {
-      "sha256": "80943f2c208bbf1bd44d8bc13d0108110733a48e247c0d879a8526035e51d99c",
+      "sha256": "94e1ddbaa774601e6b327137623e1411bd93482f0ae5a9481f41982c7c276ebd",
       "mode": 420
     },
     "src/ports/export_pixel_processor_port.hpp": {
@@ -1839,7 +2267,7 @@
       "mode": 420
     },
     "src/ports/export_ports.hpp": {
-      "sha256": "c73a12dc308c6bb21a1b168c7c62fce18be6ad424c8633fc8c709f4b06a12100",
+      "sha256": "1d98f612b11d7fca38f8504c361f8cbbe72d21d3477eea52712d9c5ed7951dab",
       "mode": 420
     },
     "src/ports/export_task_executor_port.hpp": {
@@ -1859,7 +2287,7 @@
       "mode": 420
     },
     "src/ports/recording_port.hpp": {
-      "sha256": "44889ab1d9dd67cb222219759df9ad81ac263407a9566e551e170b0bb53d4c40",
+      "sha256": "b7cacfc5951bc4f88ff160638a08af32c43a987696c80a3037a5d5ca01d61582",
       "mode": 420
     },
     "src/ports/source_range_probe_port.hpp": {
@@ -1954,6 +2382,38 @@
       "sha256": "c8d821c62994a50cd67d54fe89c7efd45fd04de2162e5aabb0e8a3c36fed0ba5",
       "mode": 420
     },
+    "src/ui/qt/cast_host.cpp": {
+      "sha256": "befb68bf275768c7868192e3246608edb4b705984efbe3383c8315f778bb19e1",
+      "mode": 420
+    },
+    "src/ui/qt/cast_host.hpp": {
+      "sha256": "f06b18238a9cd813453ab9b0be4eaf769f06764660aaf0820d0de3733f9f6503",
+      "mode": 420
+    },
+    "src/ui/qt/cast_join.cpp": {
+      "sha256": "de1c481971289b02bae48dd74987ed89e2b220bc22f856702cd635cf59099c1b",
+      "mode": 420
+    },
+    "src/ui/qt/cast_join.hpp": {
+      "sha256": "298793b0d13d9c9bd5553a555797f171fc3773076df53007721a0c407c941289",
+      "mode": 420
+    },
+    "src/ui/qt/cast_player.hpp": {
+      "sha256": "c77c76dd007a13e4d4eb08eb86ffe66e642665373d3510d6683fa7d0e68e0610",
+      "mode": 420
+    },
+    "src/ui/qt/cast_view_layout.hpp": {
+      "sha256": "f4b5747c1d63e271b06fd32ffc29e5ef0c1506e234c33fd33a4662546aaefde8",
+      "mode": 420
+    },
+    "src/ui/qt/cast_viewer.cpp": {
+      "sha256": "27f38122bb2a6c04ee5d11585871e6fa0f27181b673c91bb91444645d45fc8b1",
+      "mode": 420
+    },
+    "src/ui/qt/cast_viewer.hpp": {
+      "sha256": "164b57d0efbda12d64769a4738125f7519a5fe30aaed3a8b0a7571ed71c3983d",
+      "mode": 420
+    },
     "src/ui/qt/desktop_overlay_session.cpp": {
       "sha256": "3a00a5ea2d35f973ef8c59db0fb86022512856c7de19a28aa9860e2f968d0241",
       "mode": 420
@@ -1975,11 +2435,11 @@
       "mode": 420
     },
     "src/ui/qt/i18n/seriousshot_en.ts": {
-      "sha256": "1adb8251b54457de4f3a7b1c5f67511c04480e3f21376bc9aad2093edbea707b",
+      "sha256": "91e0002a07aab423a2d22b23987c1bf662d3987c57e0fa440cfc263cf7297ee1",
       "mode": 420
     },
     "src/ui/qt/i18n/seriousshot_zh_CN.ts": {
-      "sha256": "24c9611cfa0fca7cf4ad516bc484f7ad937ebf7930edce02bd1ec9c8f27d96af",
+      "sha256": "91104c4e2c894e670e522a161cffd9f6e5e9566c4b69ae00b99ca176bb39ddb5",
       "mode": 420
     },
     "src/ui/qt/overlay_editor_widget.cpp": {
@@ -2007,7 +2467,7 @@
       "mode": 420
     },
     "src/ui/qt/pinned_screenshot_window.cpp": {
-      "sha256": "9257425c6c76adb31cdc432423402d3293b88f8f5d16f803296a39d70d683aba",
+      "sha256": "fa47d7ae9f6f1a9876ecdb0b22b702dbeb08a2799a77a11ffd713fc03985e753",
       "mode": 420
     },
     "src/ui/qt/pinned_screenshot_window.hpp": {
@@ -2031,23 +2491,31 @@
       "mode": 420
     },
     "src/ui/qt/qt_recording_window_port.hpp": {
-      "sha256": "1b61836fcb8f80ed9637557da3bfd8abda48e226f5490ae4c598592429d6c49a",
+      "sha256": "5f65c8b760ca8e13d1a2a026bbabd724e06475a9175a010182163dc6150478b3",
       "mode": 420
     },
     "src/ui/qt/qt_window_activation_port.hpp": {
-      "sha256": "dbdac4faec62810bc4fd3703fac05bf3ea976ea8fd9feb74f1052b7ab6196289",
+      "sha256": "ecc69aa011af57c2ae593d05a2d65413c496d369c03eb76e486f07624b27f2a3",
       "mode": 420
     },
     "src/ui/qt/reading_selector.hpp": {
       "sha256": "46c25073e723447aa08e92af0cdc372aa4acf8f35096e8df9ecd3aa2dfb2b927",
       "mode": 420
     },
+    "src/ui/qt/recording_audio_button.hpp": {
+      "sha256": "ab34411a5670b0d6451c21771002016dbfb6c1decb8b98a12ecfa5724b055c9e",
+      "mode": 420
+    },
     "src/ui/qt/recording_overlay.cpp": {
-      "sha256": "884de636edd7c7aa5e731a3c728f11f7136b3da4801aa8a4a730076c010b8408",
+      "sha256": "7bf06f1b23121e1171e23c90aaf313aa4b9e84df811281fe34958b7956af5485",
       "mode": 420
     },
     "src/ui/qt/recording_overlay.hpp": {
-      "sha256": "cc6c8c674e88a295ae18cbe2c8400aea724897d35e61c7d4fb54f35322ab3b08",
+      "sha256": "5874c84b27d4a69c6136532e5514217a72af862ec8e8bb5b66341e4ac667611c",
+      "mode": 420
+    },
+    "src/ui/qt/recording_toolbar_grip.hpp": {
+      "sha256": "245e652cd1a1554951cc9311c2f46901674fdac181b9e1620cf7b1b73e9b4ccb",
       "mode": 420
     },
     "src/ui/qt/save_success_feedback.cpp": {
@@ -2063,11 +2531,11 @@
       "mode": 420
     },
     "src/ui/qt/settings_window.cpp": {
-      "sha256": "2cd5f01ded7a30f93949a2c219cec8b5ad5c670bee2f908737a1c91c41e6d080",
+      "sha256": "b72aa23619eea78e4b7ac9b33373edf0ce51305252b33f01a2830d1bc9940169",
       "mode": 420
     },
     "src/ui/qt/settings_window.hpp": {
-      "sha256": "daee510d1474f6e34b826d226d5625ce4688be62d227e155365febc582bd2595",
+      "sha256": "bdb04d3efe01720af8062a70df41cb97ee6e853a4fece70d3e3a418eaa914a2e",
       "mode": 420
     },
     "src/ui/qt/source_presentation_controller.cpp": {
@@ -2095,7 +2563,7 @@
       "mode": 420
     },
     "src/ui/qt/toolbar_style.hpp": {
-      "sha256": "b91fe619ad2298b774bcb279b3b8757662b747e0aa81d9ecd0a206e2d1225b7a",
+      "sha256": "30343d517df603fa4527827a9d821ec1667e88336533c28d04b280fc9727b590",
       "mode": 420
     },
     "src/ui/qt/toolbar_symbol_button.hpp": {
@@ -2234,6 +2702,122 @@
       "sha256": "c2cbbe211891bdfe7a6c665ddfd9bf011e26d412c28de1551cb0e9a8f4202a56",
       "mode": 420
     },
+    "tests/cast/audience.py": {
+      "sha256": "0bfc188b8d76c795f37c3352fac632fce88a20d766ecf5d96fd0a2297aa2ccaf",
+      "mode": 420
+    },
+    "tests/cast/decode_loop.py": {
+      "sha256": "5aa653c753d8150ee092577bc8c4b1a7a733199854dd9f16a1e0bfa3bb1c87e8",
+      "mode": 420
+    },
+    "tests/cast/fixture.py": {
+      "sha256": "3a51d6f1e0c0e15b558771425c2ff6d4afa27d6f5955ac0a56929c5867c69334",
+      "mode": 420
+    },
+    "tests/cast/hold_receipts.py": {
+      "sha256": "13a9b9cde07504bf2fe9fd97b14d7e3353ecf7e6b686720b74c6257d8113b4cd",
+      "mode": 420
+    },
+    "tests/cast/macos_ffmpeg_runtime_probe.cpp": {
+      "sha256": "e8e96c56572f6dca1e76d285178b6a37cc0c28368c9bb77e0fbf055afe55adeb",
+      "mode": 420
+    },
+    "tests/cast/moon/CMakeLists.txt": {
+      "sha256": "1e39c29be9f7e9aef26368c52c3f0b3948c605e53327c6aa08fc74aa60e30e0c",
+      "mode": 420
+    },
+    "tests/cast/moon/ssm_tests.c": {
+      "sha256": "9ed63b0bfb169d3b4d13c088729c887489f123c64d6ee2f546aa1cd00f1b9a10",
+      "mode": 420
+    },
+    "tests/cast/opus_cases.py": {
+      "sha256": "82579dc75e4587be1b5b480d56652b4f7445af6b0c86442c1e30b91754344335",
+      "mode": 420
+    },
+    "tests/cast/quiet_first.py": {
+      "sha256": "ef69e369ac97a5dd113557e23fd60d9da2d8b4cc89bee88066da94a91ddf1932",
+      "mode": 420
+    },
+    "tests/cast/recovery_trace.py": {
+      "sha256": "2402072596144f1181841f787529ea411b806da53d2aa4c33068017e667d1a5a",
+      "mode": 420
+    },
+    "tests/cast/seal.py": {
+      "sha256": "ff96db61768315076a9e1332e1903c1fefff1350fe2804f33a62180df3334ea2",
+      "mode": 420
+    },
+    "tests/cast/synthetic.py": {
+      "sha256": "08f262def9513e5410b51f55d2cbb7c2c5e64819fe1f5a9fecb386d34f30ef88",
+      "mode": 420
+    },
+    "tests/cast/test_admission.py": {
+      "sha256": "745aeaf4a34f0360906a6300e6de40097eb97c41d253de38658f6398bd48cab4",
+      "mode": 420
+    },
+    "tests/cast/test_audience.py": {
+      "sha256": "0b9276ec431d190914d485fcfbea18efe9c6afe70978658cc9f3f1acd39a53a1",
+      "mode": 420
+    },
+    "tests/cast/test_budget.py": {
+      "sha256": "9557486c99e5f0f9b496f8cde150df4f96fe18d82300b652767de32f4abc5416",
+      "mode": 420
+    },
+    "tests/cast/test_hold_receipts.py": {
+      "sha256": "056c28810406df372c9973b92c423922b9d6ad32a7eba5439c08c16d4a819d46",
+      "mode": 420
+    },
+    "tests/cast/test_legacy.py": {
+      "sha256": "d6ab4e21413dcf376dae6c804efde2b8398d802b4385bda5b951acf1eaaaa465",
+      "mode": 420
+    },
+    "tests/cast/test_moon_runtime.py": {
+      "sha256": "d1a0b25dc64a760cde98c8887e619d55d665e89d70ac9a1c64afafce668030e0",
+      "mode": 420
+    },
+    "tests/cast/test_receipts.py": {
+      "sha256": "b1a13c5192bee30e74c5505dc96db7d788b6eb04bf688eca30c378a3b0a66651",
+      "mode": 420
+    },
+    "tests/cast/test_recovery.py": {
+      "sha256": "24a454534587f83c33b9000383327a1ef953d7c97bab1785be3c55bf338fbf66",
+      "mode": 420
+    },
+    "tests/cast/test_recovery_trace.py": {
+      "sha256": "3b4175284de5ad047594360f79e7aa2e91587e3941cd4ff7aededd796a15927a",
+      "mode": 420
+    },
+    "tests/cast/test_routes.py": {
+      "sha256": "79b846a4d52e511e09538b442da04e907a3ab15a58b50f64c9bb04ecaaad9d78",
+      "mode": 420
+    },
+    "tests/cast/test_ssm_transport.py": {
+      "sha256": "2d37c0b4713c8802c0bf00d90fdb219f59d4d698841c2eecc740f3d78f00cacc",
+      "mode": 420
+    },
+    "tests/cast/test_wire.py": {
+      "sha256": "e7641c4bcf939dca36eb9fec8b992f074909cf56bdf4683be09662c9c9b01b11",
+      "mode": 420
+    },
+    "tests/cast/test_worker.py": {
+      "sha256": "222ddc74e8e0a8c2866981c54a62d38ad9080bd6fd83d4c4253e952fe54a236c",
+      "mode": 420
+    },
+    "tests/cast/visual.py": {
+      "sha256": "d3984f368f309e07e3c86fc833f74ee849a0e8d123faaff7a30829a35cf3f346",
+      "mode": 420
+    },
+    "tests/cast_trace_tests.cpp": {
+      "sha256": "8ebe26e9c65cf10eb03d6ec0c2efdebc61ccecc2785d58c417fc523e912422a7",
+      "mode": 420
+    },
+    "tests/cast_transport_tests.cpp": {
+      "sha256": "69a45a679423042aeef749fe35ac088ca3c60cb41950552eb7e3255c7fe29730",
+      "mode": 420
+    },
+    "tests/cast_ui_tests.cpp": {
+      "sha256": "5b1d74ac2d3a606f06bce394778153e4695560c22377dcb6ddef23875f72baac",
+      "mode": 420
+    },
     "tests/clean_content_tests.cpp": {
       "sha256": "0117a32a3a03a730c2270178c8c7fbca8d0e5e0245cfbdda6f62a2002c8ccdf7",
       "mode": 420
@@ -2322,6 +2906,114 @@
       "sha256": "33f4ec51280552ef2b2aac98814d452077df2741aa617ba67f893b67d827b56b",
       "mode": 420
     },
+    "tests/macos_cast_admission.hpp": {
+      "sha256": "7d4eb3e7bccc4d61efc9293b3e6091cb63f0cc2a6f93019f9c893b53a032bac3",
+      "mode": 420
+    },
+    "tests/macos_cast_admission_moonlight.hpp": {
+      "sha256": "729bc884edb7d2a32ed117cde35d4e6feb5f349cfc07c3039e96886215837844",
+      "mode": 420
+    },
+    "tests/macos_cast_audience.hpp": {
+      "sha256": "c525f30698b35a97a124794f8fded4e2c0e4aad51448bde7d8c4b92bf6763e0f",
+      "mode": 420
+    },
+    "tests/macos_cast_clock.hpp": {
+      "sha256": "9de02f8b49eac4cfe06c4326452b970094d0f661a8c7e6aa9305366218ac5b3d",
+      "mode": 420
+    },
+    "tests/macos_cast_ffmpeg_faults.mm": {
+      "sha256": "5bc50cc10078d4e829711c76548e191f1bf7f6515114e46b0bbe1d9be671a6fc",
+      "mode": 420
+    },
+    "tests/macos_cast_ffmpeg_tests.mm": {
+      "sha256": "bb8daea2c5e4cc859a210a10c5459eff7419a1f0795a267e4ca190c27ab2f70c",
+      "mode": 420
+    },
+    "tests/macos_cast_live.mm": {
+      "sha256": "f6c3a3091140866aed4d5168789da98002fcafb093e1ab61f3e4a5816a5c736d",
+      "mode": 420
+    },
+    "tests/macos_cast_live_checks.hpp": {
+      "sha256": "1612859f7f400fcf295388bd9c5fa85866310b3a2c4ca304841412495d5dbdde",
+      "mode": 420
+    },
+    "tests/macos_cast_live_source.hpp": {
+      "sha256": "fb181d9811be8adb4187451bccf130268f58ac7ff752cc2c1aeedd9c96ead19c",
+      "mode": 420
+    },
+    "tests/macos_cast_live_transport.hpp": {
+      "sha256": "d1d22313b9e98137eb30c63077be7a7954e080ff24cd443920ff676b420688c1",
+      "mode": 420
+    },
+    "tests/macos_cast_live_trial.hpp": {
+      "sha256": "0cde52b2beab00ae4cc9f6f7173d65a5d3e5b2e7ada2ee0424cb7b564844ae93",
+      "mode": 420
+    },
+    "tests/macos_cast_live_viewer.hpp": {
+      "sha256": "5123565773b9f541144dee86237db565136ad0e14dd24bca825724d81076972f",
+      "mode": 420
+    },
+    "tests/macos_cast_mix.hpp": {
+      "sha256": "392364012d83047cd2550293658b22b1404850b3475b28ef21dea50c8a502212",
+      "mode": 420
+    },
+    "tests/macos_cast_mix_boundary.hpp": {
+      "sha256": "a3be8e7f28f5d4d6a765853b87c8eebe91a5d5211b0316c8499f19e1201c97f3",
+      "mode": 420
+    },
+    "tests/macos_cast_mix_limits.hpp": {
+      "sha256": "8e17ec3d1e91fc7f19547bb9ee949bea632b78826eeb95ce24192b9d9b541ae3",
+      "mode": 420
+    },
+    "tests/macos_cast_mix_output.hpp": {
+      "sha256": "c56f91548763a7beba7d971de711f31fdb5b78101d951c5eda71b6d21b1caebd",
+      "mode": 420
+    },
+    "tests/macos_cast_moon_loop.hpp": {
+      "sha256": "bb1ce89af0da42af3acff74c9f4523bd64de0bcfc73ee190bad70f15a44bf7ea",
+      "mode": 420
+    },
+    "tests/macos_cast_moon_source.hpp": {
+      "sha256": "7536abd6c7785a3ea05ef44feb9885f9372dbbeac315563134a936de68018b6f",
+      "mode": 420
+    },
+    "tests/macos_cast_pacing.mm": {
+      "sha256": "e258e8dc31694624e4574206ca01845e1432a433e922d4c3ab90cf2da330b9df",
+      "mode": 420
+    },
+    "tests/macos_cast_pacing_cases.hpp": {
+      "sha256": "febda81e60fc1dba3b7eacf07836f5d8012672361de49d1706b599071c9b5e6c",
+      "mode": 420
+    },
+    "tests/macos_cast_pressure.mm": {
+      "sha256": "f7d6fbf24d3add2631194dc8827c6601fdfa39ca6686aa5f55170d0703a7bba5",
+      "mode": 420
+    },
+    "tests/macos_cast_samples.hpp": {
+      "sha256": "58463ca2e0b227a24bcba7b9f87fac70035d74222797a250e0c4428106dfeb17",
+      "mode": 420
+    },
+    "tests/macos_cast_tests.mm": {
+      "sha256": "50b17ccc63f089b39515e8137b3e3d17384e9f0dc7f3c28d6f0a04d5feafa726",
+      "mode": 420
+    },
+    "tests/macos_cast_tone.hpp": {
+      "sha256": "f3cef0530d965d4c7644eab61e26c44ef0926d0bf370456709afe3e5502d1906",
+      "mode": 420
+    },
+    "tests/macos_cast_trace.hpp": {
+      "sha256": "45c820364f0434ccfd7371443666aa6bd7b2c7ddae2abf03fa1ce108cb43d6b8",
+      "mode": 420
+    },
+    "tests/macos_cast_trace_cases.hpp": {
+      "sha256": "a2c8b0419f9ab19f61cb5de5956b85f7f3e46bc79f88ba792168afc4c0b2b934",
+      "mode": 420
+    },
+    "tests/macos_cast_view.mm": {
+      "sha256": "644693970c3770fe22227484365a0944b04feee067f23b909aee81e227fd2d89",
+      "mode": 420
+    },
     "tests/macos_clipboard_tests.mm": {
       "sha256": "8ee20576db83a97f9efbfa0b9844dec4068b02436898d99f7a359632d2800205",
       "mode": 420
@@ -2354,6 +3046,14 @@
       "sha256": "baeb378ad7682a9217456f4324bedfc0b022b8caec60aab5beb6415cc5fe1b1c",
       "mode": 420
     },
+    "tests/macos_microphone_fixture.hpp": {
+      "sha256": "f6dff517bdd53dd662704208bc4bee18a6c2caa6f11e09bdfb795b4f53c93191",
+      "mode": 420
+    },
+    "tests/macos_microphone_tests.mm": {
+      "sha256": "42762293644c19cb13f907b3f8462eeaee6e7eb2666d0e48757f40bcb083461e",
+      "mode": 420
+    },
     "tests/macos_native_ui_test_support.hpp": {
       "sha256": "9456959d138da6a145792c02cfdafe39f41a0da377eeeb1d8fca3ab30b0aa2b6",
       "mode": 420
@@ -2363,7 +3063,7 @@
       "mode": 420
     },
     "tests/macos_pinned_screenshot_tests.mm": {
-      "sha256": "bc8e1440b9f67f65e620c62400394820d72b33ac243e672e2adf7433cef540f4",
+      "sha256": "ace5a7bcb48dca68f1f6bc09ceb76886e1c6a243417e4a3d067d3159cad8b5f3",
       "mode": 420
     },
     "tests/macos_preview_presenter_port_tests.cpp": {
@@ -2391,15 +3091,19 @@
       "mode": 420
     },
     "tests/macos_recording_controls_audio_tests.mm": {
-      "sha256": "d55f87e527dd2c2a51021a512858dd1f8bf51cdefeb0771628295f99790f08a6",
+      "sha256": "fb5327584e6d07aa27ccb62467dac53cc96422f334cf9bbdab760c8713edb76e",
+      "mode": 420
+    },
+    "tests/macos_recording_reference_white.hpp": {
+      "sha256": "2ccd0c4f3e3d3ef5c196f5979d2b83ae1f3c0480a21799442b23e81cf147a742",
       "mode": 420
     },
     "tests/macos_recording_stop_window_tests.mm": {
-      "sha256": "8ba89578f295384a0b389a952b586ccc4e5a9a17ca6d37d816e07f64d668e0fc",
+      "sha256": "f0d8df51fde3f8bf5823595548eda4621c331dd7611a8bf1be0d7e7513428a88",
       "mode": 420
     },
     "tests/macos_recording_writer_tests.mm": {
-      "sha256": "32ffd2eb7d7973b9e90b37f5a5cb3dc52127dc7aff6f8301e707ad930bc5d2e1",
+      "sha256": "04b8a76beea16aed10307cd767a37aa988b2f475971737daa4fc95a7cdd3ca8c",
       "mode": 420
     },
     "tests/macos_source_presentation_tests.mm": {
@@ -2447,7 +3151,7 @@
       "mode": 420
     },
     "tests/pinned_screenshot_tests.cpp": {
-      "sha256": "23e3710408df885fa56cd3ef88b66c150ae1a2816560c97a1e7d83b3382c4e3a",
+      "sha256": "a4247c64bc745e8f1698bb13022d9a5850d3fdd1113b45728769b1365c9e8a29",
       "mode": 420
     },
     "tests/png_encoder_tests.cpp": {
@@ -2479,11 +3183,11 @@
       "mode": 420
     },
     "tests/qt_session_diagnostics_port_tests.cpp": {
-      "sha256": "a3baac4fc4c4384ba64096ff8b2ff33f184e468b7df4e12e3fc149f7fa75026e",
+      "sha256": "6c561e88fa8754430e2e7ce8b6439a956782ae845a68de8b1e01f32dd8f19919",
       "mode": 420
     },
     "tests/qt_settings_store_port_tests.cpp": {
-      "sha256": "7d57415c83e71ec0a5dccdb2b3386e63a374b0cbb4db325bc639e64b27595727",
+      "sha256": "7b7c641ae0d5715aed47bcf0255e8ca44bbc21fd3317bb1e30594c21c455f82e",
       "mode": 420
     },
     "tests/qt_test_input_platform_adapter.hpp": {
@@ -2494,20 +3198,24 @@
       "sha256": "5995d730e3df452af167419a433dd19d8a11766c8517d9d0fbeb6986df1526e6",
       "mode": 420
     },
+    "tests/recording_lifecycle_tests.cpp": {
+      "sha256": "7edc32a5ac59f4c5fa49499c930f0d5ea73ff4f2687a9ce3ad8e6b7f923670ef",
+      "mode": 420
+    },
     "tests/recording_media_tests.cpp": {
-      "sha256": "be9b443b31c18c10e44462d3012b12f52b35ff6f19f793eb088d3f77ff38e9cf",
+      "sha256": "12a06cfc0d9193a4eae92ae3897bf263fac4537321dc43c554142520394c4d71",
       "mode": 420
     },
     "tests/recording_overlay_test_support.hpp": {
-      "sha256": "fd91c327825011d966051807aa1b59c8ad845b1a7d75deef38c868a721c5d931",
+      "sha256": "a0d16bdb5ec7ef3e820ae712c00c050a160f62f409218e9112025e5a639063e4",
       "mode": 420
     },
     "tests/recording_overlay_tests.cpp": {
-      "sha256": "a2cafa67037552f75b96eb09a1774583a80ef37d8ce1dee5942dcbb831184147",
+      "sha256": "2a699848cf110c44c2e1699419f91ac9b0b39e9d0edac42b3551164c16f7ca21",
       "mode": 420
     },
     "tests/recording_session_tests.cpp": {
-      "sha256": "d198cdab47e3ccb95c10646b6968a2c6e2ab43650bb65463b5a6bea76e8b23bd",
+      "sha256": "fec06d549d8e83d21f62f865c9b69385aedeb9439d32f9b5467ebe7cb0276fa7",
       "mode": 420
     },
     "tests/save_success_feedback_tests.cpp": {
@@ -2523,11 +3231,11 @@
       "mode": 420
     },
     "tests/settings_window_tests.cpp": {
-      "sha256": "05a26a6271d2bea1a8466afadd083b8ae6b8bdd590d165bcf01ad25ea6d31563",
+      "sha256": "68c23fb91b25b8d1fc97c638c62b84fe1f1a5d49462ae3169887ec242807f169",
       "mode": 420
     },
     "tests/settings_workflow_tests.cpp": {
-      "sha256": "2b7f5afc48ed31c179812b93abea6285e6970532dfb6d45cffe4ad2feeeb236f",
+      "sha256": "64d9768c9a8969b765c9669b0ba7bacb9d92ab8a2d9dd6183350b2b4e2359609",
       "mode": 420
     },
     "tests/software_metadata_test_support.hpp": {
@@ -2658,6 +3366,150 @@
       "sha256": "1672f274723948deef9ad1f7aa41710a87dd34c7d21a6e2410d2bac003e2927f",
       "mode": 420
     },
+    "tests/windows_cast_audio_boundary.hpp": {
+      "sha256": "cc118242693ecb43217ea497a9581be86cbf7b7d93d09fb21e99710c2d865c1b",
+      "mode": 420
+    },
+    "tests/windows_cast_audio_tests.cpp": {
+      "sha256": "d99ca67d980613abb75a59f4258a3e621681fb69d78911431257794581513d4e",
+      "mode": 420
+    },
+    "tests/windows_cast_chart.py": {
+      "sha256": "5bbfeb65c7e582f0cc4d53c44a05169549b7e48f27d63f9855996ddda3129ac3",
+      "mode": 420
+    },
+    "tests/windows_cast_encode_tests.cpp": {
+      "sha256": "97b237b5b13d3dff8b454b1e15889de0c48ad937f7f27b3fc524c8db9bd51451",
+      "mode": 420
+    },
+    "tests/windows_cast_encode_verify.py": {
+      "sha256": "85452c534fa52752783f522ab7191b28e7e81800d46b46d2d683f081498f330a",
+      "mode": 420
+    },
+    "tests/windows_cast_host.py": {
+      "sha256": "b51c18bbff3dc09d2d90198851d20565be8efbf5e1c197d2ff64e7e6050cafd2",
+      "mode": 420
+    },
+    "tests/windows_cast_join.py": {
+      "sha256": "b2343ef0ae16aa220918e7d48832666a82fb51ef19b4a03d6914c1e569b0fac9",
+      "mode": 420
+    },
+    "tests/windows_cast_layout_cases.hpp": {
+      "sha256": "5c6a1f21cb17a93488605e2e721ff85cd001ca8bed73a76b732afbd3313daaf9",
+      "mode": 420
+    },
+    "tests/windows_cast_moonlight_player_tests.cpp": {
+      "sha256": "ee77d2fe4211fd3e0b48b66f107c4d516f6ceee0c1e4162417f28c35a76ff471",
+      "mode": 420
+    },
+    "tests/windows_cast_moonlight_video_tests.cpp": {
+      "sha256": "0e5935717fa3e73a5b5004a2e38a37e749ccfd91e3b28977cd71eb00a9de4418",
+      "mode": 420
+    },
+    "tests/windows_cast_neighbor_tests.cpp": {
+      "sha256": "2448fb911be8347525fc12c358f7ca5821181e90c494fc9be14d60b228a01199",
+      "mode": 420
+    },
+    "tests/windows_cast_pacing.cpp": {
+      "sha256": "a2f14365d3aae7ff42c4720d963a8b3914f2aec10b4f716ad40c07651e1940ea",
+      "mode": 420
+    },
+    "tests/windows_cast_pacing_chart.hpp": {
+      "sha256": "732c78f007aa750b4070789f554d2d8e6b931f862b351603c4c5b4c299f3540f",
+      "mode": 420
+    },
+    "tests/windows_cast_package_tests.py": {
+      "sha256": "cd1b926daeea9517d7da61cfb0597b3e90accee6aac5b01cf4c8e9deb5443dcb",
+      "mode": 420
+    },
+    "tests/windows_cast_package_verify.py": {
+      "sha256": "729f44aba81361e2e9f628ce4182a2bb8f32759e59bb4b8efa19b8137e8f379a",
+      "mode": 420
+    },
+    "tests/windows_cast_pipe.py": {
+      "sha256": "f4320bf1916dad0f8a0cecd56e061d12a945244bd2620376717896cd7329a120",
+      "mode": 420
+    },
+    "tests/windows_cast_pipe_dynamic.hpp": {
+      "sha256": "31afcbe36b9e167a7d8d5aaafaf63b6cc19bfd8020c0f3d0f8e22447dcc59227",
+      "mode": 420
+    },
+    "tests/windows_cast_pipe_tests.cpp": {
+      "sha256": "dc21ffcbbf91c62164f11c32f2a2e68b44a9988ff3c008f0a9dd4ef9965deac5",
+      "mode": 420
+    },
+    "tests/windows_cast_player_tests.cpp": {
+      "sha256": "462eef11d618e404e152643bf4a3ac5aa659af2785001b47bd6df5f6f6331393",
+      "mode": 420
+    },
+    "tests/windows_cast_protection_tests.cpp": {
+      "sha256": "b3ee0e22724bf630ca47028ccbe3232c47b009d0054b9a42e61095c5fc2492a7",
+      "mode": 420
+    },
+    "tests/windows_cast_quiet.cpp": {
+      "sha256": "dbb50200b5a233fd25a7e0b2b9bc2a19b568f3bf5e54aab542d6f63ea46db4c1",
+      "mode": 420
+    },
+    "tests/windows_cast_quiet.py": {
+      "sha256": "4afed5b610212c12e9e380ff7df529f843726db5333cc965afb458ff7208dad3",
+      "mode": 420
+    },
+    "tests/windows_cast_quiet_verify.py": {
+      "sha256": "65e055ea5a79bcbe5d8f5ea92b587aecdc192febfb575b91536a723b3d77cc66",
+      "mode": 420
+    },
+    "tests/windows_cast_recovery.hpp": {
+      "sha256": "6dc550b8e819b0cacf32245d36f759cd81d329969e8f7bb0b3b1d53996caed0d",
+      "mode": 420
+    },
+    "tests/windows_cast_retire_tests.cpp": {
+      "sha256": "412ff472710f8a9824f298f75e2f7a7e6f1d16922e88fa2fa760820b0fff7d82",
+      "mode": 420
+    },
+    "tests/windows_cast_sender_tests.cpp": {
+      "sha256": "230d88cc86fdcaa1dfd3e8b988f8cebfd19820e4362d230be40a4f911e651ca6",
+      "mode": 420
+    },
+    "tests/windows_cast_settings_verify.py": {
+      "sha256": "060dc20e7adf12eaee9ac83d86411acc6fe80c9936fe16c68d1e2e31a6686475",
+      "mode": 420
+    },
+    "tests/windows_cast_slow_verify.py": {
+      "sha256": "b669d3ad2529325c16a07a036000b1fc7ab536aa769189fd10a959feb7616578",
+      "mode": 420
+    },
+    "tests/windows_cast_source.hpp": {
+      "sha256": "f284d37607c07a668d697c4b6c847459f32b39073ccfee2cab5c53b0bb3788d3",
+      "mode": 420
+    },
+    "tests/windows_cast_ssc2.py": {
+      "sha256": "5d271d061a7a2a9cf24075002b93706ad2e0779e04e3c2d5aff3897b33c9d260",
+      "mode": 420
+    },
+    "tests/windows_cast_ssc2_verify.py": {
+      "sha256": "2464e974537e02497fc5c6f7fd0e05d85b68cf4f983caadab147a690495d2c74",
+      "mode": 420
+    },
+    "tests/windows_cast_surface_tests.cpp": {
+      "sha256": "409e9175d9e626aea91c23dc70293dc5a26096e63d1ae7387e18d6763f06536b",
+      "mode": 420
+    },
+    "tests/windows_cast_video_tests.cpp": {
+      "sha256": "b714859978f3bfe507a68a5151c0cf7216214ca3c093c6c50e871b429164ede7",
+      "mode": 420
+    },
+    "tests/windows_cast_visible.cpp": {
+      "sha256": "e1f1a1e0978cd15dd91cb88a57bc8ffa1585faf03f9a7ef48864126ea4f05751",
+      "mode": 420
+    },
+    "tests/windows_cast_visible.py": {
+      "sha256": "b5aeec9bf8ab6466398fc932a5ea73a2e31dcfff12ce5907c4e90b0454097923",
+      "mode": 420
+    },
+    "tests/windows_cast_wall.hpp": {
+      "sha256": "fad791721b016085ac29435097ccfb72d38d170dbad562dbddc4bc2936e2aeb5",
+      "mode": 420
+    },
     "tests/windows_color_tests.cpp": {
       "sha256": "de322ab95dab56e7c928ad4382eb9819e0087af48483e92e258cf1cf2b7111e0",
       "mode": 420
@@ -2731,7 +3583,7 @@
       "mode": 420
     },
     "tests/windows_pinned_screenshot_tests.cpp": {
-      "sha256": "5ddfea85b0e1e7b291d04e523fdaddab9e518492899019213f6f4e51822b0d1c",
+      "sha256": "d314752a364996c5891a1a49fae1beacf7bcaad8821782f2ce1fc3a2d828c1e5",
       "mode": 420
     },
     "tests/windows_preview_upload_tests.cpp": {
@@ -2743,23 +3595,39 @@
       "mode": 420
     },
     "tests/windows_recording_audio_tests.cpp": {
-      "sha256": "b8f7d04e8d85c0cbb26104b73f7104dad4b22fb3ac950319e28378af8cc35766",
+      "sha256": "133ee67513b3e5e42bae56f7ebc80ac203e28aa4b1892a3273927c28d5869e07",
       "mode": 420
     },
     "tests/windows_recording_port_tests.cpp": {
-      "sha256": "4d4f061e109e9187540e61abb769916def9b89625c40727aa91d1bb26c2ea459",
+      "sha256": "c316b3df56d2092acd36ea42b227069fab35aeefabfd9de896b5b0f1691b9b20",
       "mode": 420
     },
     "tests/windows_recording_qsv_tests.cpp": {
-      "sha256": "04cae95c2f97e7bbc6aa10e3b1524e0e43904e3580282d6aefcfd213b535859f",
+      "sha256": "d55537a24cc82234458663a4646697fdef02554473ccdb9945b402c00946dbda",
+      "mode": 420
+    },
+    "tests/windows_recording_sources_tests.cpp": {
+      "sha256": "2b8937c52fd745aad1c5b515b513a3009877bf694b919959d91507825a01db64",
+      "mode": 420
+    },
+    "tests/windows_recording_spool_tests.cpp": {
+      "sha256": "44e1c7c00d99cd78c1419498ed1bcb2973a91fdd350dea1b50999687f2abffc0",
+      "mode": 420
+    },
+    "tests/windows_recording_spool_verify.py": {
+      "sha256": "3d72d4fd20b9e05c75e5f16ff44cda89599da862bd57740051d63b586cb82d36",
       "mode": 420
     },
     "tests/windows_recording_video_tests.cpp": {
-      "sha256": "6654c9d275ba201a8af929593120e5e9502096c182ad079b7f88b19e107c5257",
+      "sha256": "81fe0586e3ecb4c8e1088dac7737eb30bab44b5aa67437bd3c440bb8ab1ecf18",
       "mode": 420
     },
     "tests/windows_recording_window_tests.cpp": {
-      "sha256": "16f837567b2c5d4c55b1a7894ee3112d069c61830f804731cebc8a658775b27f",
+      "sha256": "e186177251f18f38029672052c71d41154f2ef3fb704a4f17343a2b45fd43fc9",
+      "mode": 420
+    },
+    "tests/windows_release_package_tests.py": {
+      "sha256": "42acc40631fa185bc7e7c4a563f624f21fa4197cb7ae0c007ce460365bc70965",
       "mode": 420
     },
     "tests/windows_shader_cache_tests.cpp": {
@@ -2847,7 +3715,7 @@
       "mode": 420
     },
     "tools/macos_qt_overlay_poc.mm": {
-      "sha256": "d5d17f1841c4eb49bb2701501ecdee62b8a6d9425cace8c8354c9e959667714b",
+      "sha256": "845411f6fe6630d6f4cca2ce1c51947bea2787d423f74c9e3541a9c0fa6ca37f",
       "mode": 420
     },
     "tools/macos_window_catalog_probe.mm": {
@@ -2899,7 +3767,7 @@
       "mode": 420
     },
     "tools/windows_app.cpp": {
-      "sha256": "671b12b502ee4c5bd0a992ef3304cae0085a7bbfe8e221d74b9de6369822bfc6",
+      "sha256": "6891bf9e616aae2f21b0b036ff942cc79ae3ffaddc8339e8c67d60ff5cbcbc10",
       "mode": 420
     },
     "tools/windows_capture_probe.cpp": {

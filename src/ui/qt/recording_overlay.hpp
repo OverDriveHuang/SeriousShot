@@ -14,6 +14,9 @@ class QToolButton;
 
 namespace hdrshot {
 
+class CastHost;
+class RecordingAudioButtons;
+struct RecordingAudioAction;
 class ToolbarComboBox;
 class QtWindowActivationPort;
 class QtRecordingWindowPort;
@@ -71,6 +74,11 @@ class RecordingOverlay {
       std::function<void()> open, std::function<void()> resume_settings);
   [[nodiscard]] std::function<void()> prepare_hotkey(HotkeyClock::time_point pressed,
       std::function<void()> open, std::function<void()> resume_settings);
+  [[nodiscard]] std::shared_ptr<RecordingInterruptRoute> interrupt_route() const {
+    return session_.interrupt_route();
+  }
+  void interrupt(RecordingAudioScope, RecordingClock::time_point at,
+      RecordingStopReason reason = RecordingStopReason::display_changed);
   void interrupt(RecordingClock::time_point at,
       RecordingStopReason reason = RecordingStopReason::display_changed);
   void update_displays(std::span<const RecordingScreen>, RecordingClock::time_point at);
@@ -81,7 +89,10 @@ class RecordingOverlay {
   [[nodiscard]] bool selecting() const;
   [[nodiscard]] bool recording() const;
   [[nodiscard]] bool busy(std::optional<HotkeyClock::time_point> pressed = {}) const;
-  void set_diagnostics(DiagnosticsPort* port) { session_.set_diagnostics(port); }
+  void set_diagnostics(const std::shared_ptr<DiagnosticsPort>& port) {
+    session_.set_diagnostics(port.get());
+    cast_diagnostics_ = port;
+  }
 
  private:
   class Surface;
@@ -110,7 +121,8 @@ class RecordingOverlay {
   void finish(const RecordingEvent&);
   bool place_toolbar();
   QRect place_panel(QWidget&, QFrame&, QLabel&, bool active_hud);
-  void place_hud_actions(const QPoint& hud_origin);
+  void move_hud(QPoint position);
+  void place_hud_actions(QPoint hud_origin, bool prepare_windows = true);
   void hide_hud();
   [[nodiscard]] bool border_protection_ready(const RecordingSessionState&) const;
   void prepare_protection(const RecordingSessionState&);
@@ -127,8 +139,11 @@ class RecordingOverlay {
   void activate(QWidget& window);
   void focus_selection();
   [[nodiscard]] bool selection_suspended() const;
-  [[nodiscard]] bool can_start() const;
-  void start_recording(OperationId);
+  [[nodiscard]] bool can_start(bool share = false) const;
+  void request_audio(const RecordingAudioAction&);
+  void wait_for_cast_drain(std::function<void()>);
+  void retire_cast();
+  void start_recording(OperationId, bool share = false);
   void update_selection_suspension();
   [[nodiscard]] std::function<void()> prepare_hotkey(RecordingClock::time_point at,
       std::function<void()> open, std::function<void()> resume_settings,
@@ -139,6 +154,7 @@ class RecordingOverlay {
   QtRecordingWindowPort* windows_;
   std::function<void(const RecordingFailure&)> report_;
   RecordingSession session_;
+  std::weak_ptr<DiagnosticsPort> cast_diagnostics_;
   std::function<RecordingHotkeyClockSample()> hotkey_clock_;
   std::vector<std::unique_ptr<Surface>> surfaces_;
   const std::shared_ptr<CatalogDispatch> catalog_dispatch_;
@@ -163,11 +179,14 @@ class RecordingOverlay {
   QWidget* toolbar_menu_{};
   QTimer menu_deactivation_;
   ToolbarComboBox* mode_{};
-  ToolbarComboBox* audio_{};
-  QToolButton* microphone_permission_{};
+  RecordingAudioButtons* audio_{};
   QLabel* summary_{};
   QLabel* waiting_{};
   QLabel* notice_{};
+  std::unique_ptr<CastHost> cast_, retiring_cast_;
+  QToolButton* share_{};
+  QFrame* share_separator_{};
+  QFrame* record_separator_{};
   QToolButton* action_{};
   QToolButton* close_{};
   QFrame* close_separator_{};
@@ -175,7 +194,8 @@ class RecordingOverlay {
   HotkeyClock::time_point shortcut_phase_entered_at_{};
   RecordingHotkeyClockSample shortcut_attempt_started_at_{};
   std::uint64_t shortcut_revision_{};
-  RecordingAudioSelection shortcut_audio_{};
+  std::array<std::uint64_t, 2> shortcut_sources_{}, audio_sequences_{};
+  RecordingAudioSelection shortcut_intent_{};
   std::optional<DisplayId> shortcut_target_;
   DisplayDynamicRange shortcut_display_range_{DisplayDynamicRange::unknown};
   RecordingRange shortcut_range_{initial_recording_range};
@@ -186,6 +206,8 @@ class RecordingOverlay {
   bool settings_active_{};
   bool starting_with_full_chroma_{};
   bool hud_dark_{};
+  bool cast_ready_{}, quitting_{};
+  QString cast_failure_;
   QTimer timer_;
   QTimer startup_;
   RecordingClock::time_point startup_deadline_;
@@ -193,12 +215,7 @@ class RecordingOverlay {
   std::optional<RecordingSelection> summary_selection_;
   RecordingFormat summary_format_;
   bool summary_fallback_{};
-  QString selection_issue_;
-  std::optional<Error> microphone_issue_;
-  std::optional<Error> system_issue_;
   QString retry_notice_;
-  std::optional<RecordingAudioSource> retry_source_;
-  bool retry_permission_{};
   QTimer save_indicator_;
   SaveFeedbackAnchor feedback_anchor_;
   std::optional<QPoint> toolbar_anchor_;

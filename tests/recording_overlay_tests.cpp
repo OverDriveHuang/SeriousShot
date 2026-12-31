@@ -1,4 +1,6 @@
 #include "ui/qt/recording_overlay.hpp"
+#include "ui/qt/cast_host.hpp"
+#include <QFile>
 #include "ui/qt/ui_language_runtime.hpp"
 #include "application/capture_interaction_session.hpp"
 #include "platform/qt/qt_capture_recording_exclusion.hpp"
@@ -8,20 +10,27 @@
 #include "ui/qt/qt_recording_window_port.hpp"
 #include "recording_overlay_test_support.hpp"
 
+#include <QAccessible>
 #include <QApplication>
+#include <QWindow>
 #include <QComboBox>
 #include <QCursor>
 #include <QAbstractItemView>
 #include <QElapsedTimer>
 #include <QEnterEvent>
 #include <QFrame>
+#include <QHideEvent>
 #include <QImage>
 #include <QLabel>
 #include <QListView>
 #include <QThread>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QScreen>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTemporaryDir>
 #include <QToolButton>
 #include <QWheelEvent>
@@ -36,6 +45,656 @@
 #include <map>
 #include <utility>
 
+namespace hdrshot {
+namespace {
+// The target moves under the pointer. Preserve the original global trajectory
+// and recalculate local coordinates for each dispatch, including release.
+void pointer_at(QWidget* target, QEvent::Type type, QPoint global, Qt::MouseButton button = Qt::LeftButton) {
+  QMouseEvent event(type, target->mapFromGlobal(global), global, type == QEvent::MouseMove ? Qt::NoButton : button,
+                    type == QEvent::MouseButtonRelease ? Qt::NoButton : button, Qt::NoModifier);
+  QApplication::sendEvent(target, &event);
+}
+
+void drag_by(QWidget* target, QPoint delta, Qt::MouseButton button = Qt::LeftButton) {
+  const auto start = target->mapToGlobal(target->rect().center());
+  pointer_at(target, QEvent::MouseButtonPress, start, button);
+  pointer_at(target, QEvent::MouseMove, start + delta / 2, button);
+  pointer_at(target, QEvent::MouseMove, start + delta, button);
+  pointer_at(target, QEvent::MouseButtonRelease, start + delta, button);
+}
+
+void check_grip(QWidget* bar, QWidget* grip, QWidget* stop, const char* separator) {
+  const auto frame = recording_test::global_rect(bar);
+  auto* line = bar->findChild<QFrame*>(separator);
+  HDRSHOT_CHECK(grip && grip->isVisible() && grip->isEnabled() && grip->cursor().shape() == Qt::SizeAllCursor);
+  HDRSHOT_CHECK(grip->focusPolicy() == Qt::NoFocus && grip->toolTip().isEmpty() &&
+                grip->accessibleName() == qtTrId("recording.toolbar.move") &&
+                !grip->accessibleName().isEmpty() && grip->accessibleName() != "recording.toolbar.move");
+  HDRSHOT_CHECK(line && line->isVisible() && line->property("toolbarSeparator").toBool());
+  HDRSHOT_CHECK(recording_test::global_rect(grip) == QRect(9, 8, 38, 38).translated(frame.topLeft()));
+  HDRSHOT_CHECK(recording_test::global_rect(line) == QRect(52, 14, 1, 26).translated(frame.topLeft()));
+  HDRSHOT_CHECK(stop && recording_test::global_rect(stop) == QRect(58, 8, 38, 38).translated(frame.topLeft()));
+  HDRSHOT_CHECK(grip->window()->childAt(grip->mapTo(grip->window(), grip->rect().center())) == grip);
+  // Both five-point gaps and the rule are passive. Dispatch to the actual
+  // child under each point on the bar, never to the adjacent action window.
+  for (int x = 47; x < 58; ++x) {
+    const QPoint local(x, 27);
+    auto* hit = bar->childAt(local);
+    HDRSHOT_CHECK(hit != grip && hit != stop);
+    if (!hit) hit = bar;
+    const auto at = frame.topLeft() + local;
+    pointer_at(hit, QEvent::MouseButtonPress, at);
+    pointer_at(hit, QEvent::MouseMove, at + QPoint(0, 23));
+    pointer_at(hit, QEvent::MouseButtonRelease, at + QPoint(0, 23));
+    HDRSHOT_CHECK(recording_test::global_rect(bar) == frame);
+  }
+  drag_by(grip, {12, 24}, Qt::RightButton);
+  HDRSHOT_CHECK(recording_test::global_rect(bar) == frame);
+}
+}  // namespace
+
+// Drive the real view from the same state notifications as the transport.
+// No network listener, screen capture, clipboard or native window is needed.
+struct CastHostTestAccess {
+  static RecordingSessionState state_for(const RecordingRequest& request) {
+    RecordingSessionState state;
+    state.phase = RecordingPhase::recording;
+    state.audio_scope = request.audio_scope;
+    state.attempt = request.attempt;
+    state.first_frame = RecordingFirstFrame{request.resolved, {}, RecordingClock::now()};
+    state.capabilities.audio = {true, true};
+    return state;
+  }
+
+  static QWidget* popup(CastHost& host) { return host.popup_.get(); }
+  static QString status(const CastHost& host) { return host.scope_->text(); }
+  static void recreate_handle(CastHost& host) {
+    HDRSHOT_CHECK(QApplication::platformName() == "offscreen");
+    const auto previous = host.internalWinId();
+    const bool visible = host.isVisible();
+    if (visible) host.hide();
+    host.destroy();
+    HDRSHOT_CHECK(host.winId() && host.internalWinId() != previous);
+    if (visible) host.show();
+  }
+  static void tick(CastHost& host) {
+    HDRSHOT_CHECK(host.timer_.isActive());
+    HDRSHOT_CHECK(QMetaObject::invokeMethod(&host.timer_, "timeout", Qt::DirectConnection));
+  }
+  static void prime(CastHost& host, const RecordingRequest& request, std::function<bool(QWidget*)> protect = {}) {
+    host.protect_ = protect ? std::move(protect) :
+        [](QWidget* window) { return !window->isVisible() && window->internalWinId(); };
+    HDRSHOT_CHECK(host.prepare_bar(state_for(request), QApplication::primaryScreen(), {10, 90, 760, 500}));
+    HDRSHOT_CHECK(!host.invite_button_->isEnabled() && !host.people_->isEnabled());
+    HDRSHOT_CHECK(host.duration_->text() == qtTrId("cast.host.preparing"));
+    HDRSHOT_CHECK(host.findChild<QToolButton*>("castStop")->isEnabled());
+    host.invite_button_->click();
+    HDRSHOT_CHECK(!host.popup_ && !host.elapsed_.isValid());
+  }
+
+  static void set_protection(CastHost& host, std::function<bool(QWidget*)> fn) {
+    host.protect_ = std::move(fn);
+  }
+  static void notify(CastHost& host, const QJsonObject& message) {
+    host.transport_.event_received(message);
+  }
+  static void invite(CastHost& host) {
+    const auto text = QStringLiteral("SeriousShot 192.168.1.20 SSC2-192.168.1.20-14000-13000-1920x1080-10-420-pq-1-") +
+        QString(32,'a') + '-' + QString(64,'b') + '-' + QString(64,'c');
+    notify(host, {{"op","ready"},{"invite",text}});
+  }
+  static void timed(CastHost& host) {
+    const auto wait = [](int ms) {
+      QEventLoop loop;
+      QTimer::singleShot(ms, Qt::PreciseTimer, &loop, &QEventLoop::quit);
+      loop.exec();
+    };
+    invite(host);
+    notify(host, {{"op","request"},{"id","a"},{"name","Viewer"},{"ip","192.168.1.222"}});
+    auto* allow = host.popup_->findChild<QPushButton*>("allow");
+    HDRSHOT_CHECK(allow && allow->isEnabled());
+    allow->click();
+    notify(host, {{"op","joined"},{"id","a"}});
+    wait(1250);
+    HDRSHOT_CHECK(host.popup_ && host.collapse_.isActive());
+    wait(450);
+    HDRSHOT_CHECK(!host.popup_ && host.live());
+    host.people_->click();
+    wait(1000);
+    HDRSHOT_CHECK(host.popup_ && host.collapse_.isActive());
+    QKeyEvent tab(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+    QApplication::sendEvent(host.popup_.get(), &tab);
+    wait(4200);
+    HDRSHOT_CHECK(host.popup_ && host.live());
+    wait(1000);
+    HDRSHOT_CHECK(!host.popup_ && host.live());
+  }
+
+  static void drag_controls(CastHost& host) {
+    // A two-row bar in the middle leaves only 138 points on the larger side
+    // after the gap. Exercise both the invitation and an overflowing list.
+    auto* grip = host.findChild<QWidget*>("castToolbarGrip");
+    check_grip(&host, grip, host.findChild<QToolButton*>("castStop"), "castGripSeparator");
+    const auto bar = host.bar_ticket_;
+    const auto selection = host.selection_;
+    const auto area = host.area_;
+    HDRSHOT_CHECK(area.size() == QSize(388, 388) && host.height() == 97 && grip->window() == &host);
+    const QPoint middle(area.left(), area.top() + (area.height() - host.height()) / 2);
+    const auto move_to = [&](QPoint point) {
+      const auto ticket = host.popup_ticket_;
+      drag_by(grip, point - host.pos());
+      host.refresh();
+      qApp->processEvents();
+      HDRSHOT_CHECK(host.live() && host.selection_ == selection && !host.source->closed());
+      HDRSHOT_CHECK(host.pos() == point && area.contains(host.geometry()) && host.bar_ticket_ == bar &&
+                    host.internalWinId() == bar->native_id);
+      HDRSHOT_CHECK(host.popup_ && host.popup_ticket_ == ticket && ticket->native_id == host.popup_->internalWinId());
+      const auto popup = host.popup_->geometry();
+      HDRSHOT_CHECK(area.contains(popup) && !host.geometry().intersects(popup));
+      const auto* anchor = host.page_ == 1 ? host.invite_button_ : host.people_;
+      const int right = anchor->mapTo(&host, QPoint{}).x() + point.x() + anchor->width() - 1;
+      HDRSHOT_CHECK(popup.right() == std::clamp(right, area.left() + popup.width() - 1, area.right()));
+      const int below = area.bottom() - host.geometry().bottom();
+      const int above = host.y() - area.top();
+      if (popup.height() + 8 <= below) HDRSHOT_CHECK(popup.top() == host.geometry().bottom() + 9);
+      else HDRSHOT_CHECK(popup.bottom() == host.y() - 9);
+      if (host.scroll_) {
+        auto* scroll = host.scroll_;
+        const int required = scroll->widget()->sizeHint().height();
+        const int room = std::max(above, below) - 8 - (popup.height() - scroll->viewport()->height());
+        HDRSHOT_CHECK(scroll->viewport()->height() == room && scroll->verticalScrollBar()->maximum() == required - room);
+      } else {
+        for (auto* item : host.popup_->findChildren<QWidget*>()) {
+          if (!qobject_cast<QLabel*>(item) && !qobject_cast<QPushButton*>(item)) continue;
+          HDRSHOT_CHECK(item->isVisible() && popup.contains(recording_test::global_rect(item)));
+          HDRSHOT_CHECK(item->height() >= item->fontMetrics().height());
+        }
+      }
+    };
+    const auto corner = area.bottomRight() - QPoint(host.width() - 1, host.height() - 1);
+    move_to(area.topLeft());
+    auto* scroll = host.scroll_;
+    auto* last = scroll->findChildren<QPushButton*>().last();
+    host.popup_->activateWindow();
+    last->setFocus(Qt::TabFocusReason);
+    qApp->processEvents();
+    auto* vertical = scroll->verticalScrollBar();
+    vertical->setValue(vertical->maximum());
+    HDRSHOT_CHECK(vertical->value() > 0 && QApplication::focusWidget() == last);
+    move_to(corner);
+    HDRSHOT_CHECK(host.scroll_ == scroll && vertical->value() == vertical->maximum());
+    move_to(middle);
+    HDRSHOT_CHECK(host.scroll_ == scroll && QApplication::focusWidget() == last);
+    HDRSHOT_CHECK(scroll->viewport()->rect().contains(QRect(last->mapTo(scroll->viewport(), QPoint{}), last->size())));
+    const auto id = last->property("ticket").toString();
+    last->click();
+    HDRSHOT_CHECK(host.guests_.back().id == id && host.guests_.back().decided && host.pos() == middle);
+    host.invite_button_->click();
+    HDRSHOT_CHECK(host.page_ == 1 && !host.scroll_ && host.pos() == middle);
+    move_to(QPoint(corner.x(), area.top()));
+    move_to(QPoint(area.left(), corner.y()));
+    move_to(middle);
+    notify(host, {{"op","left"},{"id",id}});
+    HDRSHOT_CHECK(host.page_ == 1 && host.pos() == middle);
+  }
+
+  static void exercise(CastHost& host) {
+    const auto original_bar = host.bar_ticket_;
+    const auto validate_bar = [&] {
+      HDRSHOT_CHECK(host.area_.contains(host.geometry()) && host.bar_ticket_ == original_bar &&
+                    host.internalWinId() == original_bar->native_id);
+      const auto check_child = [&](QWidget* child) {
+        HDRSHOT_CHECK(child->isVisible());
+        const QRect bounds(child->mapTo(&host, QPoint{}), child->size());
+        HDRSHOT_CHECK(host.rect().contains(bounds));
+        return bounds;
+      };
+      for (auto* label : {host.scope_, host.duration_}) {
+        check_child(label);
+        HDRSHOT_CHECK(label->fontMetrics().horizontalAdvance(label->text()) <= label->contentsRect().width());
+      }
+      std::vector<QRect> interactive;
+      for (auto* button : host.findChildren<QToolButton*>()) {
+        if (button == host.pending_ && host.pending_->isHidden()) continue;
+        HDRSHOT_CHECK(button->isEnabled() && button->focusPolicy() == Qt::StrongFocus);
+        const auto hit = check_child(button);
+        HDRSHOT_CHECK(button->height() == 38 && !button->accessibleName().isEmpty());
+        HDRSHOT_CHECK(button->fontMetrics().horizontalAdvance(button->text()) + 6 <= hit.width());
+        HDRSHOT_CHECK(host.childAt(hit.center()) == button);
+        for (const auto& other : interactive) HDRSHOT_CHECK(!other.intersects(hit));
+        interactive.push_back(hit);
+      }
+      HDRSHOT_CHECK(interactive.size() == (host.pending_->isVisible() ? 6u : 5u));
+      if (host.popup_) {
+        HDRSHOT_CHECK(host.popup_ticket_ && host.popup_ticket_->native_id == host.popup_->internalWinId());
+        HDRSHOT_CHECK(host.area_.contains(host.popup_->geometry()) &&
+                      !host.popup_->geometry().intersects(host.geometry()));
+        if (host.scroll_) HDRSHOT_CHECK(host.scroll_->horizontalScrollBar()->maximum() == 0);
+        for (auto* item : host.popup_->findChildren<QLabel*>())
+          HDRSHOT_CHECK(item->fontMetrics().horizontalAdvance(item->text()) <= item->contentsRect().width() + 1);
+      }
+    };
+    auto notify = [&](QJsonObject e) {
+      host.transport_.event_received(std::move(e));
+      qApp->processEvents();
+      if (host.live()) validate_bar();
+    };
+    const auto invite = QStringLiteral("SeriousShot 192.168.1.20 SSC2-192.168.1.20-14000-13000-1920x1080-10-420-pq-1-") +
+        QString(32,'a') + '-' + QString(64,'b') + '-' + QString(64,'c');
+    notify({{"op","ready"},{"invite",invite}});
+    HDRSHOT_CHECK(host.live() && host.popup_ && host.isVisible() && !host.pending_->isVisible());
+    check_grip(&host, host.findChild<QWidget*>("castToolbarGrip"), host.findChild<QToolButton*>("castStop"),
+               "castGripSeparator");
+    HDRSHOT_CHECK(host.invite_button_->isEnabled() && host.people_->isEnabled());
+    bool visible_ip = false;
+    for (const auto* label : host.popup_->findChildren<QLabel*>()) {
+      HDRSHOT_CHECK(!label->text().contains("SSC2") && !label->text().contains(QString(6, 'c')));
+      visible_ip |= label->text() == "192.168.1.20";
+    }
+    HDRSHOT_CHECK(visible_ip);
+    const auto capture = qEnvironmentVariable("HDRSHOT_CONTROLS_CAPTURE");
+    if (!capture.isEmpty()) {
+      HDRSHOT_CHECK(host.popup_->grab().save(capture + "-invite.png"));
+      HDRSHOT_CHECK(host.grab().save(capture + "-idle.png"));
+    }
+    auto request = [&](QString id) {
+      notify({{"op","request"},{"id",id},{"name",QString(64, 'X')},{"ip","192.168.1.222"}});
+    };
+    const auto bar = host.bar_ticket_;
+    const auto invite_ticket = host.popup_ticket_;
+    HDRSHOT_CHECK(bar->role == CastWindowRole::bar && invite_ticket->role == CastWindowRole::invite);
+    const auto audio_bounds = host.audio_->geometry();
+    const auto bar_bounds = host.geometry();
+    const auto start_time = host.elapsed_.msecsSinceReference();
+    auto* copy = host.popup_->findChild<QPushButton*>();
+    HDRSHOT_CHECK(copy && copy->text() == qtTrId("cast.host.copy"));
+    // No live worker in this fixture. A stale invitation must never reach
+    // the clipboard, even when the popup is already open.
+    copy->click();
+    const auto has_label = [&](const QString& text) {
+      for (auto* label : host.popup_->findChildren<QLabel*>())
+        if (label->text() == text) return true;
+      return false;
+    };
+    HDRSHOT_CHECK(has_label(qtTrId("cast.host.copy_failed")));
+    // A failed handoff may leave the original entry valid. A successful retry
+    // must clear the error even if no replacement invitation event arrives.
+    host.show_copy_result(true);
+    HDRSHOT_CHECK(copy->text() == qtTrId("cast.host.copied") &&
+                  has_label(qtTrId("cast.host.copy_hint")) && !has_label(qtTrId("cast.host.copy_failed")));
+    copy->click();
+    HDRSHOT_CHECK(copy->text() == qtTrId("cast.host.copy") && has_label(qtTrId("cast.host.copy_failed")));
+    const auto renewed = QString(invite).replace("192.168.1.20", "10.42.128.254")
+                                        .replace(QString(64,'c'), QString(64,'d'));
+    notify({{"op","invitation"},{"invite",renewed}});
+    HDRSHOT_CHECK(host.invite_ == renewed && has_label("10.42.128.254") && !has_label("192.168.1.20"));
+    HDRSHOT_CHECK(has_label(qtTrId("cast.host.copy_hint")) && host.popup_ticket_ == invite_ticket &&
+                  host.popup_->findChild<QPushButton*>() == copy && host.geometry() == bar_bounds &&
+                  host.elapsed_.msecsSinceReference() == start_time);
+    notify({{"op","audio_unavailable"}});
+    HDRSHOT_CHECK(host.scope_->text() == qtTrId("cast.host.audio_unavailable"));
+    notify({{"op","audio_available"}});
+    HDRSHOT_CHECK(host.scope_->text() == host.format_ && host.audio_->geometry() == audio_bounds &&
+                  host.geometry() == bar_bounds && host.popup_ticket_ == invite_ticket);
+    request("first");
+    request("second");
+    auto* previous = host.popup_->findChildren<QPushButton*>().at(1);
+    const auto list_ticket = host.popup_ticket_;
+    notify({{"op","invitation"},{"invite",invite}});
+    HDRSHOT_CHECK(host.guests_.size() == 2 && host.popup_ticket_ == list_ticket && host.invite_ == invite &&
+                  host.popup_->findChildren<QPushButton*>().at(1) == previous);
+    auto* latest = host.pending_;
+    HDRSHOT_CHECK(latest->isVisible() && latest->size() == host.people_->size());
+    if (host.height() > 60) {
+      HDRSHOT_CHECK(host.geometry() == bar_bounds && host.audio_->geometry() == audio_bounds);
+    }
+    const auto old_ticket = host.popup_ticket_;
+    HDRSHOT_CHECK(old_ticket->role == CastWindowRole::list && old_ticket->generation != invite_ticket->generation);
+    const bool night = qApp->palette().color(QPalette::Window).lightness() < 128;
+    const auto style_check = [&](QPushButton* button, bool red) {
+      HDRSHOT_CHECK(button && button->height() == 28 && button->focusPolicy() == Qt::StrongFocus);
+      const auto style = button->styleSheet();
+      HDRSHOT_CHECK(style.contains("border-radius:7px") && !style.contains("gradient"));
+      HDRSHOT_CHECK(style.contains(night ? "#FF6B6B" : "#D43D3D") == red);
+      HDRSHOT_CHECK(button->width() >= button->fontMetrics().horizontalAdvance(button->text()) + 14);
+      auto image = button->grab().toImage();
+      const int column = qRound(8 * image.devicePixelRatio());
+      const auto fill = image.pixelColor(column, image.height() / 2);
+      HDRSHOT_CHECK(fill.red() == fill.green() && fill.red() == fill.blue());
+      for (int y = qRound(5 * image.devicePixelRatio()); y < image.height() - qRound(5 * image.devicePixelRatio()); ++y)
+        HDRSHOT_CHECK(image.pixelColor(column, y) == fill);
+    };
+    style_check(host.popup_->findChild<QPushButton*>("deny"), true);
+    style_check(previous, false);
+    // The page can be dismissed manually despite pending requests. A real
+    // replacement must reject stale clicks and old collapse callbacks.
+    host.people_->click();
+    HDRSHOT_CHECK(!host.popup_ && host.pending_->isVisible());
+    host.pending_->click();
+    previous->click();
+    HDRSHOT_CHECK(host.guests_.size() == 2 && !host.guests_.front().decided);
+    const auto new_ticket = host.popup_ticket_;
+    HDRSHOT_CHECK(new_ticket && old_ticket->generation != new_ticket->generation);
+    notify({{"op","left"},{"id","first"}});
+    HDRSHOT_CHECK(host.guests_.size() == 1 && !host.guests_.front().decided);
+    host.popup_->findChild<QPushButton*>("allow")->click();
+    HDRSHOT_CHECK(host.guests_.front().decided && !host.collapse_.isActive());
+    notify({{"op","deferred"},{"id","second"}});
+    HDRSHOT_CHECK(!host.guests_.front().decided && host.guests_.front().deferred);
+    HDRSHOT_CHECK(!host.popup_->findChild<QPushButton*>("allow")->isEnabled() &&
+                  host.popup_->findChild<QPushButton*>("deny")->isEnabled() && !host.collapse_.isActive());
+    host.people_->click();
+    notify({{"op","pending"},{"id","second"}});
+    HDRSHOT_CHECK(!host.popup_ && !host.guests_.front().deferred && !host.guests_.front().decided);
+    host.pending_->click();
+    host.popup_->findChild<QPushButton*>("allow")->click();
+    notify({{"op","joined"},{"id","second"}});
+    HDRSHOT_CHECK(host.guests_.front().watching && host.pending_->isHidden());
+    style_check(host.popup_->findChild<QPushButton*>("remove"), false);
+    const auto done = host.deadline_;
+    HDRSHOT_CHECK(host.collapse_.isActive() && done.at - host.elapsed_.elapsed() > 1350 &&
+                  done.at - host.elapsed_.elapsed() <= 1500);
+    host.expire(done, done.at - 1);
+    HDRSHOT_CHECK(host.popup_ != nullptr);
+    notify({{"op","paused"},{"id","second"},{"generation",2},{"reason","decoder"}});
+    HDRSHOT_CHECK(host.guests_.front().paused == "decoder" && host.deadline_.revision == done.revision);
+    notify({{"op","resumed"},{"id","second"},{"generation",1}});
+    HDRSHOT_CHECK(host.guests_.front().paused == "decoder");
+    notify({{"op","resumed"},{"id","second"},{"generation",3}});
+    notify({{"op","paused"},{"generation",3},{"reason","bandwidth"}});
+    HDRSHOT_CHECK(host.guests_.front().paused.isEmpty() && host.paused_ == "bandwidth" &&
+                  host.scope_->text() == qtTrId("cast.host.paused"));
+    notify({{"op","resumed"},{"generation",4}});
+    HDRSHOT_CHECK(host.paused_.isEmpty() && host.deadline_.revision == done.revision);
+    request("third");
+    host.expire(done, done.at + 100);
+    HDRSHOT_CHECK(host.popup_ && !host.collapse_.isActive() && host.bar_ticket_ == bar);
+    notify({{"op","left"},{"id","third"}});
+    const auto after_withdrawal = host.deadline_;
+    host.expire(after_withdrawal, after_withdrawal.at);
+    HDRSHOT_CHECK(!host.popup_ && host.people_->isVisible());
+    host.people_->click();
+    const auto manual = host.deadline_;
+    HDRSHOT_CHECK(manual.at - host.elapsed_.elapsed() > 4900 && manual.at - host.elapsed_.elapsed() <= 5000);
+    auto* button = host.popup_->findChild<QPushButton*>("remove");
+    QKeyEvent tab(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+    QApplication::sendEvent(button, &tab);
+    const auto after_key = host.deadline_;
+    HDRSHOT_CHECK(after_key.revision > manual.revision);
+    auto* viewport = host.scroll_->viewport();
+    QWheelEvent wheel(QPointF{}, QPointF{}, {}, QPoint{0, -120}, Qt::NoButton, Qt::NoModifier,
+                      Qt::ScrollUpdate, false);
+    QApplication::sendEvent(viewport, &wheel);
+    const auto after_wheel = host.deadline_;
+    HDRSHOT_CHECK(after_wheel.revision > after_key.revision);
+    host.expire(manual, manual.at + 1000);
+    HDRSHOT_CHECK(host.page_ == 2);
+    host.invite_button_->click();
+    host.expire(after_wheel, after_wheel.at);
+    HDRSHOT_CHECK(host.page_ == 1 && host.popup_);
+    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(host.popup_.get(), &escape);
+    HDRSHOT_CHECK(!host.popup_ && host.live());
+    host.clock_.audience(false, host.elapsed_.elapsed() + 3600000);
+    host.clock_.audience(true, host.elapsed_.elapsed());
+    host.refresh();
+    qApp->processEvents();
+    auto* label = host.duration_;
+    HDRSHOT_CHECK(label->text().contains("01:00:") &&
+        label->fontMetrics().horizontalAdvance(label->text()) <= label->contentsRect().width());
+    notify({{"op","left"},{"id","second"}});
+    HDRSHOT_CHECK(label->text().contains("10:00"));
+    request("last");
+    host.popup_->findChild<QPushButton*>("deny")->click();
+    HDRSHOT_CHECK(!host.collapse_.isActive());
+    notify({{"op","deferred"},{"id","last"}});
+    notify({{"op","pending"},{"id","last"}});
+    HDRSHOT_CHECK(host.guests_.front().decided && !host.popup_->findChild<QPushButton*>("allow")->isEnabled() &&
+                  !host.popup_->findChild<QPushButton*>("deny")->isEnabled());
+    notify({{"op","left"},{"id","last"}});
+    HDRSHOT_CHECK(host.popup_ && host.guests_.empty() && host.collapse_.isActive());
+    const auto empty = host.deadline_;
+    host.expire(empty, empty.at);
+    HDRSHOT_CHECK(!host.popup_);
+    // Opening and refreshing a request list must preserve the user's
+    // keyboard target. Explicit keyboard navigation is tested separately.
+    host.activateWindow();
+    host.people_->setFocus(Qt::TabFocusReason);
+    qApp->processEvents();
+    HDRSHOT_CHECK(QApplication::focusWidget() == host.people_);
+    host.transport_.event_received({{"op","request"},{"id","leon"},{"name","Leon"},{"ip","192.168.1.21"}});
+    HDRSHOT_CHECK(host.popup_ && host.popup_->testAttribute(Qt::WA_ShowWithoutActivating) &&
+                  QApplication::focusWidget() == host.people_);
+    qApp->processEvents();
+    validate_bar();
+    // The offscreen plugin automatically activates any new Tool when it
+    // delivers queued window events, even a plain WA_ShowWithoutActivating
+    // control. First explicitly focus the bar, then check updates in place.
+    host.activateWindow();
+    host.people_->setFocus(Qt::TabFocusReason);
+    qApp->processEvents();
+    HDRSHOT_CHECK(QApplication::focusWidget() == host.people_);
+    host.popup_->findChild<QPushButton*>("allow")->click();
+    notify({{"op","joined"},{"id","leon"}});
+    notify({{"op","request"},{"id","june"},{"name","June"},{"ip","192.168.1.22"}});
+    HDRSHOT_CHECK(QApplication::focusWidget() == host.people_);
+    auto* remove = host.popup_->findChild<QPushButton*>("remove");
+    HDRSHOT_CHECK(remove && remove->property("ticket") == "leon");
+    host.popup_->activateWindow();
+    remove->setFocus(Qt::TabFocusReason);
+    qApp->processEvents();
+    HDRSHOT_CHECK(QApplication::focusWidget() == remove);
+    notify({{"op","request"},{"id","mia"},{"name","Mia"},{"ip","192.168.1.23"}});
+    auto* restored = host.popup_->findChild<QPushButton*>("remove");
+    HDRSHOT_CHECK(restored && restored->property("ticket") == "leon" &&
+                  QApplication::focusWidget() == restored);
+    const auto verify_audience = [&](const QString& suffix) {
+      auto* popup = host.popup_.get();
+      auto* scroll = host.scroll_;
+      auto* viewport = scroll->viewport();
+      auto* vertical = scroll->verticalScrollBar();
+      const auto ticket = host.popup_ticket_;
+      const auto controls = popup->findChildren<QPushButton*>();
+      HDRSHOT_CHECK(!controls.isEmpty());
+      const auto inside = [&](QWidget* item) {
+        return viewport->rect().contains(QRect(item->mapTo(viewport, QPoint{}), item->size())) &&
+               popup->rect().adjusted(0, 7, 0, -7).contains(QRect(item->mapTo(popup, QPoint{}), item->size()));
+      };
+      const int available = std::max(host.area_.bottom() - host.geometry().bottom(),
+                                     host.y() - host.area_.top());
+      const int chrome = popup->height() - viewport->height();
+      const int room = available - chrome - 8;
+      const int required = scroll->widget()->sizeHint().height();
+      HDRSHOT_CHECK(room > 0 && viewport->height() == std::min(room, required));
+      HDRSHOT_CHECK(vertical->maximum() == std::max(0, required - room));
+      if (auto* focus = QApplication::focusWidget(); focus && scroll->isAncestorOf(focus) &&
+          focus->property("ticket").isValid()) {
+        HDRSHOT_CHECK(inside(focus) && inside(focus->parentWidget()));
+      }
+      if (required > room) {
+        popup->activateWindow();
+        controls.front()->setFocus(Qt::TabFocusReason);
+        qApp->processEvents();
+      }
+      vertical->setValue(0);
+      qApp->processEvents();
+      HDRSHOT_CHECK(inside(controls.front()) && inside(controls.front()->parentWidget()));
+      if (required <= room) {
+        for (auto* item : popup->findChildren<QWidget*>()) {
+          if (qobject_cast<QLabel*>(item) || qobject_cast<QPushButton*>(item)) HDRSHOT_CHECK(inside(item));
+        }
+      } else {
+        HDRSHOT_CHECK(!inside(controls.back()->parentWidget()));
+        if (!capture.isEmpty()) HDRSHOT_CHECK(popup->grab().save(capture + suffix + "-top.png"));
+        const auto step = [&](QPushButton* target, bool forward) {
+          auto* current = popup->focusWidget();
+          HDRSHOT_CHECK(current);
+          QKeyEvent tab(QEvent::KeyPress, forward ? Qt::Key_Tab : Qt::Key_Backtab,
+                        forward ? Qt::NoModifier : Qt::ShiftModifier);
+          QApplication::sendEvent(current, &tab);
+          qApp->processEvents();
+          HDRSHOT_CHECK(QApplication::focusWidget() == target && inside(target) && inside(target->parentWidget()));
+        };
+        HDRSHOT_CHECK(QApplication::focusWidget() == controls.front());
+        for (qsizetype i = 1; i < controls.size(); ++i) step(controls[i], true);
+        HDRSHOT_CHECK(inside(controls.back()) && inside(controls.back()->parentWidget()));
+        HDRSHOT_CHECK(vertical->value() == vertical->maximum());
+        if (!capture.isEmpty()) HDRSHOT_CHECK(popup->grab().save(capture + suffix + "-bottom.png"));
+        for (qsizetype i = controls.size() - 1; i > 0; --i) step(controls[i - 1], false);
+        HDRSHOT_CHECK(QApplication::focusWidget() == controls.front() && inside(controls.front()));
+        vertical->setValue(0);
+        qApp->processEvents();
+      }
+      HDRSHOT_CHECK(ticket == host.popup_ticket_ && host.bar_ticket_ == bar);
+      if (!capture.isEmpty()) {
+        qInfo() << "cast layout" << suffix << host.area_ << host.geometry() << popup->geometry()
+                << "content/room" << required << room << "scroll" << vertical->maximum();
+        HDRSHOT_CHECK(popup->grab().save(capture + suffix + ".png"));
+      }
+    };
+    verify_audience("-audience");
+    int name_height{}, ip_height{};
+    for (auto* label : host.popup_->findChildren<QLabel*>()) {
+      if (label->text() == "Leon") name_height = label->fontMetrics().height();
+      if (label->text() == "192.168.1.21") ip_height = label->fontMetrics().height();
+    }
+    HDRSHOT_CHECK(ip_height && ip_height <= name_height);
+    const auto mixed = host.popup_->findChildren<QPushButton*>();
+    HDRSHOT_CHECK(mixed.size() == 5 && mixed[0]->property("ticket") == "june" &&
+                  mixed[2]->property("ticket") == "mia" && mixed[4]->property("ticket") == "leon");
+    HDRSHOT_CHECK(mixed[0]->objectName() == "deny" && mixed[1]->objectName() == "allow" &&
+                  mixed[4]->objectName() == "remove" && !host.collapse_.isActive());
+    for (auto* action : mixed) {
+      HDRSHOT_CHECK(action->isVisible() && action->isEnabled() &&
+                    action->accessibleDescription().contains("192.168.1."));
+    }
+    if (!capture.isEmpty()) {
+      HDRSHOT_CHECK(host.grab().save(capture + "-sharing.png"));
+    }
+    mixed[1]->click();
+    notify({{"op","joined"},{"id","june"}});
+    notify({{"op","paused"},{"id","june"},{"generation",2},{"reason","decoder"}});
+    HDRSHOT_CHECK(host.scope_->text() == qtTrId("cast.host.partly_paused").arg(1) && !host.collapse_.isActive());
+    verify_audience("-paused");
+    for (const auto* id : {"leon","june","mia"}) notify({{"op","left"},{"id",id}});
+    // At the default 800-point screen height, grow the list just past the
+    // centred viewport. The row count depends on the platform's font.
+    const bool test_scroll_restore = host.area_.height() >= 700 && host.area_.height() <= 800;
+    bool restored_scroll = false;
+    for (int i = 0; i < 18; ++i) {
+      request(QString::number(i));
+      if (!test_scroll_restore || restored_scroll) continue;
+      auto* grip = host.findChild<QWidget*>("castToolbarGrip");
+      if (i == 0) {
+        host.activateWindow();
+        host.people_->setFocus(Qt::TabFocusReason);
+        qApp->processEvents();
+        drag_by(grip, {0, host.area_.center().y() - host.geometry().center().y()});
+        qApp->processEvents();
+      }
+      auto* vertical = host.scroll_->verticalScrollBar();
+      const int range = vertical->maximum();
+      if (range <= 30) continue;
+      const auto centred = host.geometry();
+      const auto ticket = host.popup_ticket_;
+      const auto count = host.guests_.size();
+      const auto* list = host.scroll_;
+      const auto round_trip = [&](bool refresh, int expected) {
+        const auto* rows = list->widget();
+        const auto at = grip->mapToGlobal(grip->rect().center());
+        pointer_at(grip, QEvent::MouseButtonPress, at);
+        pointer_at(grip, QEvent::MouseMove, at + QPoint(0, host.area_.top() - centred.top()));
+        qApp->processEvents();
+        HDRSHOT_CHECK(host.y() == host.area_.top() && host.popup_ticket_ == ticket &&
+                      host.scroll_ == list && list->widget() == rows);
+        HDRSHOT_CHECK(vertical->maximum() == 0 && vertical->value() == 0);
+        if (refresh) {
+          // A status update can rebuild the rows while every request fits.
+          for (bool deferred : {true, false}) {
+            notify({{"op", deferred ? "deferred" : "pending"}, {"id", "0"}});
+            HDRSHOT_CHECK(host.popup_ticket_ == ticket && host.scroll_ == list && host.guests_.size() == count);
+            HDRSHOT_CHECK(host.guests_.front().deferred == deferred && vertical->maximum() == 0);
+          }
+        }
+        pointer_at(grip, QEvent::MouseMove, at);
+        pointer_at(grip, QEvent::MouseButtonRelease, at);
+        qApp->processEvents();
+        HDRSHOT_CHECK(host.geometry() == centred && host.popup_ticket_ == ticket && host.scroll_ == list);
+        HDRSHOT_CHECK(host.guests_.size() == count && (refresh || list->widget() == rows));
+        HDRSHOT_CHECK(vertical->maximum() == range && vertical->value() == expected);
+      };
+      vertical->setValue(30);
+      HDRSHOT_CHECK(vertical->value() == 30 && QApplication::focusWidget() == host.people_);
+      round_trip(false, 30);
+      round_trip(true, 30);
+      host.pending_->click();
+      HDRSHOT_CHECK(host.popup_ticket_ == ticket && vertical->value() == 0);
+      round_trip(false, 0);
+      restored_scroll = true;
+    }
+    HDRSHOT_CHECK(!test_scroll_restore || restored_scroll);
+    HDRSHOT_CHECK(host.guests_.size() == 18 && host.popup_->findChildren<QPushButton*>().size() == 36);
+    // A 1440-point display can fit all 18 rows. Force a real scroll there too.
+    if (host.scroll_->verticalScrollBar()->maximum() == 0)
+      for (int i = 18; i < 34; ++i) request(QString::number(i));
+    auto* scroll = host.popup_->findChild<QScrollArea*>();
+    HDRSHOT_CHECK(scroll && scroll->verticalScrollBar()->maximum() > 0);
+    scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+    qApp->processEvents();
+    auto* last = host.popup_->findChildren<QPushButton*>().last();
+    const QRect bounds(last->mapTo(scroll->viewport(), QPoint{}), last->size());
+    HDRSHOT_CHECK(scroll->viewport()->rect().contains(bounds));
+    HDRSHOT_CHECK(host.popup_->rect().adjusted(0, 5, 0, -5).contains(
+        QRect(last->mapTo(host.popup_.get(), QPoint{}), last->size())));
+    HDRSHOT_CHECK(host.area_.contains(host.popup_->geometry()));
+    HDRSHOT_CHECK(host.width() < 800 && host.area_.contains(host.geometry()));
+    if (auto prefix = qEnvironmentVariable("HDRSHOT_CONTROLS_CAPTURE"); !prefix.isEmpty()) {
+      HDRSHOT_CHECK(host.grab().save(prefix + "-bar.png"));
+      HDRSHOT_CHECK(host.popup_->grab().save(prefix + "-list.png"));
+    }
+    const auto same = host.popup_ticket_;
+    const auto original_area = host.area_;
+    const auto original_format = host.format_;
+    const auto reflow = [&](QRect area, const QString& format) {
+      host.area_ = area;
+      host.format_ = format;
+      host.arrange_bar();
+      host.refresh();
+      host.update_list();
+      qApp->processEvents();
+      validate_bar();
+      HDRSHOT_CHECK(host.popup_ticket_ == same);
+    };
+    reflow(QRect(original_area.topLeft(), QSize(388, 388)), QStringLiteral("3840 × 2160  ·  HDR"));
+    reflow(original_area, original_format);
+    auto* stop = host.findChild<QToolButton*>("castStop");
+    host.activateWindow();
+    stop->setFocus(Qt::TabFocusReason);
+    qApp->processEvents();
+    HDRSHOT_CHECK(QApplication::focusWidget() == stop);
+    for (auto* next : {host.findChild<QToolButton*>("recordingSystemAudio"),
+                       host.findChild<QToolButton*>("recordingMicrophoneAudio"),
+                       host.invite_button_, host.people_, host.pending_}) {
+      QKeyEvent tab(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+      QApplication::sendEvent(QApplication::focusWidget(), &tab);
+      qApp->processEvents();
+      HDRSHOT_CHECK(next && QApplication::focusWidget() == next);
+    }
+    for (const auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+      QKeyEvent space(type, Qt::Key_Space, Qt::NoModifier);
+      QApplication::sendEvent(host.pending_, &space);
+    }
+    HDRSHOT_CHECK(host.popup_ticket_ == same && host.scroll_->verticalScrollBar()->value() == 0);
+    reflow(QRect(original_area.topLeft(), QSize(388, 388)), QStringLiteral("3840 × 2160  ·  HDR"));
+    drag_controls(host);
+    host.findChild<QToolButton*>("castStop")->click();
+    HDRSHOT_CHECK(host.source->closed() && !host.live() && !host.popup_);
+    notify({{"op","ready"},{"invite",invite}});
+    HDRSHOT_CHECK(!host.live());
+  }
+};
+}  // namespace hdrshot
+
 namespace {
 using namespace hdrshot;
 
@@ -49,7 +708,11 @@ void escape(QWidget* widget, bool repeat = false) {
 
 class RecordingActivation final : public QtWindowActivationPort {
  public:
-  void activate(QWidget& window) override { last = &window; }
+  void activate(QWidget& window) override { ++activations; last = &window; }
+  void prepare_cast_window(QWidget& window) override {
+    HDRSHOT_CHECK(!window.isVisible() && window.testAttribute(Qt::WA_ShowWithoutActivating));
+    ++cast_preparations;
+  }
   void watch_outside_menu_clicks(std::function<void()> dismiss) override {
     *outside_click = std::move(dismiss);
   }
@@ -59,6 +722,7 @@ class RecordingActivation final : public QtWindowActivationPort {
       action_frames[&window] = window.geometry().translated(180, 90);
   }
   void set_overlay_geometry(QWidget& window, const QRect& geometry) override {
+    if (window.objectName() == "editorToolbar") ++toolbar_placements;
     if (window.objectName() == "recordingStatusWindow") {
       hud_frame = geometry;
       if (retain_qt_hud_origin) {
@@ -66,15 +730,23 @@ class RecordingActivation final : public QtWindowActivationPort {
         return;
       }
     }
-    if (window.objectName() == "recordingStopWindow" || window.objectName() == "recordingPauseWindow") {
+    if (window.objectName() == "recordingGripWindow" ||
+        window.objectName() == "recordingStopWindow" || window.objectName() == "recordingPauseWindow" ||
+        window.objectName() == "recordingAudioWindow") {
       action_frames[&window] = geometry;
       ++action_placements;
     }
     window.setGeometry(geometry);
+    if (&window == lose_on_move) {
+      lose_on_move = nullptr;
+      report_loss();
+    }
   }
+  QWidget* lose_on_move{};
+  std::function<void()> report_loss;
   QRect hud_frame;
   std::map<QWidget*, QRect> action_frames;
-  int action_placements{};
+  int action_placements{}, toolbar_placements{}, activations{}, cast_preparations{};
   bool retain_qt_hud_origin{};
   bool displace_prepared_action{};
   QPointer<QWidget> last;
@@ -104,26 +776,62 @@ class RecordingWindows final : public QtRecordingWindowPort {
     ++prepares;
     for (const auto role : {RecordingWindowRole::selection, RecordingWindowRole::border,
                            RecordingWindowRole::toolbar, RecordingWindowRole::timer,
-                           RecordingWindowRole::stop, RecordingWindowRole::pause})
+                           RecordingWindowRole::stop, RecordingWindowRole::pause, RecordingWindowRole::audio})
       HDRSHOT_CHECK(get(role) && get(role)->windowHandle());
     for (const auto role : {RecordingWindowRole::border, RecordingWindowRole::timer,
-                           RecordingWindowRole::stop, RecordingWindowRole::pause})
+                           RecordingWindowRole::stop, RecordingWindowRole::pause, RecordingWindowRole::audio})
       HDRSHOT_CHECK(!get(role)->isVisible());
+    auto* grip = get(RecordingWindowRole::grip);
+    if (get(RecordingWindowRole::border)->property("sharing").toBool()) HDRSHOT_CHECK(!grip);
+    else HDRSHOT_CHECK(grip && !grip->isVisible() && grip->windowHandle() && grip->internalWinId());
+    protected_grip = grip;
     return allow_protection ? std::optional{generation} : std::nullopt;
   }
   void drain_attempt(SessionId attempt, RecordingProtectionGeneration drained) override {
     HDRSHOT_CHECK(attempt == prepared_attempt && drained == generation);
+    HDRSHOT_CHECK(get(RecordingWindowRole::grip) == protected_grip && (!protected_grip || !protected_grip->isVisible()));
     HDRSHOT_CHECK(!get(RecordingWindowRole::timer)->isVisible() &&
                   !get(RecordingWindowRole::stop)->isVisible() &&
-                  !get(RecordingWindowRole::pause)->isVisible());
+                  !get(RecordingWindowRole::pause)->isVisible() && !get(RecordingWindowRole::audio)->isVisible());
     ++drains;
   }
+  bool cast_exclusion_best_effort() const override { return best_effort; }
+  bool register_cast_window(const CastWindowRegistration& ticket, std::function<void()> lost) override {
+    ++registrations;
+    const auto index = static_cast<std::size_t>(ticket.role);
+    if (!ticket.scope || !ticket.attempt.value || ticket.display != DisplayId{1} ||
+        !ticket.native_id || !ticket.generation || !ticket.widget || (!best_effort && ticket.widget->isVisible()) ||
+        ticket.native_id != ticket.widget->internalWinId() || dynamic.at(index)) return false;
+    if (fail_registration) return false;
+    dynamic[index] = ticket;
+    losses.push_back([this, ticket, index, notify = std::move(lost)] {
+      if (best_effort && dynamic[index] == ticket) dynamic[index].reset();
+      notify();
+    });
+    current_loss[index] = losses.back();
+    if (fail_during_registration) losses.back()();
+    return true;
+  }
+  void unregister_cast_window(const CastWindowRegistration& ticket) override {
+    auto& bound = dynamic.at(static_cast<std::size_t>(ticket.role));
+    if (bound == ticket) {
+      if (ticket.widget->isVisible() && (!best_effort || ticket.native_id == ticket.widget->internalWinId()))
+        visible_at_release = true;
+      bound.reset();
+    }
+  }
+  std::array<std::optional<CastWindowRegistration>, 3> dynamic{};
+  std::vector<std::function<void()>> losses;
+  std::array<std::function<void()>, 3> current_loss;
+  int registrations{};
+  bool best_effort{}, fail_registration{}, fail_during_registration{}, visible_at_release{};
   bool reduced_motion() const override { return reduce_motion; }
 
   QWidget* get(RecordingWindowRole role) const { return widgets[static_cast<std::size_t>(role)]; }
 
   std::array<QPointer<QWidget>, static_cast<std::size_t>(RecordingWindowRole::count)> widgets;
   QPointer<QWidget> handoff;
+  QPointer<QWidget> protected_grip;
   SessionId prepared_attempt;
   RecordingProtectionGeneration generation{37};
   int prepares{};
@@ -182,6 +890,7 @@ struct Fixture {
   SaveSuccessFeedback feedback;
   RecordingActivation activation;
   RecordingWindows windows;
+  std::vector<RecordingFailure> failures;
   RecordingOverlay overlay;
   QTemporaryDir temp;
   SettingsSnapshot prefs;
@@ -189,18 +898,21 @@ struct Fixture {
   QPointer<QWidget> surface;
   QWidget* toolbar{};
   QWidget* hud{};
+  QWidget* grip{};
   QToolButton* begin{};
   QToolButton* stop{};
   QToolButton* pause{};
   QToolButton* cancel{};
   QComboBox* mode{};
-  QComboBox* audio{};
+  QToolButton *system{}, *microphone{}, *share{}, *hud_system{}, *hud_microphone{};
+  QWidget* audio_window{};
   explicit Fixture(std::function<RecordingHotkeyClockSample()> clock =
                        RecordingHotkeyClockSample::now, bool native_windows = false,
                    RecordingPortCapabilities offered = {}, RecordingCatalog* catalog = nullptr,
                    std::function<void()> before_catalog_query = {},
                    std::function<std::vector<RecordingScreen>()> current_screens = {})
-      : overlay(backend, feedback, {}, &activation, std::move(clock), native_windows ? &windows : nullptr) {
+      : overlay(backend, feedback, [this](const RecordingFailure& failure) { failures.push_back(failure); },
+                &activation, std::move(clock), native_windows ? &windows : nullptr) {
     backend.offered = offered;
     prefs.default_save_folder = temp.path().toStdString();
     screens = {primary_recording_screen()};
@@ -216,13 +928,23 @@ struct Fixture {
     }
     HDRSHOT_CHECK(surface && toolbar);
     hud = top_level("recordingStatusWindow");
+    auto* grip_window = top_level("recordingGripWindow");
+    grip = grip_window ? grip_window->findChild<QWidget*>("recordingToolbarGrip") : nullptr;
+    HDRSHOT_CHECK(grip && grip->window() == grip_window && !grip->isVisible());
     begin = toolbar->findChild<QToolButton*>("recordingStartStopButton");
     stop = top_level("recordingStopWindow")->findChild<QToolButton*>("recordingStopButton");
     pause = top_level("recordingPauseWindow")->findChild<QToolButton*>("recordingPauseButton");
     cancel = toolbar->findChild<QToolButton*>("recordingCancelButton");
     mode = toolbar->findChild<QComboBox*>("recordingRange");
-    audio = toolbar->findChild<QComboBox*>("recordingAudio");
-    HDRSHOT_CHECK(hud && begin && stop && pause && cancel && mode && audio);
+    system = toolbar->findChild<QToolButton*>("recordingSystemAudio");
+    microphone = toolbar->findChild<QToolButton*>("recordingMicrophoneAudio");
+    share = toolbar->findChild<QToolButton*>("castStart");
+    audio_window = top_level("recordingAudioWindow");
+    HDRSHOT_CHECK(hud && begin && stop && pause && cancel && mode && system && microphone && share && audio_window);
+    hud_system = audio_window->findChild<QToolButton*>("recordingSystemAudio");
+    hud_microphone = audio_window->findChild<QToolButton*>("recordingMicrophoneAudio");
+    HDRSHOT_CHECK(hud_system && hud_microphone && !toolbar->findChild<QComboBox*>("recordingAudio") &&
+                  !toolbar->findChild<QToolButton*>("recordingMicrophonePermission"));
   }
   void find_surface() {
     surface.clear();
@@ -243,6 +965,427 @@ struct Fixture {
     find_surface();
   }
 };
+
+void share_has_a_single_live_sink_and_no_file() {
+  Fixture f;
+  f.select();
+  auto* share = f.toolbar->findChild<QToolButton*>("castStart");
+  HDRSHOT_CHECK(share && share->isEnabled() && share->isVisible());
+  HDRSHOT_CHECK(share->x() < f.mode->x() && f.mode->x() < f.begin->x());
+  share->click();
+  HDRSHOT_CHECK(f.backend.request && f.backend.request->cast && f.backend.request->output_directory.empty());
+  const auto attempt = f.backend.request->attempt;
+  const auto selection = f.backend.request->resolved.selection;
+  f.backend.update(attempt, RecordingFailure{{ErrorCode::capture_failed, "test", Retryability::after_user_action, {}}, {}});
+  f.backend.update(attempt, RecordingReleased{});
+  qApp->processEvents();
+  HDRSHOT_CHECK(f.overlay.selecting() && f.toolbar->isVisible() && share->isEnabled());
+  f.begin->click();
+  HDRSHOT_CHECK(!f.backend.request->cast && !f.backend.request->output_directory.empty());
+  HDRSHOT_CHECK(f.backend.request->resolved.selection == selection);
+  f.backend.update(f.backend.request->attempt, RecordingCancelled{});
+  f.backend.update(f.backend.request->attempt, RecordingReleased{});
+}
+
+void sharing_transitions_preserve_the_view_and_approval_scope() {
+  HDRSHOT_CHECK(QApplication::platformName() == "offscreen");
+  Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
+  f.select();
+  f.toolbar->findChild<QToolButton*>("castStart")->click();
+  auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+  HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast && !host->isVisible());
+  const auto request = *f.backend.request;
+  CastHostTestAccess::prime(*host, request);
+  f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+  qApp->processEvents();
+  HDRSHOT_CHECK(!cast_busy() && !f.stop->isVisible() && !f.pause->isVisible() &&
+                !f.grip->isVisible() && !f.windows.get(RecordingWindowRole::grip));
+  auto* system = host->findChild<QToolButton*>("recordingSystemAudio");
+  auto* microphone = host->findChild<QToolButton*>("recordingMicrophoneAudio");
+  HDRSHOT_CHECK(system && microphone && system->isVisible() && microphone->isVisible());
+  const auto geometry = host->geometry();
+  for (auto* control : {microphone, system, microphone, system, system}) {
+    control->click();
+    HDRSHOT_CHECK(host->geometry() == geometry && f.windows.dynamic[0] && !f.backend.stopped);
+  }
+  HDRSHOT_CHECK(f.backend.sources.size() == 5 && f.backend.sources.back().command.attempt == request.attempt);
+  f.backend.publish(4, RecordingSourcePhase::active, .8f);
+  const auto activations = f.activation.activations;
+  CastHostTestAccess::exercise(*host);
+  HDRSHOT_CHECK(f.activation.activations == activations && f.activation.cast_preparations >= 3);
+  HDRSHOT_CHECK(!f.windows.visible_at_release && std::ranges::none_of(f.windows.dynamic,
+      [](const auto& ticket) { return ticket.has_value(); }));
+  HDRSHOT_CHECK(f.backend.stopped && f.backend.stopped->reason == RecordingStopReason::user);
+  f.backend.update(request.attempt, RecordingCancelled{});
+  f.backend.update(request.attempt, RecordingReleased{});
+  qApp->processEvents();
+  HDRSHOT_CHECK(!f.overlay.busy() && !f.overlay.selecting() && !cast_busy());
+}
+
+void cast_window_loss_seals_media_and_rejects_stale_tickets() {
+  // A native sender may terminate for loss of a fixed window before the
+  // dynamic toolbar's own notification. Preserve that exact user message.
+  const Error lost{ErrorCode::capture_failed, "test", Retryability::after_recreate,
+                   {{"reason", "cast_protection"}}};
+  for (bool started : {false, true}) {
+    Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
+    f.select();
+    f.share->click();
+    auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+    HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+    const auto request = *f.backend.request;
+    const auto source = host->source;
+    if (started) {
+      f.backend.update(request.attempt, RecordingProtectionReady{f.windows.generation});
+      CastHostTestAccess::prime(*host, request);
+      f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+      CastHostTestAccess::invite(*host);
+      f.backend.update(request.attempt, RecordingInterrupted{RecordingInterruption{{}, lost}, RecordingClock::now()});
+    }
+    f.backend.update(request.attempt, RecordingFailure{lost, {}});
+    f.backend.update(request.attempt, RecordingProtectionDrained{f.windows.generation});
+    f.backend.update(request.attempt, RecordingReleased{});
+    qApp->processEvents();
+    HDRSHOT_CHECK(source->closed() && f.windows.drains == 1);
+    if (started) {
+      HDRSHOT_CHECK(f.failures.size() == 1 && recording_failure_message(f.failures.front()) ==
+                    qtTrId("cast.host.protection"));
+    } else {
+      auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
+      HDRSHOT_CHECK(f.overlay.selecting() && notice && notice->isVisible() &&
+                    notice->text() == qtTrId("cast.host.protection"));
+    }
+  }
+
+  enum class Fail { before_ready, registration, in_registration, protection, in_protection, popup, border, audio,
+                    move_bar, move_list };
+  for (auto failure : {Fail::before_ready, Fail::registration, Fail::in_registration,
+                       Fail::protection, Fail::in_protection, Fail::popup, Fail::border, Fail::audio,
+                       Fail::move_bar, Fail::move_list}) {
+    Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
+    f.select();
+    f.share->click();
+    auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+    HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+    const auto request = *f.backend.request;
+    const auto source = host->source;
+    const auto timer = f.windows.get(RecordingWindowRole::timer)->internalWinId();
+    const auto audio = f.windows.get(RecordingWindowRole::audio)->internalWinId();
+    if (failure != Fail::before_ready)
+      f.backend.update(request.attempt, RecordingProtectionReady{f.windows.generation});
+    const bool moving = failure == Fail::move_bar || failure == Fail::move_list;
+    const bool running = failure == Fail::popup || failure == Fail::border || failure == Fail::audio || moving;
+    int protected_count{};
+    if (running) {
+      CastHostTestAccess::prime(*host, request);
+    } else {
+      f.windows.fail_registration = failure == Fail::registration;
+      f.windows.fail_during_registration = failure == Fail::in_registration;
+      CastHostTestAccess::set_protection(*host, [&](QWidget* window) {
+        ++protected_count;
+        HDRSHOT_CHECK(!window->isVisible() && window->internalWinId() == f.windows.dynamic[0]->native_id);
+        if (failure == Fail::in_protection) f.windows.losses.back()();
+        return false;  // Even unexpected startup paths cannot start a live transport.
+      });
+    }
+    f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+    if (running) {
+      CastHostTestAccess::invite(*host);
+      HDRSHOT_CHECK(f.windows.dynamic[1] && f.windows.losses.size() == 2 && host->live());
+      const auto retired = f.windows.losses.back();
+      const auto old_click = *f.activation.outside_click;
+      const auto old = *f.windows.dynamic[1];
+      CastHostTestAccess::notify(*host, {{"op","request"},{"id","q"},{"name","X"},{"ip","192.168.1.21"}});
+      HDRSHOT_CHECK(!f.windows.dynamic[1] && f.windows.dynamic[2] && f.windows.losses.size() == 3);
+      const auto current = *f.windows.dynamic[2];
+      HDRSHOT_CHECK(current.scope == request.audio_scope && current.attempt == request.attempt &&
+                    current.generation > old.generation && current.widget->isVisible());
+      retired();
+      old_click();
+      f.windows.unregister_cast_window(old);
+      HDRSHOT_CHECK(host->live() && !source->closed() && f.windows.dynamic[2] == current);
+      HDRSHOT_CHECK(timer == f.windows.get(RecordingWindowRole::timer)->internalWinId() &&
+                    audio == f.windows.get(RecordingWindowRole::audio)->internalWinId() &&
+                    !f.windows.get(RecordingWindowRole::audio)->isVisible());
+      if (moving) {
+        auto* grip = host->findChild<QWidget*>("castToolbarGrip");
+        HDRSHOT_CHECK(grip && grip->isVisible());
+        f.activation.lose_on_move = failure == Fail::move_bar ? host : current.widget;
+        f.activation.report_loss = failure == Fail::move_bar ? f.windows.losses.front() : f.windows.losses.back();
+        const auto at = grip->mapToGlobal(grip->rect().center());
+        pointer_at(grip, QEvent::MouseButtonPress, at);
+        pointer_at(grip, QEvent::MouseMove, at + QPoint(0, 41));
+        HDRSHOT_CHECK(!f.activation.lose_on_move && source->closed() && !host->isVisible());
+      } else if (failure == Fail::border) f.overlay.border_lost(RecordingClock::now());
+      else if (failure == Fail::audio)
+        CastHostTestAccess::notify(*host, {{"op","end"},{"reason","unsafe_audio"}});
+      else f.windows.losses.back()();
+    } else {
+      HDRSHOT_CHECK(protected_count == (failure == Fail::protection || failure == Fail::in_protection ? 1 : 0));
+      HDRSHOT_CHECK(!host->isVisible());
+      if (failure == Fail::before_ready)
+        HDRSHOT_CHECK(f.windows.losses.empty() && request.scope_gate->interrupted());
+    }
+    HDRSHOT_CHECK(source->closed() && !cast_busy());
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.backend.stopped && f.backend.stopped->reason == RecordingStopReason::interrupted);
+    HDRSHOT_CHECK(!f.windows.visible_at_release && std::ranges::none_of(f.windows.dynamic,
+        [](const auto& ticket) { return ticket.has_value(); }));
+    f.backend.update(request.attempt, RecordingCancelled{});
+    f.backend.update(request.attempt, RecordingProtectionDrained{f.windows.generation});
+    f.backend.update(request.attempt, RecordingReleased{});
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.windows.drains == 1 && f.failures.size() == 1);
+    HDRSHOT_CHECK(recording_failure_message(f.failures.front()) ==
+                  qtTrId(failure == Fail::audio ? "cast.host.unsafe_audio" : "cast.host.protection"));
+    for (const auto& stale : f.windows.losses) stale();
+    HDRSHOT_CHECK(f.failures.size() == 1);
+  }
+}
+
+void cast_controls_retry_exclusion_without_stopping_the_share() {
+  enum class Fault { registration, in_registration, protection, in_protection, replaced_popup, new_handle };
+  for (auto fault : {Fault::registration, Fault::in_registration, Fault::protection,
+                     Fault::in_protection, Fault::replaced_popup, Fault::new_handle}) {
+    Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
+    f.windows.best_effort = true;
+    f.select();
+    f.share->click();
+    auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+    HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+    const auto request = *f.backend.request;
+    const auto source = host->source;
+    f.backend.update(request.attempt, RecordingProtectionReady{f.windows.generation});
+    f.windows.fail_registration = fault == Fault::registration;
+    f.windows.fail_during_registration = fault == Fault::in_registration;
+    const auto join = [&] {
+      CastHostTestAccess::notify(*host, {{"op","request"},{"id","q"},{"name","Viewer"},{"ip","192.168.1.21"}});
+    };
+    int protections{};
+    CastHostTestAccess::prime(*host, request, [&](QWidget* widget) {
+      ++protections;
+      HDRSHOT_CHECK(!widget->isVisible() && widget->internalWinId());
+      if (fault == Fault::new_handle && widget == host) {
+        CastHostTestAccess::recreate_handle(*host);
+        f.windows.losses.back()();
+      }
+      if (fault == Fault::in_protection) f.windows.losses.back()();
+      if (fault == Fault::replaced_popup && widget->objectName() == "castInvitation") join();
+      return false;
+    });
+    auto* stop = host->findChild<QToolButton*>("castStop");
+    HDRSHOT_CHECK(stop && stop->isVisible() && stop->isEnabled() && !source->closed());
+    f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+    CastHostTestAccess::invite(*host);
+    if (fault != Fault::replaced_popup) {
+      auto* invitation = CastHostTestAccess::popup(*host);
+      HDRSHOT_CHECK(invitation && invitation->isVisible());
+      bool masked{};
+      for (const auto* label : invitation->findChildren<QLabel*>()) {
+        HDRSHOT_CHECK(!label->text().contains("SSC2-") && !label->text().contains(QString(32, 'a')));
+        masked |= label->text() == "••••  ••••  ••••";
+      }
+      HDRSHOT_CHECK(masked);
+      join();
+    }
+    auto* list = CastHostTestAccess::popup(*host);
+    HDRSHOT_CHECK(list && list->isVisible() && list->objectName() == "castAudience");
+    auto* allow = list->findChild<QPushButton*>("allow");
+    HDRSHOT_CHECK(allow && allow->isEnabled() && host->live() && !source->closed() && !f.backend.stopped);
+    HDRSHOT_CHECK(f.windows.registrations == 3);
+    HDRSHOT_CHECK(protections == (f.windows.fail_registration || f.windows.fail_during_registration ? 0 : 3));
+    const auto before = host->pos();
+    drag_by(host->findChild<QWidget*>("castToolbarGrip"), {0, 20});
+    HDRSHOT_CHECK(before != host->pos() && CastHostTestAccess::popup(*host) == list);
+
+    // Binding failures need a new ticket, even on an already visible window.
+    // A native exclusion failure on a valid binding is retried by the adapter.
+    f.windows.fail_registration = f.windows.fail_during_registration = false;
+    const int expected = fault == Fault::new_handle ? 1 :
+        (fault == Fault::protection || fault == Fault::replaced_popup ? 0 : 2);
+    int retries{};
+    CastHostTestAccess::set_protection(*host, [&](QWidget* widget) {
+      HDRSHOT_CHECK(widget->isVisible() && widget->internalWinId());
+      ++retries;
+      return true;
+    });
+    CastHostTestAccess::tick(*host);
+    HDRSHOT_CHECK(retries == expected && f.windows.dynamic[0] && !f.windows.dynamic[1] && f.windows.dynamic[2]);
+    const auto bar = *f.windows.dynamic[0];
+    const auto prior = *f.windows.dynamic[2];
+    const auto lost = f.windows.current_loss[2];
+    lost();
+    HDRSHOT_CHECK(!f.windows.dynamic[2] && host->live() && !source->closed() && allow->isEnabled());
+    CastHostTestAccess::tick(*host);
+    HDRSHOT_CHECK(f.windows.dynamic[2] && f.windows.dynamic[2]->generation > prior.generation);
+    const auto replacement = f.windows.dynamic[2];
+    lost();
+    f.windows.unregister_cast_window(prior);
+    CastHostTestAccess::tick(*host);
+    HDRSHOT_CHECK(retries == expected + 1 && f.windows.dynamic[0] == bar && f.windows.dynamic[2] == replacement);
+    if (fault == Fault::new_handle) {
+      // The handle has changed, but the loss callback has not arrived yet.
+      const auto old_bar_loss = f.windows.current_loss[0];
+      CastHostTestAccess::recreate_handle(*host);
+      CastHostTestAccess::tick(*host);
+      old_bar_loss();
+      HDRSHOT_CHECK(f.windows.dynamic[0] && f.windows.dynamic[0]->generation > bar.generation &&
+                    f.windows.dynamic[0]->native_id == host->internalWinId() && f.windows.dynamic[2] == replacement);
+    }
+    allow->click();
+    HDRSHOT_CHECK(!allow->isEnabled() && !source->closed() && !f.backend.stopped);
+    CastHostTestAccess::notify(*host, {{"op","joined"},{"id","q"}});
+    HDRSHOT_CHECK(stop->isVisible() && stop->isEnabled() && !source->closed() && !cast_busy());
+    stop->click();
+    HDRSHOT_CHECK(source->closed() && !f.windows.visible_at_release);
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.backend.stopped && f.backend.stopped->reason == RecordingStopReason::user);
+    f.backend.update(request.attempt, RecordingCancelled{});
+    f.backend.update(request.attempt, RecordingProtectionDrained{f.windows.generation});
+    f.backend.update(request.attempt, RecordingReleased{});
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.windows.drains == 1 && f.failures.empty());
+  }
+}
+
+void best_effort_cast_still_requires_a_stop_control_and_valid_source() {
+  enum class Fault { missing_stop, missing_window, display, protection, in_popup, audio };
+  for (auto fault : {Fault::missing_stop, Fault::missing_window, Fault::display,
+                     Fault::protection, Fault::in_popup, Fault::audio}) {
+    Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
+    f.windows.best_effort = true;
+    f.select();
+    f.share->click();
+    auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+    HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+    const auto request = *f.backend.request;
+    const auto source = host->source;
+    f.backend.update(request.attempt, RecordingProtectionReady{f.windows.generation});
+    CastHostTestAccess::prime(*host, request);
+    f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+    if (fault == Fault::in_popup) {
+      CastHostTestAccess::set_protection(*host, [&](QWidget*) {
+        f.overlay.border_lost(RecordingClock::now());
+        return false;
+      });
+      CastHostTestAccess::invite(*host);
+    } else if (fault == Fault::display)
+      host->update_session(CastHostTestAccess::state_for(request), nullptr, {});
+    else if (fault == Fault::protection) f.overlay.border_lost(RecordingClock::now());
+    else if (fault == Fault::audio)
+      CastHostTestAccess::notify(*host, {{"op","end"},{"reason","unsafe_audio"}});
+    else {
+      if (fault == Fault::missing_stop) {
+        CastHostTestAccess::invite(*host);
+        host->findChild<QToolButton*>("castStop")->setEnabled(false);
+      } else host->hide();
+      CastHostTestAccess::tick(*host);
+    }
+    HDRSHOT_CHECK(source->closed() && !cast_busy());
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.backend.stopped && f.backend.stopped->reason == RecordingStopReason::interrupted);
+    f.backend.update(request.attempt, RecordingCancelled{});
+    f.backend.update(request.attempt, RecordingProtectionDrained{f.windows.generation});
+    f.backend.update(request.attempt, RecordingReleased{});
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.windows.drains == 1 && f.failures.size() == 1);
+  }
+}
+
+void cast_reports_failure(const QString& reason, bool ready,
+                          const QString& failure, const char* message_id) {
+  Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
+  f.select();
+  f.share->click();
+  auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+  HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+  const auto request = *f.backend.request;
+  f.backend.update(request.attempt, RecordingProtectionReady{f.windows.generation});
+  CastHostTestAccess::prime(*host, request);
+  f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+  const auto source = host->source;
+  if (ready) CastHostTestAccess::invite(*host);
+  HDRSHOT_CHECK(host->live() == ready);
+  CastHostTestAccess::notify(*host, {{"op", "end"}, {"reason", reason}});
+  HDRSHOT_CHECK(source->closed() && !host->live() && host->failure() == failure && !cast_busy());
+  qApp->processEvents();
+  HDRSHOT_CHECK(f.backend.stopped && f.backend.stopped->reason == RecordingStopReason::interrupted);
+  f.backend.update(request.attempt, RecordingCancelled{});
+  f.backend.update(request.attempt, RecordingProtectionDrained{f.windows.generation});
+  f.backend.update(request.attempt, RecordingReleased{});
+  qApp->processEvents();
+  HDRSHOT_CHECK(f.failures.size() == 1 && recording_failure_message(f.failures.front()) == qtTrId(message_id));
+}
+
+void cast_reports_failures_by_phase() {
+  cast_reports_failure("incompatible", false, "cast_incompatible", "cast.host.incompatible");
+  cast_reports_failure("lost", true, "cast_network", "cast.host.network_lost");
+  cast_reports_failure("unsupported", true, "cast_video_unsupported", "cast.host.video_unsupported");
+}
+
+void cast_popup_uses_real_monotonic_deadlines() {
+  Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
+  f.select();
+  f.share->click();
+  auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+  HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+  const auto request = *f.backend.request;
+  CastHostTestAccess::prime(*host, request);
+  f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+  CastHostTestAccess::timed(*host);
+}
+
+void closing_share_toolbar_revokes_the_media_source() {
+  CastHost bar(nullptr, nullptr);
+  auto source = bar.source;
+  const std::array<std::uint8_t, 28> idr{
+      0,0,0,1,0x40,1,0x80, 0,0,0,1,0x42,1,0x80,
+      0,0,0,1,0x44,1,0x80, 0,0,0,1,0x26,1,0x80};
+  const std::array<std::uint8_t, 7> frame{0,0,0,1,2,1,0x80};
+  HDRSHOT_CHECK(source->configure_video(1920, 1080, CastPreference::smooth, CastFrameRate::fps_60));
+  const auto plan = source->video_plan();
+  HDRSHOT_CHECK(plan.admission_revision == 0);
+  HDRSHOT_CHECK(!source->video(plan, 0, false, frame, 0));
+  HDRSHOT_CHECK(source->take().isEmpty());
+  HDRSHOT_CHECK(source->video(plan, 1, true, idr, 0));
+  HDRSHOT_CHECK(source->take().startsWith('I'));
+  HDRSHOT_CHECK(source->video(plan, 2, false, frame, 0));
+  bool stopped = false;
+  bar.stop = [&](bool failure) { stopped = !failure; };
+  bar.show();
+  HDRSHOT_CHECK(bar.close());
+  HDRSHOT_CHECK(source->closed() && !source->video(plan, 3, true, idr, 0));
+  HDRSHOT_CHECK(source->take().isEmpty());
+  qApp->processEvents();
+  HDRSHOT_CHECK(stopped);
+}
+
+void audience_clock_and_invitation_contract() {
+  CastClock clock;
+  HDRSHOT_CHECK(clock.seconds(0) == 600 && !clock.expired(599999) && clock.expired(600000));
+  clock.audience(true, 5000);
+  clock.audience(true, 9000);
+  HDRSHOT_CHECK(clock.seconds(140000) == 135);
+  clock.audience(false, 140000);
+  HDRSHOT_CHECK(clock.seconds(140000) == 600 && !clock.expired(739999));
+  clock.audience(true, 157000);
+  HDRSHOT_CHECK(clock.seconds(158000) == 136 && clock.seconds(3757000) == 3735);
+  const auto key = QStringLiteral("SSC2-192.168.1.20-14000-13000-640x480-10-420-pq-1-") +
+      QString(32,'a') + '-' + QString(64,'b') + '-' + QString(64,'c');
+  const auto canonical = parse_cast_invitation(key);
+  HDRSHOT_CHECK(canonical.second == "192.168.1.20" && parse_cast_invitation(canonical.first) == canonical);
+  const auto legacy = parse_cast_invitation(QString(key).replace("SSC2-", "SSC1-"));
+  HDRSHOT_CHECK(legacy.second == canonical.second && legacy.first != canonical.first &&
+                parse_cast_invitation(legacy.first) == legacy);
+  const auto routed = parse_cast_invitation(QString(key).replace("192.168.1.20", "8.8.8.8"));
+  HDRSHOT_CHECK(routed.second == "8.8.8.8" && parse_cast_invitation(routed.first) == routed);
+  for (auto bad : {QString(key).replace("14000", "99999"), QString(key).replace("-10-", "-8-"),
+                   QString(key).replace("192.168.1.20", "224.0.0.1"),
+                   QString(key).replace("192.168.1.20", "127.0.0.1"),
+                   QString(key).replace("192.168.1.20", "0.0.0.0"), key.left(key.size()-1),
+                   QString("SeriousShot 192.168.1.19 ") + key})
+    HDRSHOT_CHECK(parse_cast_invitation(bad).first.isEmpty());
+}
 
 constexpr QPoint window_point{100, 90};
 constexpr PixelRect front_window{160, 140, 180, 120};
@@ -321,7 +1464,7 @@ void first_press_picks_the_display_for_drag_or_window_click() {
         catalog.complete(0, {front_candidate, {2, DisplayId{2}, back_window, 1}});
         qApp->processEvents();
       }
-      const auto& screen = f.screens.at(target);
+      const auto& screen = f.screens.at(static_cast<std::size_t>(target));
       auto* surface = recording_surface_on(screen);
       HDRSHOT_CHECK(surface);
       QCursor::setPos(surface->mapToGlobal(window_point));
@@ -336,7 +1479,7 @@ void first_press_picks_the_display_for_drag_or_window_click() {
         // Qt keeps the grab on the originating surface across the seam.
         end = {target == 1 ? -50 : surface->width() + 50, 192};
         QCursor::setPos(surface->mapToGlobal(end));
-        HDRSHOT_CHECK(QGuiApplication::screenAt(QCursor::pos()) == f.screens.at(1 - target).screen.data());
+        HDRSHOT_CHECK(QGuiApplication::screenAt(QCursor::pos()) == f.screens.at(static_cast<std::size_t>(1 - target)).screen.data());
         mouse(surface, QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
         expected = target == 1 ? PixelRect{0, 180, 200, 204}
                                : PixelRect{200, 180, screen.display.capture_size_px.width - 200, 204};
@@ -1038,7 +2181,7 @@ void check_compact_waiting(const Fixture& f, const QRect& anchor) {
   auto* summary = f.toolbar->findChild<QLabel*>("recordingSummary");
   HDRSHOT_CHECK(waiting && waiting->isVisible() && waiting->text() == qtTrId("recording.starting"));
   HDRSHOT_CHECK(notice && !notice->isVisible() && separator && !separator->isVisible());
-  HDRSHOT_CHECK(summary && !summary->isVisible() && !f.mode->isVisible() && !f.audio->isVisible());
+  HDRSHOT_CHECK(summary && !summary->isVisible() && !f.mode->isVisible() && !f.system->isVisible() && !f.microphone->isVisible());
   HDRSHOT_CHECK(!f.begin->isVisible() && f.cancel->isVisible() && f.cancel->isEnabled());
   const auto panel = global_rect(f.begin->parentWidget());
   const auto label = global_rect(waiting);
@@ -1184,7 +2327,7 @@ void running_time_expands_and_toolbar_background_is_painted() {
     qApp->processEvents();
     const auto image = f.toolbar->grab().toImage();
     HDRSHOT_CHECK(image.pixelColor(image.width() / 2, 3) ==
-        (color.lightness() < 128 ? QColor("#26292E") : QColor("#F5F6F8")));
+        (color.lightness() < 128 ? QColor("#292929") : QColor("#F6F6F6")));
   }
   f.begin->click();
   f.backend.update(f.backend.request->attempt, RecordingFirstFrame{
@@ -1204,7 +2347,7 @@ void running_time_expands_and_toolbar_background_is_painted() {
   HDRSHOT_CHECK(f.hud->width() > initial_width);
   HDRSHOT_CHECK(f.stop->window()->pos() == stop_position);
   const auto image = f.hud->grab().toImage();
-  HDRSHOT_CHECK(image.pixelColor(image.width() / 2, 3) == QColor("#26292E"));
+  HDRSHOT_CHECK(image.pixelColor(image.width() / 2, 3) == QColor("#292929"));
 }
 
 void selection_border_and_edge_cursors() {
@@ -1765,7 +2908,7 @@ void settings_refresh_discards_stale_capability_and_preserves_running_request() 
   const auto& [old, old_callback] = f.backend.pending[0];
   RecordingBackend::answer(latest, latest_callback, RecordingChroma::yuv444);
   RecordingBackend::answer(old, old_callback, RecordingChroma::yuv420);
-  HDRSHOT_CHECK(f.begin->isEnabled() && f.mode->currentText().contains("sdr_p3"));
+  HDRSHOT_CHECK(f.begin->isEnabled() && f.mode->currentText().contains(qtTrId("recording.sdr_p3")));
   f.begin->click();
   HDRSHOT_CHECK(f.backend.request->resolved.format == latest.format);
   HDRSHOT_CHECK(f.backend.request->resolved.chroma == RecordingChroma::yuv444);
@@ -1955,9 +3098,9 @@ void start_time_chroma_fallback_displays_the_delivered_format() {
   HDRSHOT_CHECK(actual.format.chroma_preference == RecordingChromaPreference::prefer_444);
 }
 
-QListView* open_audio_menu(Fixture& f) {
-  f.audio->showPopup();
-  return check_open_menu(f.toolbar, f.audio);
+QListView* open_range_menu(Fixture& f) {
+  f.mode->showPopup();
+  return check_open_menu(f.toolbar, f.mode);
 }
 
 void embedded_menus_keep_body_anchor_and_fit_both_rows_on_first_show() {
@@ -1972,7 +3115,8 @@ void embedded_menus_keep_body_anchor_and_fit_both_rows_on_first_show() {
 #endif
     const auto id = f.toolbar->internalWinId();
     HDRSHOT_CHECK(id && button.isValid());
-    for (auto* combo : {f.audio, f.mode}) {
+    {
+      auto* combo = f.mode;
       const auto anchor = global_rect(combo);
       QSize first_size;
       for (int open = 0; open < 2; ++open) {
@@ -2011,7 +3155,7 @@ void menu_padding_keeps_selection_and_tab_leaves_before_starting() {
     f.select();
     f.toolbar->activateWindow();
     QApplication::processEvents();
-    auto* list = open_audio_menu(f);
+    auto* list = open_range_menu(f);
     auto* menu = list->parentWidget();
     const QPoint padding(menu->width() / 2, 2);
     HDRSHOT_CHECK(menu->rect().contains(padding) && !menu->childAt(padding));
@@ -2019,8 +3163,7 @@ void menu_padding_keeps_selection_and_tab_leaves_before_starting() {
     mouse(menu, QEvent::MouseButtonPress, padding, Qt::LeftButton, Qt::LeftButton);
     mouse(menu, QEvent::MouseButtonRelease, padding, Qt::LeftButton, Qt::NoButton);
     HDRSHOT_CHECK(visible_menu(f.toolbar) == list && list->currentIndex() == selected);
-    for (int row = 0; row < f.audio->count(); ++row)
-      HDRSHOT_CHECK(f.audio->itemData(row, Qt::CheckStateRole).toInt() == Qt::Unchecked);
+    HDRSHOT_CHECK(!f.system->isChecked() && !f.microphone->isChecked() && f.mode->currentIndex() == 0);
     HDRSHOT_CHECK(QApplication::focusWidget() == list);
     const auto step_focus = [backwards] {
       QKeyEvent tab(QEvent::KeyPress, backwards ? Qt::Key_Backtab : Qt::Key_Tab,
@@ -2051,12 +3194,12 @@ void start_from_an_upward_menu_uses_the_same_anchor_as_a_closed_toolbar() {
     Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
     drag(f.surface, {1, 1}, f.surface->rect().bottomRight() - QPoint(1, 1));
     const auto anchor = global_rect(f.begin->parentWidget());
-    auto* list = open_audio_menu(f);
+    auto* list = open_range_menu(f);
     const auto button = global_rect(f.begin);
     HDRSHOT_CHECK(global_rect(list->parentWidget()).bottom() < button.top());
-    click_audio_row(*list, 0);
+    f.system->click();
     HDRSHOT_CHECK(global_rect(f.begin) == button && visible_menu(f.toolbar) == list);
-    if (!open_menu) f.audio->hidePopup();
+    if (!open_menu) f.mode->hidePopup();
     f.overlay.toggle(RecordingClock::now());
     HDRSHOT_CHECK(f.backend.request && !visible_menu(f.toolbar));
     check_compact_waiting(f, anchor);
@@ -2080,11 +3223,11 @@ void deactivation_defers_dismissal_and_does_not_close_a_reopened_menu() {
   QApplication::processEvents();
 
   const auto deactivate = [&] {
-    auto* original = open_audio_menu(f);
+    auto* original = open_range_menu(f);
     HDRSHOT_CHECK(QApplication::focusWidget() == original);
     bool refocused_owner = false;
     const auto connection = QObject::connect(qApp, &QApplication::focusChanged,
-        [&](QWidget*, QWidget* next) { refocused_owner |= (next == f.audio); });
+        [&](QWidget*, QWidget* next) { refocused_owner |= (next == f.mode); });
     QEvent event(QEvent::WindowDeactivate);
     QApplication::sendEvent(f.toolbar, &event);
     QObject::disconnect(connection);
@@ -2097,9 +3240,10 @@ void deactivation_defers_dismissal_and_does_not_close_a_reopened_menu() {
 
   // Reopening the same combo reuses its QListView. An old callback must
   // distinguish two openings even when both widget pointers are identical.
-  for (auto* next : {f.audio, f.mode}) {
+  {
+    auto* next = f.mode;
     deactivate();
-    if (next == f.audio) f.audio->hidePopup();
+    f.mode->hidePopup();
     next->showPopup();
     auto* reopened = check_open_menu(f.toolbar, next);
     QApplication::processEvents();
@@ -2117,15 +3261,13 @@ void switching_and_outside_clicks_dismiss_once_and_release_the_monitor() {
     f.select();
     monitor = f.activation.outside_click;
     const auto anchor = global_rect(f.begin);
-    auto* audio_list = open_audio_menu(f);
-    click_audio_row(*audio_list, 0);
-    HDRSHOT_CHECK(global_rect(f.begin) == anchor && visible_menu(f.toolbar) == audio_list);
-
-    const auto point = f.mode->rect().center();
-    mouse(f.mode, QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
-    mouse(f.mode, QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
-    auto* mode_list = check_open_menu(f.toolbar, f.mode);
-    HDRSHOT_CHECK(!audio_list->isVisible() && audio_list != mode_list && *monitor);
+    auto* original = open_range_menu(f);
+    const auto point = f.system->rect().center();
+    mouse(f.system, QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
+    mouse(f.system, QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
+    HDRSHOT_CHECK(global_rect(f.begin) == anchor && !original->isVisible() && !*monitor && f.system->isChecked());
+    open_range_menu(f);
+    HDRSHOT_CHECK(static_cast<bool>(*monitor));
     auto external_click = *monitor;
     external_click();
     qApp->processEvents();
@@ -2142,7 +3284,7 @@ void switching_and_outside_clicks_dismiss_once_and_release_the_monitor() {
     mouse(&other_target, QEvent::MouseButtonRelease, outside, Qt::LeftButton, Qt::NoButton);
     HDRSHOT_CHECK(clicks == 1 && !visible_menu(f.toolbar) && !*monitor && !f.backend.request);
 
-    open_audio_menu(f);
+    open_range_menu(f);
     f.backend.defer_queries = true;
     drag(f.surface, {340, 230}, {480, 320});
     HDRSHOT_CHECK(!visible_menu(f.toolbar) && !*monitor && f.backend.pending.size() == 1);
@@ -2150,7 +3292,7 @@ void switching_and_outside_clicks_dismiss_once_and_release_the_monitor() {
     HDRSHOT_CHECK((query.selection.local_pixels == PixelRect{680, 460, 280, 180}));
     RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
     HDRSHOT_CHECK(f.begin->isEnabled());
-    destroyed_list = open_audio_menu(f);
+    destroyed_list = open_range_menu(f);
   }
   QApplication::processEvents();
   HDRSHOT_CHECK(destroyed_list.isNull() && !*monitor);
@@ -2172,37 +3314,35 @@ void audio_rechecks_keep_the_toolbar_and_menu_still() {
     if (bottom_edge) drag(f.surface, {1, 1}, f.surface->rect().bottomRight() - QPoint(1, 1));
     else f.select();
     auto* summary = f.toolbar->findChild<QLabel*>("recordingSummary");
-    auto* permission = f.toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
     auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
-    HDRSHOT_CHECK(summary && summary->isVisible() && permission && notice);
+    HDRSHOT_CHECK(summary && summary->isVisible() && notice);
     const auto caption = summary->text();
     HDRSHOT_CHECK(caption.contains("4:2:0") && caption.contains("30 fps"));
-    auto* list = open_audio_menu(f);
+    auto* list = open_range_menu(f);
     qApp->processEvents();
     LayoutChanges events;
     for (auto* widget : std::array<QWidget*, 8>{f.toolbar, f.begin->parentWidget(), list->parentWidget(),
-                                               f.begin, f.audio, summary, notice, permission})
+                                               f.begin, f.system, summary, notice, f.microphone})
       widget->installEventFilter(&events);
     f.backend.defer_queries = true;
     RecordingAudioSelection expected;
     for (int row : {0, 0, 1, 0, 0, 1, 0, 1}) {
       if (row == 0) expected.system = !expected.system;
       else expected.microphone = !expected.microphone;
-      const auto previous = f.backend.pending.size();
-      click_audio_row(*list, row);
-      HDRSHOT_CHECK(f.backend.pending.size() == previous + 1 && !f.begin->isEnabled());
-      HDRSHOT_CHECK(!f.overlay.prepare_hotkey(RecordingClock::now(), [] {}, [] {}));
-      f.overlay.toggle(RecordingClock::now());
-      HDRSHOT_CHECK(!f.backend.request && !permission->isVisible() && !notice->isVisible());
-      HDRSHOT_CHECK(!events.changed && summary->text() == caption && visible_menu(f.toolbar) == list);
-      const auto& [query, complete] = f.backend.pending.back();
-      HDRSHOT_CHECK(query.audio == expected);
-      RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
+      (row ? f.microphone : f.system)->click();
+      const auto placements = f.activation.toolbar_placements;
+      if (f.backend.sources.back().command.enabled) {
+        for (int pulse = 1; pulse <= 20; ++pulse)
+          f.backend.publish(f.backend.sources.size() - 1, RecordingSourcePhase::active, float(pulse) / 20.f);
+        HDRSHOT_CHECK(f.activation.toolbar_placements == placements);
+      }
       qApp->processEvents();
+      HDRSHOT_CHECK(f.backend.pending.empty() && f.backend.cast_pending.empty());
+      HDRSHOT_CHECK(f.system->isChecked() == expected.system && f.microphone->isChecked() == expected.microphone);
       HDRSHOT_CHECK(!events.changed && summary->text() == caption && visible_menu(f.toolbar) == list);
-      HDRSHOT_CHECK(f.begin->isEnabled() && !permission->isVisible() && !notice->isVisible());
+      HDRSHOT_CHECK(f.begin->isEnabled() && f.share->isEnabled() && !notice->isVisible());
     }
-    HDRSHOT_CHECK(f.backend.permission_requests == 0);
+    HDRSHOT_CHECK(f.backend.sources.size() == 8);
   }
 }
 
@@ -2233,12 +3373,12 @@ void chroma_fallback_is_reused_only_for_the_same_video_selection() {
   drag(f.surface, {31, 41}, {286, 192});
   fallback();
   const auto caption = summary->text();
-  auto* list = open_audio_menu(f);
+  auto* list = open_range_menu(f);
   const auto frame = global_rect(f.toolbar);
-  click_audio_row(*list, 1);
-  HDRSHOT_CHECK(!f.begin->isEnabled() && summary->text() == caption && global_rect(f.toolbar) == frame);
+  f.microphone->click();
+  HDRSHOT_CHECK(f.begin->isEnabled() && summary->text() == caption && global_rect(f.toolbar) == frame);
   HDRSHOT_CHECK(notice->isVisible() && notice->text() == qtTrId("recording.chroma_fallback"));
-  fallback();
+  HDRSHOT_CHECK(f.backend.pending.empty());
   escape(list);
 
   f.reopen();
@@ -2255,81 +3395,161 @@ void chroma_fallback_is_reused_only_for_the_same_video_selection() {
   HDRSHOT_CHECK(f.begin->isEnabled() && !notice->isVisible() && summary->text().contains("4:4:4"));
 }
 
-void audio_checklist_preserves_single_select_and_rejects_stale_start() {
+int lit_segments(QWidget* button) {
+  const auto image = button->grab().toImage();
+  int lit = 0;
+  for (int i = 0; i < 5; ++i) {
+    const auto color = logical_pixel(image, 9 + 5 * i, 31);
+    if (color.green() > color.red() + 30 && color.green() > color.blue() + 15) ++lit;
+  }
+  return lit;
+}
+
+void audio_buttons_reject_stale_starts_and_support_keyboard_and_accessibility() {
   Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
   f.select();
   f.toolbar->activateWindow();
-  f.audio->setFocus(Qt::TabFocusReason);
+  f.system->setFocus(Qt::TabFocusReason);
   qApp->processEvents();
-  HDRSHOT_CHECK(f.toolbar->focusWidget() == f.audio);
-  HDRSHOT_CHECK(f.audio->isVisible() && f.audio->accessibleDescription() == qtTrId("recording.audio.none"));
+  HDRSHOT_CHECK(f.toolbar->focusWidget() == f.system);
+  if (auto prefix = qEnvironmentVariable("HDRSHOT_CONTROLS_CAPTURE"); !prefix.isEmpty())
+    HDRSHOT_CHECK(f.toolbar->grab().save(prefix + "-preview.png"));
+  for (auto* button : {f.system, f.microphone}) {
+    HDRSHOT_CHECK(button->isVisible() && !button->isChecked() && button->size() == QSize(38, 38));
+    HDRSHOT_CHECK(button->accessibleDescription() == qtTrId("recording.audio.off"));
+    const auto image = button->grab().toImage();
+    const auto slash = logical_pixel(image, 10, 10);
+    const auto backing = logical_pixel(image, 10, 14);
+    HDRSHOT_CHECK(std::abs(slash.lightness() - backing.lightness()) > 60);
+    HDRSHOT_CHECK(button->focusPolicy() == Qt::StrongFocus);
+  }
   const auto get_hotkey = [&] {
     return f.overlay.prepare_hotkey(RecordingClock::now(), [] {}, [] {});
   };
   auto stale_none = get_hotkey();
-  auto* list = open_audio_menu(f);
-  const auto width = f.audio->width();
-  click_audio_row(*list, 0);
-  HDRSHOT_CHECK(visible_menu(f.toolbar) == list);
-  HDRSHOT_CHECK(f.audio->width() == width && f.audio->accessibleDescription() == qtTrId("recording.audio.system"));
-  HDRSHOT_CHECK(f.audio->itemData(0, Qt::CheckStateRole).toInt() == Qt::Checked);
-  HDRSHOT_CHECK(f.mode->currentIndex() == 0 && f.backend.permission_requests == 0);
+  auto* ax = QAccessible::queryAccessibleInterface(f.system);
+  HDRSHOT_CHECK(ax && ax->text(QAccessible::Name) == qtTrId("recording.audio.system"));
+  HDRSHOT_CHECK(ax->actionInterface() &&
+                ax->actionInterface()->actionNames().contains(QAccessibleActionInterface::pressAction()));
+  ax->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+  QEventLoop wait;
+  QTimer::singleShot(180, &wait, &QEventLoop::quit);
+  wait.exec();
+  HDRSHOT_CHECK(f.system->isChecked() && ax->state().checked && !f.microphone->isChecked());
   auto stale_system = get_hotkey();
-  list->setCurrentIndex(list->model()->index(1, 0));
-  QKeyEvent space(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
-  QApplication::sendEvent(list, &space);
-  qApp->processEvents();
-  HDRSHOT_CHECK(visible_menu(f.toolbar) == list);
-  HDRSHOT_CHECK(f.audio->itemData(0, Qt::CheckStateRole).toInt() == Qt::Checked &&
-                f.audio->itemData(1, Qt::CheckStateRole).toInt() == Qt::Checked);
-  HDRSHOT_CHECK(f.audio->accessibleDescription() == qtTrId("recording.audio.both").arg(
-      qtTrId("recording.audio.system"), qtTrId("recording.audio.microphone")));
+  mode_key(f.system, Qt::Key_Tab);
+  HDRSHOT_CHECK(f.toolbar->focusWidget() == f.microphone);
+  for (const auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+    QKeyEvent space(type, Qt::Key_Space, Qt::NoModifier);
+    QApplication::sendEvent(f.microphone, &space);
+  }
+  HDRSHOT_CHECK(f.system->isChecked() && f.microphone->isChecked() && f.backend.sources.size() == 2);
   stale_system();
   stale_none();
   HDRSHOT_CHECK(!f.backend.request);
-  escape(list);
-  HDRSHOT_CHECK(!visible_menu(f.toolbar) && f.overlay.selecting() && f.toolbar->focusWidget() == f.audio);
-  auto* first_menu = open_audio_menu(f);
-  HDRSHOT_CHECK(first_menu == list);
   auto current = get_hotkey();
+  f.backend.publish(0, RecordingSourcePhase::active, .6f);
+  HDRSHOT_CHECK(lit_segments(f.system) == 3 && !lit_segments(f.microphone));
   current();
-  HDRSHOT_CHECK(!visible_menu(f.toolbar) && f.backend.request);
-  HDRSHOT_CHECK((f.backend.request->resolved.audio == RecordingAudioSelection{true, true}));
-  const auto attempt = f.backend.request->attempt;
-  const auto resolved = f.backend.request->resolved;
+  HDRSHOT_CHECK(f.backend.request && f.backend.request->resolved.audio == (RecordingAudioSelection{true, true}));
+  auto request = *f.backend.request;
   f.cancel->click();
-  f.backend.update(attempt, RecordingCancelled{});
-  f.backend.update(attempt, RecordingReleased{});
+  f.backend.update(request.attempt, RecordingCancelled{});
+  f.backend.update(request.attempt, RecordingReleased{});
   qApp->processEvents();
-  HDRSHOT_CHECK(f.audio->itemData(0, Qt::CheckStateRole).toInt() == Qt::Checked &&
-                f.audio->itemData(1, Qt::CheckStateRole).toInt() == Qt::Checked);
+  HDRSHOT_CHECK(f.system->isChecked() && f.microphone->isChecked());
+  HDRSHOT_CHECK(f.system->accessibleDescription() == qtTrId("recording.audio.retained") &&
+                f.backend.sources.size() == 2 && !lit_segments(f.system));
   f.begin->click();
-  HDRSHOT_CHECK(f.backend.request->attempt != attempt &&
-                f.backend.request->resolved.audio == resolved.audio &&
-                f.backend.request->resolved.selection == resolved.selection &&
-                f.backend.request->resolved.format == resolved.format);
+  HDRSHOT_CHECK(f.backend.request->attempt != request.attempt &&
+                f.backend.request->resolved.audio == request.resolved.audio &&
+                f.backend.request->resolved.selection == request.resolved.selection &&
+                f.backend.request->resolved.format == request.resolved.format &&
+                f.backend.sources.size() == 4 && f.backend.sources[2].command.retry &&
+                f.backend.sources[2].command.identity == f.backend.sources[0].identity &&
+                f.backend.sources[2].identity != f.backend.sources[0].identity);
+}
+
+void edge_resize_preserves_preview_audio_only() {
+  for (const bool share : {false, true}) {
+    Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
+    f.select();
+    f.system->click();
+    f.microphone->click();
+    auto stale = f.overlay.prepare_hotkey(RecordingClock::now(), [] {}, [] {});
+    mouse(f.surface, QEvent::MouseButtonPress, {286, 192}, Qt::LeftButton, Qt::LeftButton);
+    mouse(f.surface, QEvent::MouseMove, {287, 192}, Qt::NoButton, Qt::LeftButton);
+    HDRSHOT_CHECK(stale && !f.toolbar->isVisible() && f.backend.sources.size() == 2);
+    stale();
+    HDRSHOT_CHECK(!f.backend.request && !f.overlay.prepare_hotkey(RecordingClock::now(), [] {}, [] {}));
+    mouse(f.surface, QEvent::MouseButtonRelease, {287, 192}, Qt::LeftButton, Qt::NoButton);
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.system->isChecked() && f.microphone->isChecked() && f.backend.sources.size() == 2);
+    (share ? f.share : f.begin)->click();
+    HDRSHOT_CHECK(f.backend.request && bool(f.backend.request->cast) == share &&
+                  f.backend.request->resolved.audio == (RecordingAudioSelection{true, true}));
+  }
+  enum class Loss { ungrab, hide, settings, size };
+  for (const auto loss : {Loss::ungrab, Loss::hide, Loss::settings, Loss::size}) {
+    Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
+    f.select();
+    f.system->click();
+    f.microphone->click();
+    mouse(f.surface, QEvent::MouseButtonPress, {286, 192}, Qt::LeftButton, Qt::LeftButton);
+    HDRSHOT_CHECK(f.backend.sources.size() == 2 && !f.toolbar->isVisible());
+    if (loss == Loss::ungrab) {
+      QEvent cancel(QEvent::UngrabMouse);
+      QApplication::sendEvent(f.surface, &cancel);
+    } else if (loss == Loss::hide) {
+      QHideEvent hidden;
+      QApplication::sendEvent(f.surface, &hidden);
+    } else if (loss == Loss::settings) {
+      f.overlay.set_settings_active(true);
+      HDRSHOT_CHECK(!f.surface->isVisible());
+      f.overlay.set_settings_active(false);
+    } else {
+      ++f.screens.front().display.capture_size_px.width;  // Same display id and generation.
+      f.overlay.update_displays(f.screens, RecordingClock::now());
+    }
+    const bool retired = loss == Loss::size || loss == Loss::hide;
+    if (retired) {
+      HDRSHOT_CHECK(!f.overlay.busy() && f.backend.retired.size() == 1 &&
+                    !f.backend.sources[0].command.scope_gate->open());
+    } else {
+      HDRSHOT_CHECK(f.overlay.selecting() && f.backend.sources.size() == 4 &&
+                    !f.backend.sources[2].command.enabled && !f.backend.sources[3].command.enabled);
+    }
+    if (f.surface) mouse(f.surface, QEvent::MouseButtonRelease, {287, 192}, Qt::LeftButton, Qt::NoButton);
+    qApp->processEvents();
+    HDRSHOT_CHECK(!f.backend.request && !f.toolbar->isVisible() &&
+                  f.backend.sources.size() == (retired ? 2u : 4u));
+  }
+  Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
+  f.select();
+  f.system->click();
+  drag(f.surface, {100, 100}, {210, 180});
+  HDRSHOT_CHECK(!f.system->isChecked() && f.backend.sources.size() == 2 && !f.backend.sources[1].command.enabled);
 }
 
 void audio_survives_start_failure_and_resets_on_new_open() {
   Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
   f.select();
-  auto* list = open_audio_menu(f);
-  click_audio_row(*list, 0);
-  click_audio_row(*list, 1);
-  escape(list);
+  f.system->click();
+  f.microphone->click();
   confirm_mode_by_mouse(f, 1);
   f.begin->click();
   const auto initial = *f.backend.request;
   HDRSHOT_CHECK((initial.resolved.audio == RecordingAudioSelection{true, true}));
   f.backend.update(initial.attempt, RecordingFailure{
       {ErrorCode::capture_failed, "test", Retryability::after_user_action, {}}, {}});
+  f.backend.sources[1].identity->invalidate_retry();  // Failure raced the queued release.
   f.backend.update(initial.attempt, RecordingReleased{});
   qApp->processEvents();
-  HDRSHOT_CHECK(f.overlay.selecting() && f.begin->isEnabled());
-  for (int row : {0, 1}) HDRSHOT_CHECK(f.audio->itemData(row, Qt::CheckStateRole).toInt() == Qt::Checked);
+  HDRSHOT_CHECK(f.overlay.selecting() && f.begin->isEnabled() && f.system->isChecked() &&
+                !f.microphone->isChecked() && f.backend.sources.size() == 2);
   f.begin->click();
   const auto retry = *f.backend.request;
-  HDRSHOT_CHECK(retry.attempt != initial.attempt && retry.resolved.audio == initial.resolved.audio &&
+  HDRSHOT_CHECK(retry.attempt != initial.attempt && retry.resolved.audio == (RecordingAudioSelection{true, false}) &&
                 retry.resolved.selection == initial.resolved.selection);
   f.backend.update(retry.attempt, RecordingFirstFrame{retry.resolved, {}, RecordingClock::now()});
   f.stop->click();
@@ -2338,290 +3558,274 @@ void audio_survives_start_failure_and_resets_on_new_open() {
   f.backend.update(retry.attempt, RecordingReleased{});
   f.reopen();
   f.select();
-  for (int row : {0, 1}) HDRSHOT_CHECK(f.audio->itemData(row, Qt::CheckStateRole).toInt() == Qt::Unchecked);
-  HDRSHOT_CHECK(f.audio->accessibleDescription() == qtTrId("recording.audio.none"));
+  HDRSHOT_CHECK(!f.system->isChecked() && !f.microphone->isChecked());
+  HDRSHOT_CHECK(f.system->accessibleDescription() == qtTrId("recording.audio.off"));
   f.begin->click();
-  HDRSHOT_CHECK(f.backend.request->resolved.audio == RecordingAudioSelection{} && f.backend.permission_requests == 0);
+  HDRSHOT_CHECK(f.backend.request->resolved.audio == RecordingAudioSelection{} && f.backend.sources.size() == 3);
 }
 
-void explicit_microphone_permission_is_separate_from_begin() {
+void permissions_during_selection_do_not_block_video_or_reopen_old_inputs() {
   Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
-  f.backend.microphone_allowed = false;
   f.select();
-  auto* list = open_audio_menu(f);
-  click_audio_row(*list, 1);
-  escape(list);
-  HDRSHOT_CHECK(!f.begin->isEnabled() && !f.backend.request && f.backend.permission_requests == 0);
-  auto* authorize = f.toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
-  auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
-  HDRSHOT_CHECK(authorize->isVisible() && authorize->isEnabled());
-  HDRSHOT_CHECK(notice->text() == qtTrId("recording.audio.permission_required"));
-  HDRSHOT_CHECK(notice->styleSheet().contains(QStringLiteral("#FF7382")));
-  authorize->click();
-  HDRSHOT_CHECK(f.backend.permission_requests == 1 && !authorize->isEnabled() && !f.begin->isEnabled());
-  HDRSHOT_CHECK(!f.backend.request && notice->text() == qtTrId("recording.audio.waiting_permission"));
-  HDRSHOT_CHECK(!notice->styleSheet().contains(QStringLiteral("#FF7382")) &&
-                !notice->styleSheet().contains(QStringLiteral("#3FC77A")));
-  std::exchange(f.backend.permission, {})({RecordingAudioSource::microphone, RecordingAudioStatus::permission_denied});
-  HDRSHOT_CHECK(authorize->isEnabled() && notice->text() == qtTrId("recording.audio.permission_denied"));
-  HDRSHOT_CHECK(notice->styleSheet().contains(QStringLiteral("#FF7382")));
-  authorize->click();
-  f.backend.microphone_allowed = true;
+  const auto bounds = f.toolbar->geometry();
+  f.backend.defer_sources = true;
   f.backend.defer_queries = true;
-  std::exchange(f.backend.permission, {})({RecordingAudioSource::microphone, RecordingAudioStatus::available});
-  qApp->processEvents();
-  HDRSHOT_CHECK(!authorize->isVisible() && !notice->isVisible() && !f.begin->isEnabled());
-  HDRSHOT_CHECK(f.backend.pending.size() == 1 && !f.backend.request);
-  const auto granted = global_rect(f.toolbar);
-  const auto& [query, complete] = f.backend.pending.front();
-  RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
-  qApp->processEvents();
-  HDRSHOT_CHECK(f.backend.permission_requests == 2 && f.begin->isEnabled() && !authorize->isVisible());
-  HDRSHOT_CHECK(!notice->isVisible() && global_rect(f.toolbar) == granted);
+  HDRSHOT_CHECK(f.backend.sources.empty());
+  f.microphone->click();
+  HDRSHOT_CHECK(f.backend.sources.size() == 1 && f.backend.sources[0].command.enabled && !f.microphone->isChecked());
+  HDRSHOT_CHECK(f.microphone->accessibleDescription().contains(qtTrId("recording.audio.waiting")));
+  f.system->click();
+  f.backend.publish(1, RecordingSourcePhase::opening);
+  HDRSHOT_CHECK(f.system->accessibleDescription().contains(qtTrId("recording.audio.opening")));
+  f.backend.publish(1, RecordingSourcePhase::active, .84f);
+  HDRSHOT_CHECK(f.system->isChecked() && lit_segments(f.system) == 5);
+  const auto capture = qEnvironmentVariable("HDRSHOT_CONTROLS_CAPTURE");
+  if (!capture.isEmpty()) HDRSHOT_CHECK(f.toolbar->grab().save(capture + "-permission.png"));
+  f.microphone->click();
+  HDRSHOT_CHECK(f.backend.sources.size() == 3 && !f.backend.sources[2].command.enabled);
+  f.backend.publish(0, RecordingSourcePhase::active, 1.f);
+  HDRSHOT_CHECK(!f.microphone->isChecked() && !lit_segments(f.microphone));
+  f.microphone->click();
+  f.backend.publish(3, RecordingSourcePhase::failed, 0.f, RecordingSourceError::permission_denied);
+  HDRSHOT_CHECK(f.microphone->accessibleDescription() ==
+      qtTrId("recording.audio.retry").arg(qtTrId("recording.audio.denied")));
+  if (!capture.isEmpty()) HDRSHOT_CHECK(f.toolbar->grab().save(capture + "-denied.png"));
+  f.backend.publish(3, RecordingSourcePhase::active, 1.f);
+  HDRSHOT_CHECK(!f.microphone->isChecked() && f.system->isChecked() && f.toolbar->geometry() == bounds);
+  HDRSHOT_CHECK(f.share->isEnabled() && f.begin->isEnabled() && f.backend.pending.empty() &&
+                f.backend.cast_pending.empty());
+  f.microphone->click();
   f.begin->click();
-  HDRSHOT_CHECK((f.backend.request->resolved.audio == RecordingAudioSelection{false, true}));
-  HDRSHOT_CHECK(f.backend.request->first_frame_deadline &&
-                *f.backend.request->first_frame_deadline >= RecordingClock::now());
+  HDRSHOT_CHECK(f.backend.sources.size() == 5 && f.backend.request->source_generation[1] ==
+                f.backend.sources[4].command.generation);
+  const auto request = *f.backend.request;
+  f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+  HDRSHOT_CHECK(!lit_segments(f.hud_system) && !f.hud_microphone->isChecked());
+  f.backend.publish(4, RecordingSourcePhase::active, 1.f);
+  HDRSHOT_CHECK(!f.hud_microphone->isChecked());
+  f.backend.publish(4, RecordingSourcePhase::active, .21f, {}, request.attempt);
+  HDRSHOT_CHECK(f.hud_microphone->isChecked() && lit_segments(f.hud_microphone) == 2);
+  HDRSHOT_CHECK(f.backend.sources.size() == 5 && f.stop->isEnabled() && f.pause->isEnabled());
 }
 
-void audio_errors_follow_the_affected_source_during_rechecks() {
-  Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
+void preview_interrupt_and_quit_wait_for_exact_scope_retirement() {
+  Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
+  f.backend.defer_release = true;
   f.select();
-  f.backend.defer_queries = true;
-  auto* permission = f.toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
-  auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
-  HDRSHOT_CHECK(permission && notice);
-  auto* list = open_audio_menu(f);
-  const auto fail = [&](ErrorCode code, const char* reason) {
-    HDRSHOT_CHECK(f.backend.pending.size() == 1);
-    const auto [query, complete] = f.backend.pending.front();
-    f.backend.pending.clear();
-    complete(query.id, Result<ResolvedRecording, Error>::failure(
-        {code, "test", Retryability::after_user_action, {{"reason", reason}}}));
-    qApp->processEvents();
-    HDRSHOT_CHECK(!f.begin->isEnabled() && notice->isVisible());
-  };
-  click_audio_row(*list, 1);
-  fail(ErrorCode::permission_denied, "microphone_permission_required");
-  HDRSHOT_CHECK(permission->isVisible() && notice->text() == qtTrId("recording.audio.permission_required"));
-  const auto frame = global_rect(f.toolbar);
-  click_audio_row(*list, 0);
-  HDRSHOT_CHECK(permission->isVisible() && notice->isVisible() && global_rect(f.toolbar) == frame);
-  HDRSHOT_CHECK(!f.begin->isEnabled() && notice->text() == qtTrId("recording.audio.permission_required"));
-  fail(ErrorCode::capture_failed, "system_audio_input");
-  HDRSHOT_CHECK(permission->isVisible() && permission->isEnabled());
-  HDRSHOT_CHECK(notice->text().count(qtTrId("recording.audio.system_unavailable")) == 1);
-  HDRSHOT_CHECK(notice->text().count(qtTrId("recording.audio.permission_required")) == 1);
-  click_audio_row(*list, 1);
-  HDRSHOT_CHECK(!permission->isVisible() && notice->isVisible() && !f.begin->isEnabled());
-  HDRSHOT_CHECK(notice->text() == qtTrId("recording.audio.system_unavailable"));
-  fail(ErrorCode::capture_failed, "system_audio_input");
-  click_audio_row(*list, 0);
-  HDRSHOT_CHECK(!permission->isVisible() && !notice->isVisible() && !f.begin->isEnabled());
-  HDRSHOT_CHECK(f.backend.pending.size() == 1 && f.backend.permission_requests == 0);
-  const auto& [query, complete] = f.backend.pending.front();
-  HDRSHOT_CHECK(query.audio == RecordingAudioSelection{});
-  RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
-  HDRSHOT_CHECK(f.begin->isEnabled() && !permission->isVisible() && !notice->isVisible());
-}
-
-void rechecking_only_retires_confirmed_or_obsolete_errors() {
-  Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
+  f.system->click();
+  const auto before = f.backend.sources.front().command;
+  const auto at = RecordingClock::now();
+  const auto scope = f.overlay.interrupt_route()->interrupt(at);
+  HDRSHOT_CHECK(scope == before.scope && !before.scope_gate->open());
+  f.overlay.interrupt(scope, at, RecordingStopReason::interrupted);
+  HDRSHOT_CHECK(f.overlay.busy() && !f.overlay.selecting() && !f.toolbar->isVisible());
+  f.overlay.open(f.screens, f.prefs);
+  HDRSHOT_CHECK(!f.overlay.selecting() && f.backend.retired == std::vector{scope});
+  f.backend.releases.front()();
+  HDRSHOT_CHECK(!f.overlay.busy());
+  f.reopen();
   f.select();
-  f.backend.defer_queries = true;
-  auto* list = open_audio_menu(f);
-  auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
-  auto* permission = f.toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
-  const auto fail = [&](Error error) {
-    const auto [query, complete] = f.backend.pending.back();
-    complete(query.id, Result<ResolvedRecording, Error>::failure(std::move(error)));
-    qApp->processEvents();
-    HDRSHOT_CHECK(!f.begin->isEnabled() && notice->isVisible());
-  };
-  click_audio_row(*list, 0);
-  fail({ErrorCode::capture_failed, "test", Retryability::after_user_action, {{"reason", "system_audio_input"}}});
-  click_audio_row(*list, 1);
-  HDRSHOT_CHECK(notice->text() == qtTrId("recording.audio.system_unavailable"));
-  fail({ErrorCode::permission_denied, "test", Retryability::after_user_action,
-        {{"reason", "microphone_permission_denied"}, {"systemAudioAvailable", "true"}}});
-  HDRSHOT_CHECK(permission->isVisible() && notice->text() == qtTrId("recording.audio.permission_denied"));
-  click_audio_row(*list, 0);
-  fail({ErrorCode::unsupported_encoding, "test", Retryability::after_user_action,
-        {{"reason", "hardware_hevc_unavailable"}, {"microphoneAvailable", "true"}}});
-  HDRSHOT_CHECK(!permission->isVisible() && !notice->text().contains(qtTrId("recording.audio.permission_denied")));
-  const auto message = notice->text();
-  const auto frame = global_rect(f.toolbar);
-  click_audio_row(*list, 0);
-  HDRSHOT_CHECK(notice->isVisible() && notice->text() == message && global_rect(f.toolbar) == frame);
-  const auto [query, complete] = f.backend.pending.back();
-  RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
-  HDRSHOT_CHECK(!notice->isVisible() && f.begin->isEnabled());
+  f.microphone->click();
+  f.overlay.interrupt(scope, at, RecordingStopReason::interrupted);
+  f.backend.publish(0, RecordingSourcePhase::active, 1.f);
+  HDRSHOT_CHECK(f.overlay.selecting() && !f.system->isChecked() && f.microphone->isChecked());
+  int ready{};
+  f.overlay.quit(RecordingClock::now(), [&] { ++ready; });
+  f.overlay.quit(RecordingClock::now(), [&] { ++ready; });
+  HDRSHOT_CHECK(ready == 0 && f.overlay.busy() && f.backend.releases.size() == 2);
+  f.backend.releases[0]();
+  HDRSHOT_CHECK(ready == 0);
+  f.backend.releases[1]();
+  HDRSHOT_CHECK(ready == 1 && !f.overlay.busy());
 }
 
-void startup_permission_failure_clears_after_grant() {
-  Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
-  f.select();
-  auto* list = open_audio_menu(f);
-  click_audio_row(*list, 1);
-  escape(list);
-  f.begin->click();
-  const auto attempt = f.backend.request->attempt;
-  f.backend.microphone_allowed = false;
-  f.backend.update(attempt, RecordingFailure{{ErrorCode::permission_denied, "test",
-      Retryability::after_user_action, {{"reason", "microphone_permission_denied"}}}, {}});
-  f.backend.update(attempt, RecordingReleased{});
-  qApp->processEvents();
-  auto* permission = f.toolbar->findChild<QToolButton*>("recordingMicrophonePermission");
-  auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
-  HDRSHOT_CHECK(permission->isVisible() && notice->isVisible());
-  permission->click();
-  f.backend.defer_queries = true;
-  std::exchange(f.backend.permission, {})({RecordingAudioSource::microphone, RecordingAudioStatus::available});
-  HDRSHOT_CHECK(!f.begin->isEnabled() && !notice->isVisible() && !permission->isVisible());
-  const auto [query, complete] = f.backend.pending.back();
-  RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
-  HDRSHOT_CHECK(f.begin->isEnabled() && !notice->isVisible() && !permission->isVisible());
-}
-
-void removing_a_failed_source_clears_the_startup_error() {
-  for (const int row : {0, 1}) {
-    Fixture f(RecordingHotkeyClockSample::now, false, {{true, true}, true, false});
-    f.select();
-    auto* list = open_audio_menu(f);
-    click_audio_row(*list, 0);
-    click_audio_row(*list, 1);
-    escape(list);
-    f.begin->click();
-    HDRSHOT_CHECK(f.backend.request.has_value());
-    const auto attempt = f.backend.request->attempt;
-    const auto reason = row == 0 ? "system_audio_input" : "microphone_input";
-    f.backend.update(attempt, RecordingFailure{{ErrorCode::capture_failed, "test",
-        Retryability::after_user_action, {{"reason", reason}}}, {}});
-    f.backend.update(attempt, RecordingReleased{});
-    qApp->processEvents();
-    auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
-    HDRSHOT_CHECK(notice && notice->isVisible() && f.begin->isEnabled());
-    HDRSHOT_CHECK(notice->text() == (row == 0 ? qtTrId("recording.audio.system_unavailable")
-                                             : qtTrId("recording.audio.microphone_unavailable")));
+void mode_queries_and_failures_stay_independent() {
+  for (const bool movie : {false, true}) {
+    Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
+    f.prefs.recording_range = RecordingRange::sdr;
+    f.prefs.recording_sdr_gamut = RecordingSdrGamut::display_p3;
+    f.prefs.recording_chroma = RecordingChromaPreference::prefer_444;
+    f.prefs.recording_frame_rate = RecordingFrameRate::fps_120;
+    f.prefs.cast_preference = CastPreference::quality;
+    f.prefs.cast_frame_rate = CastFrameRate::fps_60;
     f.backend.defer_queries = true;
-    click_audio_row(*open_audio_menu(f), row);
-    HDRSHOT_CHECK(!notice->isVisible() && !f.begin->isEnabled() && f.backend.pending.size() == 1);
-    const auto& [query, complete] = f.backend.pending.front();
-    HDRSHOT_CHECK((query.audio == RecordingAudioSelection{row == 1, row == 0}));
-    RecordingBackend::answer(query, complete, RecordingChroma::yuv420);
-    HDRSHOT_CHECK(!notice->isVisible() && f.begin->isEnabled());
+    f.reopen();
+    drag(f.surface, {31, 41}, {286, 192});
+    HDRSHOT_CHECK(f.backend.pending.size() == 1 && f.backend.cast_pending.size() == 1);
+    const auto [file, resolve_file] = f.backend.pending.front();
+    const auto [cast, resolve_cast] = f.backend.cast_pending.front();
+    HDRSHOT_CHECK(cast.id != file.id && file.format.frame_rate == RecordingFrameRate::fps_120 &&
+                  file.format.sdr_gamut == RecordingSdrGamut::display_p3 && cast.target == RecordingTarget::cast &&
+                  cast.cast_settings->preference == CastPreference::quality &&
+                  cast.format.frame_rate == RecordingFrameRate::fps_60 &&
+                  cast.format.chroma_preference == RecordingChromaPreference::fixed_420 &&
+                  cast.format.sdr_gamut == RecordingSdrGamut::bt709);
+    const auto unavailable = Result<ResolvedRecording, Error>::failure(
+        {ErrorCode::unsupported_encoding, "test", Retryability::never, {}});
+    if (movie) {
+      resolve_cast(cast.id, unavailable);
+      RecordingBackend::answer(file, resolve_file, RecordingChroma::yuv444);
+      HDRSHOT_CHECK(!f.share->isEnabled() && f.begin->isEnabled());
+      f.overlay.toggle(RecordingClock::now());
+      HDRSHOT_CHECK(!f.backend.request->cast && f.backend.request->capability_query == file.id);
+    } else {
+      resolve_file(file.id, unavailable);
+      RecordingBackend::answer(cast, resolve_cast, RecordingChroma::yuv420);
+      HDRSHOT_CHECK(f.share->isEnabled() && !f.begin->isEnabled());
+      HDRSHOT_CHECK(f.share->toolTip().contains("4:2:0") && f.share->toolTip().contains("60 fps") &&
+                    f.share->toolTip().contains("709") && !f.share->toolTip().contains("P3"));
+      f.prefs.cast_preference = CastPreference::smooth;
+      f.overlay.apply_settings(f.prefs);
+      HDRSHOT_CHECK(!f.share->isEnabled() && f.backend.pending.size() == 1 && f.backend.cast_pending.size() == 2);
+      RecordingBackend::answer(cast, resolve_cast, RecordingChroma::yuv420);
+      HDRSHOT_CHECK(!f.share->isEnabled());
+      const auto& [current, done] = f.backend.cast_pending.back();
+      RecordingBackend::answer(current, done, RecordingChroma::yuv420);
+      f.share->click();
+      HDRSHOT_CHECK(f.backend.request && f.backend.request->cast && f.backend.request->capability_query == current.id &&
+                    f.backend.request->resolved.cast_settings->preference == CastPreference::smooth);
+    }
+  }
+}
+
+void shared_hdr_reference_white_reprobes_both_actions() {
+  for (const bool cast : {false, true}) {
+    Fixture f;
+    f.backend.defer_queries = true;
+    drag(f.surface, {31, 41}, {286, 192});
+    auto& chosen = cast ? f.backend.cast_pending : f.backend.pending;
+    auto& alternate = cast ? f.backend.pending : f.backend.cast_pending;
+    auto* action = cast ? f.share : f.begin;
+    auto* other = cast ? f.begin : f.share;
+    HDRSHOT_CHECK(chosen.size() == 1 && alternate.size() == 1);
+    const auto [old, old_reply] = chosen.front();
+    const auto [stable, stable_reply] = alternate.front();
+    HDRSHOT_CHECK(old.format.hdr_reference_white == PqDiffuseWhite::nits_203 &&
+                  stable.format.hdr_reference_white == PqDiffuseWhite::nits_203);
+    RecordingBackend::answer(stable, stable_reply, RecordingChroma::yuv420);
+    HDRSHOT_CHECK(other->isEnabled() && !action->isEnabled());
+    constexpr auto white = PqDiffuseWhite::nits_100;
+    f.prefs.pq_diffuse_white = white;
+    if (cast) {
+      f.prefs.recording_quality = RecordingQuality::high;
+      f.prefs.cast_frame_rate = CastFrameRate::fps_60;
+    }
+    f.overlay.apply_settings(f.prefs);
+    f.overlay.apply_settings(f.prefs);
+    HDRSHOT_CHECK(chosen.size() == 2 && alternate.size() == 2 && !other->isEnabled() && !action->isEnabled());
+    RecordingBackend::answer(old, old_reply, RecordingChroma::yuv420);
+    HDRSHOT_CHECK(!action->isEnabled() && !other->isEnabled());
+    const auto [current, reply] = chosen.back();
+    const auto [second, second_reply] = alternate.back();
+    HDRSHOT_CHECK(current.format.range == RecordingRange::hdr && current.format.hdr_reference_white == white &&
+                  second.format.hdr_reference_white == white && current.id != old.id && second.id != stable.id &&
+                  current.cast_settings.has_value() == cast && second.cast_settings.has_value() != cast &&
+                  f.backend.cast_pending.back().first.cast_settings->hdr_reference_white == white &&
+                  f.backend.cast_pending.back().first.cast_settings->frame_rate == f.prefs.cast_frame_rate &&
+                  f.backend.pending.back().first.format.quality == f.prefs.recording_quality);
+    RecordingBackend::answer(current, reply, RecordingChroma::yuv420);
+    HDRSHOT_CHECK(action->isEnabled() && !other->isEnabled());
+    RecordingBackend::answer(second, second_reply, RecordingChroma::yuv420);
+    HDRSHOT_CHECK(action->isEnabled() && other->isEnabled());
+    action->click();
+    HDRSHOT_CHECK(f.backend.request && f.backend.request->capability_query == current.id &&
+                  f.backend.request->resolved.format == current.format &&
+                  f.backend.request->resolved.cast_settings == current.cast_settings);
   }
 }
 
 void unoffered_sources_and_legacy_pause_leave_the_silent_entry_usable() {
-  {
-    Fixture f;
+  for (const bool offer_system : {false, true}) {
+    Fixture f(RecordingHotkeyClockSample::now, false, {{offer_system, false}, false, false});
     f.select();
-    HDRSHOT_CHECK(!f.audio->isVisible());
+    HDRSHOT_CHECK(f.system->isVisible() && f.microphone->isVisible() && !f.microphone->isEnabled());
+    f.microphone->click();
+    f.system->click();
     f.begin->click();
-    HDRSHOT_CHECK(f.backend.request->resolved.audio == RecordingAudioSelection{});
+    HDRSHOT_CHECK(f.backend.request->resolved.audio == (RecordingAudioSelection{offer_system, false}));
     f.backend.update(f.backend.request->attempt,
         RecordingFirstFrame{f.backend.request->resolved, {}, RecordingClock::now()});
-    HDRSHOT_CHECK(!f.pause->isVisible() && f.stop->isVisible() && f.backend.permission_requests == 0);
-  }
-  {
-    Fixture f(RecordingHotkeyClockSample::now, false, {{true, false}, false, false});
-    f.select();
-    auto* list = open_audio_menu(f);
-    HDRSHOT_CHECK(!(list->model()->index(1, 0).flags() & Qt::ItemIsEnabled));
-    click_audio_row(*list, 1);
-    HDRSHOT_CHECK(f.audio->itemData(1, Qt::CheckStateRole).toInt() == Qt::Unchecked);
-    click_audio_row(*list, 0);
-    escape(list);
-    f.begin->click();
-    HDRSHOT_CHECK((f.backend.request->resolved.audio == RecordingAudioSelection{true, false}));
-    HDRSHOT_CHECK(f.backend.permission_requests == 0);
+    HDRSHOT_CHECK(!f.pause->isVisible() && f.stop->isVisible() && f.hud_microphone->isVisible() &&
+                  !f.hud_microphone->isEnabled() && f.backend.sources.size() == std::size_t(offer_system));
   }
 }
 
-void source_faults_are_visible_even_when_recovery_precedes_repaint() {
-  using namespace std::chrono_literals;
-  using Source = RecordingAudioSource;
-  using Status = RecordingAudioStatus;
+void save_composited_hud(Fixture& f, const QString& file) {
+  // Render only our synthetic widgets. The transparent HUD and all four
+  // action windows retain their independent native-equivalent coordinates.
+  HDRSHOT_CHECK(QApplication::platformName() == "offscreen");
+  auto frame = f.hud->grab().toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  QPainter paint(&frame);
+  for (auto* window : {f.grip->window(), f.stop->window(), f.pause->window(), f.audio_window}) {
+    const auto origin = window->mapToGlobal(QPoint{}) - f.hud->mapToGlobal(QPoint{});
+    HDRSHOT_CHECK(window->isVisible() && f.hud->rect().contains(QRect(origin, window->size())));
+    paint.drawPixmap(origin, window->grab());
+  }
+  paint.end();
+  HDRSHOT_CHECK(frame.save(file));
+}
+
+void source_faults_latch_until_explicit_retry_and_do_not_move_the_hud() {
   for (const bool dark : {false, true}) {
     Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
     auto palette = f.surface->palette();
     palette.setColor(QPalette::Window, dark ? Qt::black : Qt::white);
     f.surface->setPalette(palette);
+    f.windows.reduce_motion = true;
     f.select();
-    auto* list = open_audio_menu(f);
-    click_audio_row(*list, 0);
-    click_audio_row(*list, 1);
-    escape(list);
     f.begin->click();
     const auto request = *f.backend.request;
-    const auto now = RecordingClock::now();
-    f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, now});
-    auto* system = f.hud->findChild<QWidget*>("recordingSystemMeter");
-    auto* mic = f.hud->findChild<QWidget*>("recordingMicrophoneMeter");
-    const auto send = [&](Source source, Status status, float peak, auto delta) {
-      f.backend.update(request.attempt, RecordingAudioLevel{source, status, peak, now + delta});
-    };
-    const auto unavailable = qtTrId("recording.audio.meter_unavailable");
-    struct Observer final : QObject {
-      bool painted{};
-      bool eventFilter(QObject* target, QEvent* event) override {
-        if (event->type() == QEvent::Paint && static_cast<QWidget*>(target)->accessibleDescription() ==
-            qtTrId("recording.audio.meter_unavailable")) painted = true;
-        return false;
-      }
-    } observer;
-    system->installEventFilter(&observer);
-    const auto green_bars = [](QWidget* meter) {
-      const auto image = meter->grab().toImage();
-      int lit = 0;
-      for (int i = 0; i < 5; ++i) {
-        const auto color = logical_pixel(image, 7, 21 - 4 * i);
-        if (color.green() > color.red() + 30 && color.green() > color.blue() + 15) ++lit;
-      }
-      return lit;
-    };
-    send(Source::microphone, Status::available, 0.f, 0ms);
-    send(Source::system, Status::unavailable, 1.f, 1ms);
-    send(Source::system, Status::available, 0.f, 2ms);
-    send(Source::microphone, Status::available, .66f, 3ms);
+    f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+    auto* system = f.hud_system;
+    auto* mic = f.hud_microphone;
+    HDRSHOT_CHECK(!system->isChecked() && !mic->isChecked());
+    const auto hud = f.hud->geometry();
+    const auto sound = f.audio_window->geometry();
+    const auto native = f.audio_window->internalWinId();
+    system->click();
+    mic->click();
+    f.backend.publish(0, RecordingSourcePhase::active, .99f);
+    f.backend.publish(1, RecordingSourcePhase::active, .64f);
+    HDRSHOT_CHECK(lit_segments(system) == 5 && lit_segments(mic) == 4);
+    const auto prefix = qEnvironmentVariable("HDRSHOT_CONTROLS_CAPTURE");
+    const auto name = prefix + (dark ? "-dark" : "-light");
+    if (!prefix.isEmpty()) save_composited_hud(f, name + "-hud-both.png");
+    // A device can fail while the turn-off gesture is still in flight.
+    // Releasing must not change the original intent into a retry.
+    mouse(system, QEvent::MouseButtonPress, {19, 19}, Qt::LeftButton, Qt::LeftButton);
+    f.backend.publish(0, RecordingSourcePhase::failed, 0.f, RecordingSourceError::disconnected);
+    mouse(system, QEvent::MouseButtonRelease, {19, 19}, Qt::LeftButton, Qt::NoButton);
+    HDRSHOT_CHECK(f.backend.sources.size() == 2);
+    f.backend.publish(0, RecordingSourcePhase::active, .75f);
     qApp->processEvents();
-    HDRSHOT_CHECK(observer.painted && system->accessibleDescription() == unavailable);
-    HDRSHOT_CHECK(green_bars(mic) == 4 && green_bars(system) == 0);
-    HDRSHOT_CHECK(mic->accessibleDescription() == qtTrId("recording.audio.meter_level").arg(4));
-    const auto red = [](QWidget* meter, int top, int bottom) {
-      const auto image = meter->grab().toImage();
-      for (int y = top; y < bottom; ++y) for (int x = 1; x < 14; ++x) {
-        const auto ink = logical_pixel(image, x, y);
-        if (ink.alpha() > 0 && ink.red() > ink.green() + 30 && ink.red() > ink.blue() + 30) return true;
-      }
-      return false;
-    };
-    HDRSHOT_CHECK(red(system, 4, 7) && red(system, 8, 19) && red(system, 24, 37));
-    const auto meter = system->grab().toImage();
-    // The opaque vertical stroke must be distinguishable from the tinted
-    // empty bars and their surroundings, even with zero audio samples.
-    const auto stroke = logical_pixel(meter, 7, 10);
-    const auto bar = logical_pixel(meter, 7, 5);
-    HDRSHOT_CHECK(stroke.alpha() > 220 && stroke.red() - stroke.green() > 120 && stroke != bar);
-    HDRSHOT_CHECK(!red(mic, 4, 23) && !red(mic, 24, 37));
-    send(Source::microphone, Status::unavailable, .99f, 4ms);
-    send(Source::system, Status::available, .81f, 5ms);
-    QEventLoop delay;
-    QTimer::singleShot(165, &delay, &QEventLoop::quit);
-    delay.exec();
-    HDRSHOT_CHECK(system->accessibleDescription() == qtTrId("recording.audio.meter_level").arg(5));
-    HDRSHOT_CHECK(green_bars(system) == 5);
-    HDRSHOT_CHECK(!red(system, 4, 23) && !red(system, 24, 37));
-    HDRSHOT_CHECK(mic->accessibleDescription() == unavailable && red(mic, 4, 7) && red(mic, 24, 37));
-    send(Source::microphone, Status::available, 0.f, 6ms);
-    HDRSHOT_CHECK(green_bars(mic) == 0);
-    HDRSHOT_CHECK(mic->accessibleDescription() == qtTrId("recording.audio.meter_level").arg(0));
-    HDRSHOT_CHECK(!red(mic, 4, 23) && !red(mic, 24, 37));
-    send(Source::system, Status::unavailable, 0.f, 7ms);
-    HDRSHOT_CHECK(!f.backend.stopped && f.pause->isEnabled() && f.stop->isEnabled());
-    f.stop->click();
-    HDRSHOT_CHECK(f.backend.stopped && !f.hud->isVisible() && system->accessibleDescription().isEmpty());
+    HDRSHOT_CHECK(!system->isChecked() && system->isEnabled() && mic->isChecked() && lit_segments(mic) == 4);
+    HDRSHOT_CHECK(system->accessibleDescription() ==
+                  qtTrId("recording.audio.retry").arg(qtTrId("recording.audio.disconnected")));
+    if (!prefix.isEmpty()) save_composited_hud(f, name + "-hud-failed.png");
+    const auto image = system->grab().toImage();
+    const auto red = logical_pixel(image, 31, 9);
+    HDRSHOT_CHECK(red.red() - red.green() > 70 && !lit_segments(system));
+    system->click();
+    f.backend.publish(0, RecordingSourcePhase::active, 1.f);
+    HDRSHOT_CHECK(system->isChecked() && !lit_segments(system));
+    f.backend.publish(2, RecordingSourcePhase::active, .85f);
+    HDRSHOT_CHECK(lit_segments(system) == 5);
+    mic->click();
+    HDRSHOT_CHECK(!lit_segments(mic) && !mic->isChecked() && system->isChecked());
+    f.backend.publish(1, RecordingSourcePhase::active, 1.f);
+    HDRSHOT_CHECK(!lit_segments(mic));
+    if (!prefix.isEmpty()) {
+      HDRSHOT_CHECK(f.audio_window->grab().save(name + "-audio.png"));
+      save_composited_hud(f, name + "-hud.png");
+    }
+    auto stop = f.overlay.prepare_hotkey(RecordingClock::now(), [] {}, [] {});
+    system->click();
+    mic->click();
+    mic->click();
+    HDRSHOT_CHECK(f.hud->geometry() == hud && f.audio_window->geometry() == sound &&
+                  f.audio_window->internalWinId() == native && !f.backend.stopped);
+    stop();
+    HDRSHOT_CHECK(f.backend.stopped && !f.audio_window->isVisible() && !f.hud->isVisible());
   }
 }
 
@@ -2630,24 +3834,33 @@ void hud_only_actions_are_interactive_and_pause_freezes_media_display() {
   Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
   f.windows.reduce_motion = true;
   f.select();
-  auto* list = open_audio_menu(f);
-  click_audio_row(*list, 0);
-  click_audio_row(*list, 1);
-  escape(list);
+  f.system->click();
+  f.microphone->click();
   f.begin->click();
   const auto request = *f.backend.request;
   const auto now = RecordingClock::now();
   f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, now, now - 5s});
-  auto* system = f.hud->findChild<QWidget*>("recordingSystemMeter");
-  auto* microphone = f.hud->findChild<QWidget*>("recordingMicrophoneMeter");
+  auto* system = f.hud_system;
+  auto* microphone = f.hud_microphone;
   auto* signal = f.hud->findChild<QWidget*>("recordingSignal");
   auto* elapsed = f.hud->findChild<QLabel*>("recordingElapsedTime");
   HDRSHOT_CHECK(system->isVisible() && microphone->isVisible() && signal->isVisible() && elapsed->text() == "00:05");
   HDRSHOT_CHECK(logical_pixel(signal->grab().toImage(), 5, 19) == QColor("#D32F2F"));
   HDRSHOT_CHECK(f.hud->windowFlags().testFlag(Qt::WindowTransparentForInput));
-  for (auto* widget : {signal, system, microphone, static_cast<QWidget*>(elapsed)})
+  for (auto* widget : {signal, static_cast<QWidget*>(elapsed)})
     HDRSHOT_CHECK(widget->testAttribute(Qt::WA_TransparentForMouseEvents));
-  for (auto* action : {f.stop, f.pause}) {
+  HDRSHOT_CHECK(!f.audio_window->windowFlags().testFlag(Qt::WindowTransparentForInput) &&
+                !f.audio_window->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) &&
+                f.audio_window->size() == QSize(81, 38) && !f.audio_window->childAt(40, 19));
+  const auto audio_image = f.audio_window->grab().toImage();
+  HDRSHOT_CHECK(logical_pixel(audio_image, 40, 19).alpha() == 0 && logical_pixel(audio_image, 1, 19).alpha() != 0);
+  for (auto* button : {system, microphone}) {
+    HDRSHOT_CHECK(button->focusPolicy() == Qt::StrongFocus);
+    mouse(button, QEvent::MouseButtonPress, {17, 17}, Qt::LeftButton, Qt::LeftButton);
+    mouse(button, QEvent::MouseButtonRelease, {43, 17}, Qt::LeftButton, Qt::NoButton);
+    HDRSHOT_CHECK(button->isChecked() && f.backend.sources.size() == 2);
+  }
+  for (auto* action : {f.grip, static_cast<QWidget*>(f.stop), static_cast<QWidget*>(f.pause)}) {
     HDRSHOT_CHECK(action->isVisible() && action->size() == QSize(38, 38));
     HDRSHOT_CHECK(action->window()->size() == action->size());
     HDRSHOT_CHECK(action->window()->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
@@ -2664,14 +3877,14 @@ void hud_only_actions_are_interactive_and_pause_freezes_media_display() {
   HDRSHOT_CHECK(stop_position.right() < system->mapToGlobal(QPoint{}).x() &&
                 pause_position.left() > microphone->mapToGlobal(QPoint{microphone->width(), 0}).x());
   HDRSHOT_CHECK(logical_pixel(f.stop->grab().toImage(), 19, 7) == QColor("#D32F2F"));
-  f.backend.update(request.attempt, RecordingAudioLevel{RecordingAudioSource::system, RecordingAudioStatus::available, .67f, now});
-  f.backend.update(request.attempt, RecordingAudioLevel{RecordingAudioSource::microphone, RecordingAudioStatus::available, 0.f, now});
-  HDRSHOT_CHECK(system->accessibleDescription() == qtTrId("recording.audio.meter_level").arg(4));
-  HDRSHOT_CHECK(microphone->accessibleDescription() == qtTrId("recording.audio.meter_level").arg(0));
-  HDRSHOT_CHECK(logical_pixel(system->grab().toImage(), 7, 21) != logical_pixel(microphone->grab().toImage(), 7, 21));
-  f.backend.update(request.attempt, RecordingAudioLevel{
-      RecordingAudioSource::microphone, RecordingAudioStatus::unavailable, 0.f, now + 1ms});
-  HDRSHOT_CHECK(microphone->accessibleDescription() == qtTrId("recording.audio.meter_unavailable"));
+  f.backend.publish(0, RecordingSourcePhase::active, .67f, {}, request.attempt, now);
+  f.backend.publish(1, RecordingSourcePhase::active, 0.f, {}, request.attempt, now);
+  HDRSHOT_CHECK(system->accessibleDescription().contains(qtTrId("recording.audio.meter_level").arg(4)));
+  HDRSHOT_CHECK(microphone->accessibleDescription().contains(qtTrId("recording.audio.meter_level").arg(0)));
+  HDRSHOT_CHECK(lit_segments(system) == 4 && !lit_segments(microphone));
+  f.backend.publish(1, RecordingSourcePhase::failed, 0.f, RecordingSourceError::unavailable, request.attempt, now + 1ms);
+  HDRSHOT_CHECK(microphone->accessibleDescription() ==
+                qtTrId("recording.audio.retry").arg(qtTrId("recording.audio.unavailable")));
   f.pause->click();
   f.pause->click();
   HDRSHOT_CHECK(f.backend.pause_commands.size() == 1 && !f.pause->isEnabled() && f.stop->isEnabled());
@@ -2679,12 +3892,23 @@ void hud_only_actions_are_interactive_and_pause_freezes_media_display() {
   f.backend.update(request.attempt, RecordingPauseApplied{paused.sequence, true, paused.at, 5s});
   const auto held_meter = system->grab().toImage();
   const auto paused_icon = signal->grab().toImage();
-  f.backend.update(request.attempt, RecordingAudioLevel{
-      RecordingAudioSource::system, RecordingAudioStatus::available, 1.f, paused.at + 1s});
+  f.backend.publish(0, RecordingSourcePhase::active, 1.f, {}, request.attempt, paused.at + 1s);
   HDRSHOT_CHECK(system->grab().toImage() == held_meter && signal->grab().toImage() == paused_icon);
   HDRSHOT_CHECK(elapsed->text() == "00:05" && f.hud->accessibleName() == qtTrId("recording.pause.paused"));
   HDRSHOT_CHECK(f.pause->isEnabled() && f.pause->accessibleName() == qtTrId("recording.pause.resume"));
   HDRSHOT_CHECK(f.stop->window()->geometry() == stop_position && f.pause->window()->geometry() == pause_position);
+  f.audio_window->activateWindow();
+  system->setFocus(Qt::TabFocusReason);
+  qApp->processEvents();
+  mode_key(system, Qt::Key_Tab);
+  HDRSHOT_CHECK(f.audio_window->focusWidget() == microphone);
+  for (const auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+    QKeyEvent space(type, Qt::Key_Space, Qt::NoModifier);
+    QApplication::sendEvent(microphone, &space);
+  }
+  HDRSHOT_CHECK(microphone->isChecked() && !lit_segments(microphone));
+  f.backend.publish(2, RecordingSourcePhase::active, .87f);
+  HDRSHOT_CHECK(!lit_segments(microphone));
   f.pause->click();
   HDRSHOT_CHECK(f.backend.pause_commands.size() == 2 && !f.pause->isEnabled());
   const auto resume = f.backend.pause_commands.back();
@@ -2692,8 +3916,106 @@ void hud_only_actions_are_interactive_and_pause_freezes_media_display() {
   f.backend.update(request.attempt, RecordingPauseApplied{resume.sequence, false, resume.at, 5s});
   HDRSHOT_CHECK(f.pause->isEnabled() && f.pause->accessibleName() == qtTrId("recording.pause.pause"));
   HDRSHOT_CHECK(f.hud->accessibleName() == qtTrId("recording.pause.recording") && f.stop->window()->geometry() == stop_position);
+  HDRSHOT_CHECK(!lit_segments(system) && !lit_segments(microphone));
+  f.backend.publish(2, RecordingSourcePhase::active, .41f);
+  HDRSHOT_CHECK(lit_segments(microphone) == 3);
   f.stop->click();
   HDRSHOT_CHECK(!f.hud->isVisible() && !f.pause->isVisible() && !f.stop->isVisible() && f.backend.stopped);
+}
+
+void dragging_the_hud_moves_only_this_attempts_controls() {
+  HDRSHOT_CHECK(QApplication::platformName() == "offscreen");
+  Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
+  f.select();
+  const auto start = [&] {
+    f.begin->click();
+    HDRSHOT_CHECK(f.backend.request && !f.grip->isVisible());
+    const auto request = *f.backend.request;
+    f.backend.update(request.attempt, RecordingProtectionReady{f.windows.generation});
+    f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+    qApp->processEvents();
+    HDRSHOT_CHECK(f.hud->height() == 54 && f.windows.get(RecordingWindowRole::grip) == f.grip->window());
+    return request;
+  };
+  const auto request = start();
+  const auto automatic = f.hud->geometry();
+  const auto placements = f.activation.action_frames;
+  const auto* border = f.windows.get(RecordingWindowRole::border);
+  const auto outline = border->geometry();
+  std::map<QWidget*, WId> ids;
+  for (auto* window : {f.hud, f.grip->window(), f.stop->window(), f.audio_window, f.pause->window()})
+    ids.emplace(window, window->internalWinId());
+  check_grip(f.hud, f.grip, f.stop, "recordingGripSeparator");
+  auto* screen = f.screens.front().screen.data();
+  const auto desktop = screen->geometry();
+  const auto available = screen->availableGeometry().intersected(desktop).adjusted(5, 5, -5, -5);
+  const auto moved = [&](QPoint origin) {
+    const auto delta = origin - automatic.topLeft();
+    HDRSHOT_CHECK(f.hud->geometry() == automatic.translated(delta) && f.activation.hud_frame == f.hud->geometry());
+    for (const auto& [window, bounds] : placements)
+      HDRSHOT_CHECK(window->geometry() == bounds.translated(delta) && f.activation.action_frames.at(window) == window->geometry());
+    for (const auto& [window, id] : ids) HDRSHOT_CHECK(id && window->internalWinId() == id && window->isVisible());
+    HDRSHOT_CHECK(!f.backend.stopped && f.windows.prepares == 1 && !f.windows.drains &&
+                  f.backend.request->attempt == request.attempt && f.backend.request->resolved.selection == request.resolved.selection);
+  };
+  moved(automatic.topLeft());
+  const auto middle = available.topLeft() + QPoint((available.width() - f.hud->width()) / 2,
+                                                  (available.height() - f.hud->height()) / 2);
+  const auto end = available.bottomRight() - f.hud->rect().bottomRight();
+  for (int dx : {-1, 1}) for (int dy : {-1, 1}) {
+    drag_by(f.grip, {dx * desktop.width(), dy * desktop.height()});
+    moved({dx < 0 ? available.left() : end.x(), dy < 0 ? available.top() : end.y()});
+  }
+  drag_by(f.grip, middle - f.hud->pos());
+  moved(middle);
+  const auto base = f.grip->mapToGlobal(f.grip->rect().center());
+  for (auto reason : {QEvent::UngrabMouse, QEvent::WindowDeactivate, QEvent::MouseMove}) {
+    pointer_at(f.grip, QEvent::MouseButtonPress, base);
+    if (reason == QEvent::MouseMove) pointer_at(f.grip, reason, base + QPoint(0, 15), Qt::NoButton);
+    else {
+      QEvent event(reason);
+      QApplication::sendEvent(f.grip, &event);
+    }
+    pointer_at(f.grip, QEvent::MouseMove, base + QPoint(0, 27));
+    pointer_at(f.grip, QEvent::MouseButtonRelease, base + QPoint(0, 31));
+    moved(middle);
+  }
+  pointer_at(f.grip, QEvent::MouseButtonPress, base);
+  QEvent leave(QEvent::Leave);
+  QApplication::sendEvent(f.grip, &leave);
+  pointer_at(f.grip, QEvent::MouseMove, base + QPoint(0, 26));
+  moved(middle + QPoint(0, 26));
+  pointer_at(f.grip, QEvent::MouseButtonRelease, base + QPoint(0, 36));
+  pointer_at(f.grip, QEvent::MouseMove, base + QPoint(0, 90));
+  moved(middle + QPoint(0, 36));
+  HDRSHOT_CHECK(f.backend.pause_commands.empty() && f.backend.sources.empty() && border->geometry() == outline);
+  for (bool paused : {true, false}) {
+    f.pause->click();
+    const auto command = f.backend.pause_commands.back();
+    HDRSHOT_CHECK(command.paused == paused);
+    f.backend.update(request.attempt, RecordingPauseApplied{command.sequence, paused, command.at, {}});
+    if (paused) drag_by(f.grip, {0, -36});
+    moved(middle);
+  }
+  f.hud_system->click();
+  HDRSHOT_CHECK(f.backend.sources.size() == 1 && f.backend.sources.front().command.attempt == request.attempt);
+  moved(middle);
+  const QPoint shift(-12, 15);
+  Q_EMIT screen->geometryChanged(desktop.translated(shift));
+  moved(middle + shift);
+  Q_EMIT screen->geometryChanged(desktop);
+  moved(middle);
+  drag_by(f.grip, available.topLeft() - middle);
+  moved(available.topLeft());
+  f.stop->click();
+  HDRSHOT_CHECK(f.backend.stopped && !f.grip->isVisible() && !f.hud->findChild<QFrame*>("recordingGripSeparator")->isVisible());
+  f.backend.update(request.attempt, RecordingCancelled{});
+  f.backend.update(request.attempt, RecordingProtectionDrained{f.windows.generation});
+  f.backend.update(request.attempt, RecordingReleased{});
+  qApp->processEvents();
+  HDRSHOT_CHECK(f.overlay.selecting() && !f.windows.get(RecordingWindowRole::grip));
+  const auto next = start();
+  HDRSHOT_CHECK(next.attempt != request.attempt && f.hud->geometry() == automatic);
 }
 
 void hover_action(QWidget& window, bool hovered) {
@@ -2705,6 +4027,83 @@ void hover_action(QWidget& window, bool hovered) {
     QEvent leave(QEvent::Leave);
     QApplication::sendEvent(&window, &leave);
   }
+}
+
+void cast_microphone_retry_is_distinct_from_transport_audio_failure() {
+  HDRSHOT_CHECK(QApplication::platformName() == "offscreen");
+  Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, false});
+  f.select();
+  f.system->click();
+  f.backend.defer_sources = true;
+  f.microphone->click();
+  f.backend.publish(1, RecordingSourcePhase::failed, 0.f, RecordingSourceError::permission_denied);
+  const auto denied = qtTrId("recording.audio.denied");
+  HDRSHOT_CHECK(f.system->isChecked() && f.microphone->toolTip().contains(denied) && f.share->isEnabled());
+  f.share->click();
+  auto* host = dynamic_cast<CastHost*>(top_level("castToolbar"));
+  HDRSHOT_CHECK(host && f.backend.request && f.backend.request->cast);
+  const auto request = *f.backend.request;
+  HDRSHOT_CHECK(request.resolved.audio == (RecordingAudioSelection{true, false}));
+  CastHostTestAccess::prime(*host, request);
+  f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, RecordingClock::now()});
+  f.backend.publish(0, RecordingSourcePhase::active, .8f, {}, request.attempt);
+  qApp->processEvents();
+  auto* mic = host->findChild<QToolButton*>("recordingMicrophoneAudio");
+  auto* system = host->findChild<QToolButton*>("recordingSystemAudio");
+  auto* stop = host->findChild<QToolButton*>("castStop");
+  HDRSHOT_CHECK(mic && system && stop && system->isChecked() && lit_segments(system) == 4);
+  const auto position = mic->geometry();
+  const auto red = [mic] {
+    const auto ink = logical_pixel(mic->grab().toImage(), 31, 9);
+    return ink.red() - ink.green() > 70;
+  };
+  const auto check_failure = [&](const QString& reason) {
+    HDRSHOT_CHECK(mic->isVisible() && mic->isEnabled() && !mic->isChecked() && mic->toolTip().isEmpty());
+    HDRSHOT_CHECK(mic->accessibleDescription() == qtTrId("recording.audio.retry").arg(reason));
+    HDRSHOT_CHECK(CastHostTestAccess::status(*host) == reason && mic->geometry() == position);
+    HDRSHOT_CHECK(system->isChecked() && stop->isVisible() && stop->isEnabled() && !f.backend.stopped);
+    HDRSHOT_CHECK(red() && !lit_segments(mic));
+  };
+  host->activateWindow();
+  stop->setFocus(Qt::TabFocusReason);
+  qApp->processEvents();
+  hover_action(*mic, true);
+  check_failure(denied);
+  hover_action(*mic, false);
+  HDRSHOT_CHECK(CastHostTestAccess::status(*host) != denied);
+  mic->setFocus(Qt::TabFocusReason);
+  qApp->processEvents();
+  HDRSHOT_CHECK(mic->hasFocus());
+  check_failure(denied);
+  for (const auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+    QKeyEvent space(type, Qt::Key_Space, Qt::NoModifier);
+    QApplication::sendEvent(mic, &space);
+  }
+  HDRSHOT_CHECK(f.backend.sources.size() == 3 && f.backend.sources[2].command.enabled &&
+                f.backend.sources[2].command.attempt == request.attempt && !red());
+  f.backend.publish(2, RecordingSourcePhase::failed, 0.f, RecordingSourceError::unavailable);
+  check_failure(qtTrId("recording.audio.unavailable"));
+  mouse(mic, QEvent::MouseButtonPress, {19,19}, Qt::LeftButton, Qt::LeftButton);
+  mouse(mic, QEvent::MouseButtonRelease, {19,19}, Qt::LeftButton, Qt::NoButton);
+  HDRSHOT_CHECK(f.backend.sources.size() == 4 && f.backend.sources[3].command.enabled &&
+                f.backend.sources[3].command.generation > f.backend.sources[2].command.generation);
+  f.backend.publish(3, RecordingSourcePhase::active, .6f);
+  f.backend.publish(2, RecordingSourcePhase::failed, 0.f, RecordingSourceError::disconnected);
+  HDRSHOT_CHECK(mic->isChecked() && lit_segments(mic) == 3 && !red());
+  CastHostTestAccess::invite(*host);
+  CastHostTestAccess::notify(*host, {{"op","audio_unavailable"}});
+  HDRSHOT_CHECK(CastHostTestAccess::status(*host) == qtTrId("cast.host.audio_unavailable"));
+  HDRSHOT_CHECK(mic->isChecked() && !red() && system->isChecked() && !f.backend.stopped);
+  CastHostTestAccess::notify(*host, {{"op","audio_available"}});
+  HDRSHOT_CHECK(CastHostTestAccess::status(*host) != qtTrId("cast.host.audio_unavailable") &&
+                f.backend.sources.size() == 4 && mic->isChecked() && system->isChecked());
+  stop->click();
+  HDRSHOT_CHECK(host->source->closed());
+  qApp->processEvents();  // CastHost queues the owner callback after closing ingress.
+  HDRSHOT_CHECK(f.backend.stopped && f.backend.stopped->reason == RecordingStopReason::user);
+  f.backend.update(request.attempt, RecordingCancelled{});
+  f.backend.update(request.attempt, RecordingReleased{});
+  qApp->processEvents();
 }
 
 void action_feedback_stays_in_the_existing_hud_through_resume_and_timeout() {
@@ -2830,9 +4229,9 @@ void failed_start_uses_error_color_and_retry_returns_to_neutral_waiting() {
     auto* notice = f.toolbar->findChild<QLabel*>("recordingNotice");
     auto* waiting = f.toolbar->findChild<QLabel*>("recordingWaiting");
     const auto neutral = waiting->palette().color(QPalette::WindowText);
-    HDRSHOT_CHECK(neutral == QColor(dark ? "#E7E9EC" : "#343940"));
+    HDRSHOT_CHECK(neutral == QColor(dark ? "#EAEAEA" : "#383838"));
     HDRSHOT_CHECK(f.begin->parentWidget()->styleSheet().contains(
-        dark ? QStringLiteral("#26292E") : QStringLiteral("#F5F6F8"), Qt::CaseInsensitive));
+        dark ? QStringLiteral("#292929") : QStringLiteral("#F6F6F6"), Qt::CaseInsensitive));
     const auto request = *f.backend.request;
     const RecordingFailure failure{{ErrorCode::capture_failed, "test", Retryability::after_user_action,
         {{"reason", "recording_first_sync"}}}, {}};
@@ -2869,6 +4268,29 @@ void saved_writer_stall_is_distinct_from_a_source_interruption() {
   HDRSHOT_CHECK(recording_failure_message(issue) == qtTrId("recording.audio.source_interrupted").arg(mic));
   issue.error.safe_context.erase("recording_interruption_saved");
   HDRSHOT_CHECK(recording_failure_message(issue) != stalled.arg(mic));
+  issue = {{ErrorCode::path_not_writable, "test", Retryability::after_user_action,
+            {{"recording_interruption_saved", "true"}}}, {}};
+  HDRSHOT_CHECK(recording_failure_message(issue) == qtTrId("recording.interrupted_saved"));
+  issue.error.safe_context["recording_interruption_saved"] = "false";
+  HDRSHOT_CHECK(recording_failure_message(issue) == qtTrId("recording.write_failed"));
+  issue.error.safe_context.clear();
+  HDRSHOT_CHECK(recording_failure_message(issue) == qtTrId("recording.write_failed"));
+
+  // Exercise the callback which marks a verified prefix, not just the label.
+  Fixture f;
+  f.select();
+  f.begin->click();
+  const auto request = *f.backend.request;
+  const auto now = RecordingClock::now();
+  f.backend.update(request.attempt, RecordingFirstFrame{request.resolved, {}, now});
+  const RecordingInterruption disk{{}, issue.error};
+  f.backend.update(request.attempt, RecordingInterrupted{disk, now + std::chrono::seconds(1)});
+  f.backend.update(request.attempt, RecordingReceipt{request.resolved, std::chrono::seconds(1),
+      f.temp.filePath("saved-prefix.mp4").toStdString(), disk});
+  f.backend.update(request.attempt, RecordingReleased{});
+  HDRSHOT_CHECK(f.failures.size() == 1 && !f.overlay.busy());
+  HDRSHOT_CHECK(f.failures.front().error.code == ErrorCode::path_not_writable &&
+                recording_failure_message(f.failures.front()) == qtTrId("recording.interrupted_saved"));
 }
 
 void startup_and_shutdown_use_the_same_protection_generation() {
@@ -2876,18 +4298,19 @@ void startup_and_shutdown_use_the_same_protection_generation() {
     Fixture f(RecordingHotkeyClockSample::now, true, {{true, true}, true, true});
     f.backend.confirm_stops = false;
     f.select();
-    auto* list = open_audio_menu(f);
+    auto* list = open_range_menu(f);
     const auto toolbar_id = f.toolbar->internalWinId();
     HDRSHOT_CHECK(toolbar_id && *f.activation.outside_click);
     const auto active_before_toggle = f.activation.last;
-    click_audio_row(*list, 0);
-    click_audio_row(*list, 1);
+    f.system->click();
+    f.microphone->click();
     HDRSHOT_CHECK(visible_menu(f.toolbar) == list && f.activation.last == active_before_toggle);
     f.backend.on_start = [&] {
       HDRSHOT_CHECK(f.windows.prepared_attempt == f.backend.request->attempt);
       HDRSHOT_CHECK(!visible_menu(f.toolbar) && !*f.activation.outside_click);
       HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::toolbar) == f.toolbar && f.toolbar->isVisible());
       HDRSHOT_CHECK(f.toolbar->internalWinId() == toolbar_id);
+      HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::grip) == f.grip->window() && !f.grip->isVisible());
       for (auto& window : f.windows.widgets)
         HDRSHOT_CHECK(!window || window->isWindow());
       HDRSHOT_CHECK(!f.hud->isVisible() && !f.stop->isVisible() && !f.pause->isVisible());
@@ -2905,17 +4328,26 @@ void startup_and_shutdown_use_the_same_protection_generation() {
     HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::border)->isVisible());
     HDRSHOT_CHECK(f.hud->isVisible() && f.stop->isVisible() && f.pause->isVisible());
     const auto native = f.hud->winId();
-    f.backend.update(request.attempt, RecordingAudioLevel{RecordingAudioSource::system, RecordingAudioStatus::available, .5f, now});
+    const auto grip_id = f.grip->window()->internalWinId();
+    const auto audio_id = f.audio_window->internalWinId();
+    HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::audio) == f.audio_window && f.audio_window->isVisible());
+    f.backend.publish(0, RecordingSourcePhase::active, .5f, {}, request.attempt, now);
+    HDRSHOT_CHECK(f.audio_window->internalWinId() == audio_id);
     HDRSHOT_CHECK(f.hud->winId() == native);
     f.stop->click();
     HDRSHOT_CHECK(f.backend.stopped->protection_generations == std::vector{generation});
     HDRSHOT_CHECK(!f.hud->isVisible() && !f.stop->isVisible() && !f.pause->isVisible());
     HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::timer) == f.hud);
+    HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::grip) == f.grip->window() && !f.grip->isVisible() &&
+                  grip_id && grip_id == f.grip->window()->internalWinId());
+    HDRSHOT_CHECK(f.windows.get(RecordingWindowRole::audio) == f.audio_window && !f.audio_window->isVisible());
     f.backend.update(request.attempt, RecordingProtectionDrained{generation + 1});
     HDRSHOT_CHECK(f.windows.drains == 0 && f.overlay.busy());
     if (result_first) f.backend.update(request.attempt, RecordingCancelled{});
     f.backend.update(request.attempt, RecordingProtectionDrained{generation});
-    HDRSHOT_CHECK(f.windows.drains == 1 && !f.windows.get(RecordingWindowRole::timer) && f.overlay.busy());
+    HDRSHOT_CHECK(f.windows.drains == 1 && !f.windows.get(RecordingWindowRole::grip) &&
+                  !f.windows.get(RecordingWindowRole::timer) &&
+                  !f.windows.get(RecordingWindowRole::audio) && f.overlay.busy());
     f.backend.update(request.attempt, RecordingReleased{});
     if (!result_first) {
       HDRSHOT_CHECK(f.overlay.busy() && !f.overlay.selecting());
@@ -2939,11 +4371,17 @@ void recording_actions_follow_the_requested_hud_frame_across_attempts() {
   auto* pause = f.pause->window();
   const auto check_placement = [&] {
     const auto frame = f.activation.hud_frame;
+    const auto grip_frame = f.activation.action_frames.at(f.grip->window());
     const auto stop_frame = f.activation.action_frames.at(stop);
     const auto pause_frame = f.activation.action_frames.at(pause);
-    HDRSHOT_CHECK(frame.contains(stop_frame) && frame.contains(pause_frame));
+    const auto audio_frame = f.activation.action_frames.at(f.audio_window);
+    HDRSHOT_CHECK(frame.contains(stop_frame) && frame.contains(pause_frame) && frame.contains(audio_frame));
+    HDRSHOT_CHECK(audio_frame.size() == QSize(81, 38) && audio_frame.left() > stop_frame.right() &&
+                  audio_frame.right() < pause_frame.left() && audio_frame.top() == stop_frame.top());
     HDRSHOT_CHECK(stop_frame.size() == f.stop->size() && pause_frame.size() == f.pause->size());
-    HDRSHOT_CHECK(stop_frame.left() - frame.left() == frame.right() - pause_frame.right());
+    HDRSHOT_CHECK(frame.contains(grip_frame) && grip_frame.size() == QSize(38, 38) &&
+                  grip_frame.top() == stop_frame.top() && stop_frame.left() - grip_frame.left() == 49);
+    HDRSHOT_CHECK(grip_frame.left() - frame.left() == frame.right() - pause_frame.right());
     HDRSHOT_CHECK(stop_frame.top() == pause_frame.top() && stop_frame.right() < pause_frame.left());
     return pause_frame.left() - stop_frame.left();
   };
@@ -2957,10 +4395,8 @@ void recording_actions_follow_the_requested_hud_frame_across_attempts() {
     mouse(f.surface, QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
     qApp->processEvents();
     if (dual_source) {
-      auto* sources = open_audio_menu(f);
-      click_audio_row(*sources, 0);
-      click_audio_row(*sources, 1);
-      escape(sources);
+      f.system->click();
+      f.microphone->click();
       f.activation.retain_qt_hud_origin = true;
     }
     f.begin->click();
@@ -2974,17 +4410,19 @@ void recording_actions_follow_the_requested_hud_frame_across_attempts() {
     f.activation.displace_prepared_action = false;
     qApp->processEvents();
     HDRSHOT_CHECK(stop->isVisible() && pause->isVisible() && settings.isVisible());
-    HDRSHOT_CHECK(f.activation.action_placements >= placements_before_visibility + 2);
+    HDRSHOT_CHECK(f.activation.action_placements >= placements_before_visibility + 4);
     const auto gap = check_placement();
     if (dual_source) {
       HDRSHOT_CHECK(f.hud->geometry().topLeft() == previous.topLeft());
-      HDRSHOT_CHECK(!previous.intersects(f.activation.hud_frame) && gap > previous_actions_gap);
+      HDRSHOT_CHECK(!previous.intersects(f.activation.hud_frame) && gap == previous_actions_gap);
       const auto placements = f.activation.action_placements;
-      f.backend.update(request.attempt, RecordingAudioLevel{
-          RecordingAudioSource::system, RecordingAudioStatus::available, .4f, now});
-      f.backend.update(request.attempt, RecordingAudioLevel{
-          RecordingAudioSource::microphone, RecordingAudioStatus::available, .8f, now});
+      f.backend.publish(0, RecordingSourcePhase::active, .4f, {}, request.attempt, now);
+      f.backend.publish(1, RecordingSourcePhase::active, .8f, {}, request.attempt, now);
       HDRSHOT_CHECK(f.activation.action_placements == placements);
+      const auto requested = f.activation.hud_frame;
+      drag_by(f.grip, {0, -18});
+      HDRSHOT_CHECK(f.hud->geometry().topLeft() == previous.topLeft() &&
+                    f.activation.hud_frame == requested.translated(0, -18) && check_placement() == gap);
     }
     previous = f.activation.hud_frame;
     previous_actions_gap = gap;
@@ -3014,6 +4452,9 @@ void recording_controls_remain_available_without_a_protection_generation() {
   HDRSHOT_CHECK(f.hud->windowFlags().testFlag(Qt::WindowTransparentForInput));
   HDRSHOT_CHECK(!f.stop->window()->windowFlags().testFlag(Qt::WindowTransparentForInput));
   HDRSHOT_CHECK(!f.pause->window()->windowFlags().testFlag(Qt::WindowTransparentForInput));
+  const auto before = f.hud->pos();
+  drag_by(f.grip, {0, 17});
+  HDRSHOT_CHECK(f.hud->pos() == before + QPoint(0, 17) && f.windows.prepares == 1);
 
   f.pause->click();
   const auto pause = f.backend.pause_commands.back();
@@ -3037,6 +4478,32 @@ void recording_controls_remain_available_without_a_protection_generation() {
 
 int main(int argc, char** argv) {
   QApplication app(argc, argv);
+  QtUiLanguageRuntime language;
+  const auto locale = app.arguments().contains("--zh") ? UiLanguage::simplified_chinese : UiLanguage::english;
+  if (!language.initialize(app, locale, [locale] { return locale; })) return 1;
+  if (app.arguments().contains("--dark") || app.arguments().contains("--light")) {
+    auto palette = app.palette();
+    palette.setColor(QPalette::Window, app.arguments().contains("--dark") ? Qt::black : Qt::white);
+    app.setPalette(palette);
+  }
+  if (app.arguments().contains("--cast-timing"))
+    return hdrshot::test::run({{"1.5 and 5 seconds with real Qt timers", cast_popup_uses_real_monotonic_deadlines}});
+  if (app.arguments().contains("--controls-only"))
+    return hdrshot::test::run({
+        {"cast approvals and popup", sharing_transitions_preserve_the_view_and_approval_scope},
+        {"cast microphone failure and retry", cast_microphone_retry_is_distinct_from_transport_audio_failure},
+        {"cast protection and stale callbacks", cast_window_loss_seals_media_and_rejects_stale_tickets},
+        {"cast control retries", cast_controls_retry_exclusion_without_stopping_the_share},
+        {"cast stop and source remain mandatory", best_effort_cast_still_requires_a_stop_control_and_valid_source},
+        {"cast startup, encoding and network failures", cast_reports_failures_by_phase},
+        {"audio keyboard and accessibility", audio_buttons_reject_stale_starts_and_support_keyboard_and_accessibility},
+        {"permission and cancellation", permissions_during_selection_do_not_block_video_or_reopen_old_inputs},
+        {"separate targets", mode_queries_and_failures_stay_independent},
+        {"shared HDR reference white", shared_hdr_reference_white_reprobes_both_actions},
+        {"source fault and retry", source_faults_latch_until_explicit_retry_and_do_not_move_the_hud},
+        {"audio clicks and pause", hud_only_actions_are_interactive_and_pause_freezes_media_display},
+        {"recording grip, bounds and cancellation", dragging_the_hud_moves_only_this_attempts_controls},
+        {"interrupted recordings", saved_writer_stall_is_distinct_from_a_source_interruption}});
   if (app.arguments().contains("--trigger-display"))
     return hdrshot::test::run({
         {"first press chooses the recording display for seam drags and window clicks", first_press_picks_the_display_for_drag_or_window_click},
@@ -3045,7 +4512,16 @@ int main(int argc, char** argv) {
   if (app.arguments().contains("--windows-hover-hit-test"))
     return hdrshot::test::run({{"Windows recording hover retains mouse input", windows_hover_hit_test}});
 #endif
-  return hdrshot::test::run({{"default recording open keeps short manual drags", original_recording_open_keeps_manual_click_and_short_drag},
+  return hdrshot::test::run({{"live sink and failed start recovery", share_has_a_single_live_sink_and_no_file},
+                            {"cast approvals, list geometry, time and user stop", sharing_transitions_preserve_the_view_and_approval_scope},
+                            {"cast microphone failure and retry", cast_microphone_retry_is_distinct_from_transport_audio_failure},
+                            {"cast protection and stale callbacks", cast_window_loss_seals_media_and_rejects_stale_tickets},
+                            {"cast control retries", cast_controls_retry_exclusion_without_stopping_the_share},
+                            {"cast stop and source remain mandatory", best_effort_cast_still_requires_a_stop_control_and_valid_source},
+                            {"cast startup, encoding and network failures", cast_reports_failures_by_phase},
+                            {"closing cast toolbar revokes media", closing_share_toolbar_revokes_the_media_source},
+                            {"cast clock and embedded invitation", audience_clock_and_invitation_contract},
+                            {"default recording open keeps short manual drags", original_recording_open_keeps_manual_click_and_short_drag},
                             {"recording catalog preview and frontmost window click", catalog_hover_previews_then_click_commits_the_front_window_once},
                             {"recording candidate drag threshold latches", crossing_the_candidate_threshold_keeps_manual_drag_after_moving_back},
                             {"empty, failed and blocked recording catalogs preserve manual input", empty_failed_and_blocked_catalogs_keep_short_manual_drags},
@@ -3096,21 +4572,22 @@ int main(int argc, char** argv) {
                             {"start-time fallback displays actual chroma", start_time_chroma_fallback_displays_the_delivered_format},
                             {"audio checks keep the panel and menu still", audio_rechecks_keep_the_toolbar_and_menu_still},
                             {"chroma fallback stays with its video selection", chroma_fallback_is_reused_only_for_the_same_video_selection},
-                            {"audio checklist and stale shortcut", audio_checklist_preserves_single_select_and_rejects_stale_start},
+                            {"audio buttons, keyboard, accessibility and stale shortcut", audio_buttons_reject_stale_starts_and_support_keyboard_and_accessibility},
+                            {"resize keeps live preview audio", edge_resize_preserves_preview_audio_only},
                             {"audio retained only for the same selection retry", audio_survives_start_failure_and_resets_on_new_open},
                             {"embedded menu geometry, anchor and input region", embedded_menus_keep_body_anchor_and_fit_both_rows_on_first_show},
                             {"menu padding and Tab/Backtab before Space on Start", menu_padding_keeps_selection_and_tab_leaves_before_starting},
                             {"starting from upward menu keeps waiting and HUD anchors", start_from_an_upward_menu_uses_the_same_anchor_as_a_closed_toolbar},
                             {"deactivation defers dismissal and preserves a newer menu", deactivation_defers_dismissal_and_does_not_close_a_reopened_menu},
                             {"switching, outside clicks and monitor teardown", switching_and_outside_clicks_dismiss_once_and_release_the_monitor},
-                            {"explicit microphone permission before start", explicit_microphone_permission_is_separate_from_begin},
-                            {"audio errors follow the selected sources", audio_errors_follow_the_affected_source_during_rechecks},
-                            {"partial probe results retire only resolved errors", rechecking_only_retires_confirmed_or_obsolete_errors},
-                            {"startup permission failure clears after grant", startup_permission_failure_clears_after_grant},
-                            {"deselecting a failed source clears its startup error", removing_a_failed_source_clears_the_startup_error},
+                            {"preview permission and stale input events", permissions_during_selection_do_not_block_video_or_reopen_old_inputs},
+                            {"preview interruption, quit and scope retirement", preview_interrupt_and_quit_wait_for_exact_scope_retirement},
+                            {"independent recording and sharing queries", mode_queries_and_failures_stay_independent},
+                            {"shared HDR reference white", shared_hdr_reference_white_reprobes_both_actions},
                             {"legacy silent entry and unoffered sources", unoffered_sources_and_legacy_pause_leave_the_silent_entry_usable},
                             {"HUD input, audio levels and confirmed pause", hud_only_actions_are_interactive_and_pause_freezes_media_display},
-                            {"independent HUD source faults and transient recovery", source_faults_are_visible_even_when_recovery_precedes_repaint},
+                            {"recording grip moves only the current controls", dragging_the_hud_moves_only_this_attempts_controls},
+                            {"HUD source faults, retry and stable geometry", source_faults_latch_until_explicit_retry_and_do_not_move_the_hud},
                             {"HUD action hints, resume wait and timeout", action_feedback_stays_in_the_existing_hud_through_resume_and_timeout},
                             {"first synchronization failure is a capture failure", first_sync_failure_uses_the_general_capture_message},
                             {"saved writer stall names the write timeout", saved_writer_stall_is_distinct_from_a_source_interruption},

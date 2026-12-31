@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
       "Minimum supported macOS version")
 endif()
 
-project(HDRShot VERSION 0.2.9 LANGUAGES CXX)
+project(HDRShot VERSION 0.3.0 LANGUAGES CXX)
 set(HDRSHOT_UPDATE_TEST_VERSION "" CACHE STRING "Isolated update POC version; requires testing build")
 if(HDRSHOT_UPDATE_TEST_VERSION)
   if(NOT HDRSHOT_UPDATE_TESTING OR NOT HDRSHOT_UPDATE_TEST_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -544,6 +544,7 @@ if(HDRSHOT_ENABLE_QT_HOST)
   )
   target_include_directories(hdrshot_qt_settings PUBLIC src)
   hdrshot_enable_warnings(hdrshot_qt_settings)
+  include(cmake/cast/targets.cmake)
 
   add_library(hdrshot_qt_capture_runtime STATIC src/platform/qt/qt_capture_runtime.cpp)
   target_link_libraries(hdrshot_qt_capture_runtime PUBLIC hdrshot_capture_progress Qt6::Core)
@@ -574,6 +575,25 @@ if(HDRSHOT_ENABLE_QT_HOST)
     hdrshot_enable_warnings(hdrshot_recording_overlay_tests)
     add_test(NAME hdrshot_recording_overlay_tests COMMAND hdrshot_recording_overlay_tests)
     set_tests_properties(hdrshot_recording_overlay_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)
+    add_executable(hdrshot_recording_lifecycle_tests tests/recording_lifecycle_tests.cpp)
+    target_link_libraries(hdrshot_recording_lifecycle_tests PRIVATE
+      hdrshot_qt_overlay_ui hdrshot_qt_settings hdrshot_interaction_controller)
+    target_include_directories(hdrshot_recording_lifecycle_tests PRIVATE tests)
+    hdrshot_enable_warnings(hdrshot_recording_lifecycle_tests)
+    add_test(NAME hdrshot_recording_lifecycle_tests COMMAND hdrshot_recording_lifecycle_tests)
+    add_test(NAME hdrshot_cast_toolbar_timing_tests COMMAND hdrshot_recording_overlay_tests --cast-timing)
+    set_tests_properties(hdrshot_recording_lifecycle_tests hdrshot_cast_toolbar_timing_tests
+      PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 20)
+    # Keep the default 800 x 800 screen here. At 1.5x and 2x the toolbar
+    # has to wrap and the audience list must remain usable in either language.
+    add_test(NAME hdrshot_cast_toolbar_narrow_tests
+      COMMAND hdrshot_recording_overlay_tests --controls-only --light)
+    add_test(NAME hdrshot_cast_toolbar_narrow_zh_tests
+      COMMAND hdrshot_recording_overlay_tests --controls-only --zh --dark)
+    set_tests_properties(hdrshot_cast_toolbar_narrow_tests PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5" TIMEOUT 15)
+    set_tests_properties(hdrshot_cast_toolbar_narrow_zh_tests PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=2" TIMEOUT 15)
     # Qt separates platform arguments with ':', so avoid Windows drive letters.
     configure_file(tests/recording_displays.json recording_displays.json COPYONLY)
     add_test(NAME hdrshot_recording_trigger_display_tests COMMAND hdrshot_recording_overlay_tests --trigger-display)
@@ -1068,7 +1088,8 @@ if(APPLE)
       src/platform/macos/macos_recording_audio.mm
       src/platform/qt/qt_recording_file.cpp)
     target_link_libraries(hdrshot_macos_recording PUBLIC hdrshot_recording_session hdrshot_recording_media Qt6::Core
-      "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia"
+      "-framework CoreAudio" "-framework AudioToolbox"
+      "-framework IOKit" "-framework AppKit" "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia"
       "-framework CoreVideo" "-framework Foundation" "-framework Metal"
       "-framework ScreenCaptureKit" "-framework VideoToolbox")
     target_compile_options(hdrshot_macos_recording PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
@@ -1076,6 +1097,14 @@ if(APPLE)
     hdrshot_enable_warnings(hdrshot_macos_recording)
 
     if(BUILD_TESTING)
+      add_executable(hdrshot_macos_microphone_tests tests/macos_microphone_tests.mm)
+      target_include_directories(hdrshot_macos_microphone_tests PRIVATE tests)
+      target_link_libraries(hdrshot_macos_microphone_tests PRIVATE hdrshot_macos_recording)
+      target_compile_options(hdrshot_macos_microphone_tests PRIVATE -fobjc-arc)
+      set_target_properties(hdrshot_macos_microphone_tests PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+      hdrshot_enable_warnings(hdrshot_macos_microphone_tests)
+      add_test(NAME hdrshot_macos_microphone_tests COMMAND hdrshot_macos_microphone_tests)
       add_executable(hdrshot_macos_recording_writer_tests tests/macos_recording_writer_tests.mm)
       target_include_directories(hdrshot_macos_recording_writer_tests PRIVATE tests)
       target_link_libraries(hdrshot_macos_recording_writer_tests PRIVATE
@@ -1158,6 +1187,7 @@ if(APPLE)
     )
     include(cmake/macos/sparkle.cmake)
     hdrshot_embed_sparkle(hdrshot_macos_qt_overlay_poc)
+    hdrshot_embed_cast(hdrshot_macos_qt_overlay_poc)
     add_custom_command(TARGET hdrshot_macos_qt_overlay_poc POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:hdrshot_macos_qt_overlay_poc>/Contents/Resources/licenses"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/licenses/libsodium-LICENSE.txt"
@@ -1168,6 +1198,12 @@ if(APPLE)
     target_sources(hdrshot_macos_qt_overlay_poc PRIVATE assets/icons/SeriousShot.icns)
     set_source_files_properties(assets/icons/SeriousShot.icns PROPERTIES
       MACOSX_PACKAGE_LOCATION Resources)
+    set(cast_viewer_notices "${CMAKE_CURRENT_SOURCE_DIR}/assets/licenses/Skia-RWTMO-LICENSE.txt")
+    if(HDRSHOT_CAST_MOONLIGHT)
+      list(APPEND cast_viewer_notices "${CMAKE_CURRENT_SOURCE_DIR}/assets/licenses/Opus-COPYING.txt")
+    endif()
+    set_property(TARGET hdrshot_macos_qt_overlay_poc APPEND PROPERTY LINK_DEPENDS
+      ${cast_viewer_notices} "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
     add_custom_command(TARGET hdrshot_macos_qt_overlay_poc POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:hdrshot_macos_qt_overlay_poc>/assets/fonts"
@@ -1178,6 +1214,8 @@ if(APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/OFL.txt"
         "$<TARGET_FILE_DIR:hdrshot_macos_qt_overlay_poc>/assets/fonts/OFL.txt"
       COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_BUNDLE_DIR:hdrshot_macos_qt_overlay_poc>/Contents/Resources/licenses"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${cast_viewer_notices}
         "$<TARGET_BUNDLE_DIR:hdrshot_macos_qt_overlay_poc>/Contents/Resources/licenses"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
@@ -1222,6 +1260,11 @@ if(APPLE)
       add_test(NAME hdrshot_macos_recording_stop_window_tests COMMAND hdrshot_macos_recording_stop_window_tests)
       set_tests_properties(hdrshot_macos_recording_stop_window_tests PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=cocoa;QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1" TIMEOUT 10 SKIP_RETURN_CODE 77)
+      # Exercise native identities without ordering a window on the user's screen.
+      add_test(NAME hdrshot_macos_cast_hidden_window_tests
+        COMMAND hdrshot_macos_recording_stop_window_tests --hidden-only)
+      set_tests_properties(hdrshot_macos_cast_hidden_window_tests PROPERTIES ENVIRONMENT
+        "QT_QPA_PLATFORM=cocoa;QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1" TIMEOUT 20 SKIP_RETURN_CODE 77)
       add_test(NAME hdrshot_macos_recording_window_protection_tests
         COMMAND hdrshot_macos_recording_stop_window_tests --synthetic)
       set_tests_properties(hdrshot_macos_recording_window_protection_tests PROPERTIES
@@ -1755,7 +1798,9 @@ if(WIN32)
     # these real glyphs, visual fixtures measure missing-glyph rectangles.
     set_property(TEST hdrshot_analyzer_ui_tests hdrshot_analyzer_scope_regression_tests
       hdrshot_settings_window_tests hdrshot_settings_window_english_tests hdrshot_recording_overlay_tests
-      hdrshot_recording_trigger_display_tests
+      hdrshot_recording_trigger_display_tests hdrshot_recording_lifecycle_tests
+      hdrshot_cast_toolbar_timing_tests hdrshot_cast_toolbar_narrow_tests hdrshot_cast_toolbar_narrow_zh_tests
+      hdrshot_cast_ui_tests hdrshot_cast_ui_scaled_tests hdrshot_cast_ui_retina_tests
       APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
   endif()
 endif()

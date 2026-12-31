@@ -12,10 +12,15 @@ foreach(_target IN ITEMS
     hdrshot_analyzer_scope_regression_tests
     hdrshot_update_runtime_tests
     hdrshot_settings_window_tests
+    hdrshot_cast_ui_tests
+    hdrshot_macos_cast_view
+    hdrshot_macos_cast_live
     hdrshot_overlay_editor_widget_tests
     hdrshot_qt_overlay_host_tests
     hdrshot_pinned_screenshot_tests
     hdrshot_recording_overlay_tests
+    hdrshot_recording_lifecycle_tests
+    hdrshot_macos_recording_stop_window_tests
     hdrshot_save_success_feedback_tests
     hdrshot_macos_pinned_screenshot_tests
     hdrshot_macos_analyzer_integration_tests

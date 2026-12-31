@@ -4,6 +4,9 @@
 #include "platform/windows/windows_recording_window.hpp"
 #include "platform/windows/windows_recording_recovery.hpp"
 #include "platform/windows/windows_recording_trace.hpp"
+#include "platform/windows/windows_cast_mix.hpp"
+#include "platform/windows/windows_cast_sender.hpp"
+#include "platform/windows/windows_recording_timeline.hpp"
 #include "test_support.hpp"
 
 #include <deque>
@@ -67,31 +70,41 @@ void missing_source(Source lost, Time duration) {
   HDRSHOT_CHECK(line.start(0ns));
   Audio audio(1, {true, true}, 48000, {192000, 4096});
   Ingress in;
-  std::vector<RecordingAudioLevel> levels;
-  RecordingInputs inputs(1, audio, line, [&](RecordingEvent event) {
-    if (const auto* level = std::get_if<RecordingAudioLevel>(&event)) levels.push_back(*level);
+  const auto healthy = lost == Source::system ? Source::microphone : Source::system;
+  const auto track = lost == Source::system ? RecordingAudioSource::system : RecordingAudioSource::microphone;
+  const auto amplitude = [](Source source) { return source == Source::system ? .25f : .125f; };
+  unsigned events{};
+  RecordingInputs inputs(1, audio, line, [&](const RecordingDiagnostic& fact) {
+    HDRSHOT_CHECK(fact.source == track && events < 3);
+    const auto current = audio.level(lost);
+    if (events++ == 0) {
+      HDRSHOT_CHECK(fact.kind == RecordingDiagnostic::Kind::fault &&
+                    fact.reason == "device_position" && fact.at == Point{100ms});
+      HDRSHOT_CHECK(current.state == SourceState::interrupted && current.peak == 0.f);
+    } else if (events == 2) {
+      HDRSHOT_CHECK(fact.kind == RecordingDiagnostic::Kind::recovered &&
+                    fact.reason == "source_resumed" && fact.at == Point{600ms});
+      HDRSHOT_CHECK(current.state == SourceState::available && current.peak == amplitude(lost));
+    } else {
+      HDRSHOT_CHECK(fact.kind == RecordingDiagnostic::Kind::fault &&
+                    fact.reason == "source_timeout" && fact.at == Point{1250ms});
+      HDRSHOT_CHECK(current.state == SourceState::interrupted && current.peak == 0.f);
+    }
+    HDRSHOT_CHECK(audio.level(healthy).state == SourceState::available &&
+                  audio.level(healthy).peak == amplitude(healthy));
   });
   for (auto source : {Source::system, Source::microphone}) {
-    const auto amplitude = source == Source::system ? .25f : .125f;
-    in.packet(source, 0ms, 100ms, amplitude);
+    in.packet(source, 0ms, 100ms, amplitude(source));
     if (source == lost) in.interrupt(source, 100ms);
-    else in.packet(source, 100ms, 100ms + duration, amplitude);
-    in.packet(source, 100ms + duration, 600ms, amplitude);
+    else in.packet(source, 100ms, 100ms + duration, amplitude(source));
+    in.packet(source, 100ms + duration, 600ms, amplitude(source));
   }
   inputs.pump(in, Point{1200ms}, 600ms, false);
-  const auto track = lost == Source::system ? RecordingAudioSource::system : RecordingAudioSource::microphone;
-  std::optional<Point> fault;
-  bool recovered{};
-  for (const auto& level : levels) {
-    if (level.status != RecordingAudioStatus::available) {
-      HDRSHOT_CHECK(level.source == track && level.peak == 0.f);
-      fault = level.at;
-    } else if (level.source == track && fault) {
-      HDRSHOT_CHECK(level.at > *fault && level.peak > 0.f);
-      recovered = true;
-    }
-  }
-  HDRSHOT_CHECK(fault && recovered);
+  HDRSHOT_CHECK(events == 2);
+  HDRSHOT_CHECK(audio.take_level(lost).peak == amplitude(lost));
+  HDRSHOT_CHECK(audio.level(lost).state == SourceState::available && audio.level(lost).peak == 0.f);
+  HDRSHOT_CHECK(audio.take_level(healthy).peak == amplitude(healthy));
+  HDRSHOT_CHECK(audio.take_level(healthy).peak == 0.f);
   auto batch = audio.pull(line, 600ms, 48000);
   HDRSHOT_CHECK(batch && batch->frame_count == 28800 && batch->gaps.size() == 1);
   const auto count = static_cast<FrameIndex>(duration.count() * 48000 / 1'000'000'000);
@@ -104,6 +117,11 @@ void missing_source(Source lost, Time duration) {
     HDRSHOT_CHECK(batch->interleaved[1][2*i] == sys && batch->interleaved[2][i] == mic &&
                   batch->interleaved[0][2*i] == sys + mic);
   }
+  // At 600 ms the track was covered exactly. Past that point a genuine
+  // missing tail must still raise its own timeout on just the lost source.
+  in.packet(healthy, 600ms, 650ms, amplitude(healthy));
+  inputs.pump(in, Point{1250ms}, 650ms, false);
+  HDRSHOT_CHECK(events == 3);
 }
 
 void stop_during_outage() {
@@ -111,7 +129,7 @@ void stop_during_outage() {
   HDRSHOT_CHECK(line.start(0ns));
   Audio audio(1, {true, true}, 48000, {768000, 4096});
   Ingress in;
-  RecordingInputs inputs(1, audio, line, [](RecordingEvent) {});
+  RecordingInputs inputs(1, audio, line, [](RecordingDiagnostic) {});
   in.packet(Source::system, 0s, 9850ms, .25f);
   in.packet(Source::microphone, 0s, 9800ms, .125f);
   in.interrupt(Source::microphone, 9800ms);
@@ -137,19 +155,24 @@ void resumed_meter() {
   HDRSHOT_CHECK(line.start(0ns));
   Audio audio(1, {true, false}, 48000, {960, 2});
   Ingress in;
-  std::vector<RecordingAudioLevel> levels;
-  RecordingInputs inputs(1, audio, line, [&](RecordingEvent event) {
-    if (auto* level = std::get_if<RecordingAudioLevel>(&event)) levels.push_back(*level);
-  });
+  RecordingInputs inputs(1, audio, line, [](RecordingDiagnostic) { HDRSHOT_CHECK(false); });
   inputs.begin_segment();
-  HDRSHOT_CHECK(levels.empty());
+  HDRSHOT_CHECK(audio.level(Source::system).state == SourceState::waiting &&
+                audio.level(Source::system).peak == 0.f);
   in.packet(Source::system, 0ms, 10ms, 1.f);
   inputs.pump(in, Point{10ms}, 10ms, false);
-  HDRSHOT_CHECK(levels.size() == 1 && levels.front().peak == 1.f);
+  HDRSHOT_CHECK(audio.level(Source::system).state == SourceState::available &&
+                audio.level(Source::system).peak == 1.f);
   HDRSHOT_CHECK(line.pause(10ms, 0ms) && line.resume(35ms, 40ms));
   inputs.begin_segment();
-  HDRSHOT_CHECK(levels.size() == 2 && levels.back().status == RecordingAudioStatus::available &&
-                levels.back().peak == 0.f && levels.back().at > levels.front().at);
+  HDRSHOT_CHECK(audio.level(Source::system).state == SourceState::waiting &&
+                audio.take_level(Source::system).peak == 0.f);
+  in.packet(Source::system, 40ms, 50ms, .125f);
+  inputs.pump(in, Point{50ms}, 50ms, false);
+  HDRSHOT_CHECK(audio.level(Source::system).state == SourceState::available &&
+                audio.take_level(Source::system).peak == .125f);
+  HDRSHOT_CHECK(audio.level(Source::microphone).state == SourceState::unselected &&
+                audio.level(Source::microphone).peak == 0.f);
 }
 
 void trace_boundaries() {
@@ -195,7 +218,7 @@ void pressure() {
   HDRSHOT_CHECK(line.start(0ns));
   Audio audio(1, {true, true}, 48000, {960, 2});
   Ingress in;
-  RecordingInputs inputs(1, audio, line, [](RecordingEvent) {});
+  RecordingInputs inputs(1, audio, line, [](RecordingDiagnostic) {});
   for (int i = 0; i < 12; ++i) in.packet(Source::system, 10ms*i, 10ms*(i+1), .25f);
   in.interrupt(Source::microphone, 0ns);
   std::size_t count{};
@@ -213,6 +236,205 @@ void pressure() {
 
 
 // These tests need neither a physical monitor nor access to the microphone.
+void pause_after_silence() {
+  using namespace recording_media;
+  Timeline timeline;
+  Time committed{};
+  Audio audio(1, 48000, {48000, 48});
+  HDRSHOT_CHECK(timeline.start(1s));
+  const auto cursor = audio.advance_silent_through(timeline, 1010ms);
+  HDRSHOT_CHECK(cursor == 480);
+  windows_recording::commit_silence(timeline, 1010ms, cursor, committed);
+  HDRSHOT_CHECK(timeline.pause(1009ms, committed));
+  HDRSHOT_CHECK(audio.activate(1, Source::microphone, 1, 1500ms));
+  HDRSHOT_CHECK(timeline.resume(1900ms, 2s));
+  audio.refresh_levels(timeline);
+  HDRSHOT_CHECK(audio.push(1, Source::microphone, timeline,
+      {{2s, 2010ms}, std::vector<float>(480, .25f), {}, 1}) == PushResult::accepted);
+  HDRSHOT_CHECK(audio.settle(1, Source::microphone, 2010ms, 1));
+  const auto first = audio.pull(timeline, 2010ms, 960);
+  HDRSHOT_CHECK(first && first->first_frame == 480 && first->frame_count == 480);
+  HDRSHOT_CHECK(first->interleaved[2].front() == .25f && first->interleaved[2].back() == .25f);
+}
+
+void approval_after_pause() {
+  using namespace recording_media;
+  using windows_cast::LiveCadence;
+  Timeline timeline;
+  HDRSHOT_CHECK(timeline.start(1s));
+  HDRSHOT_CHECK(timeline.pause(1500ms, 1s));
+  HDRSHOT_CHECK(timeline.resume(1900ms, 2s));
+  const auto frame = timeline.map(2100ms);
+  HDRSHOT_CHECK(frame && *frame == 600ms);
+  for (const auto edge : {0ns, 100ns, 900ns, 1000ns, 1100ns}) {
+    const auto observed = 2500ms + edge;
+    const auto active = timeline.elapsed(observed);
+    HDRSHOT_CHECK(active == 1s + edge);
+    const auto pts = LiveCadence::after_approval(*frame, active);
+    const auto encoded_us = pts / 100ns / 10;
+    HDRSHOT_CHECK(encoded_us * 1us >= active && encoded_us * 1us < active + 1us);
+    // A packet stamped after approval can still contain an older sample.
+    Batch batch{48'480, 1, 2511ms, {}};
+    batch.capture_floor = observed - 100ns;
+    const auto earlier = cast_capture_floor_us(timeline, batch);
+    HDRSHOT_CHECK(earlier && *earlier < encoded_us);
+    batch.capture_floor = observed + 1us;
+    const auto later = cast_capture_floor_us(timeline, batch);
+    HDRSHOT_CHECK(later && *later >= encoded_us);
+  }
+}
+
+void dual_queries() {
+  WindowsFileStorePort files;
+  int prompts = 0;
+  WindowsRecordingPort port(files, nullptr, [&] { ++prompts; return WindowsBorderlessAccess{}; });
+  RecordingQuery movie{OperationId{1}, {}, {}};
+  RecordingQuery cast{OperationId{2}, {}, cast_format(RecordingRange::sdr, {}), {},
+                      RecordingTarget::cast, RecordingCastSettings{}};
+  QEventLoop loop;
+  std::vector<OperationId> completed;
+  bool invalid = true;
+  const auto done = [&](auto id, auto result) {
+    invalid &= !result && QThread::currentThread() == qApp->thread();
+    completed.push_back(id);
+    if (completed.size() == 2) loop.quit();
+  };
+  port.resolve(movie, done);
+  port.resolve(cast, done);
+  port.cancel_resolve(movie.id);
+  movie.id = OperationId{3};
+  port.resolve(movie, done);
+  QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+  loop.exec();
+  HDRSHOT_CHECK(!prompts && invalid && completed.size() == 2);
+  HDRSHOT_CHECK(std::ranges::count(completed, movie.id) == 1 && std::ranges::count(completed, cast.id) == 1);
+}
+
+void live_audio_gate() {
+  using windows_cast::Mix;
+  struct Tap {
+    std::uint64_t generation{1}, revision{}, through{};
+    std::int64_t pts{};
+    int sent{}, mask{};
+    bool sealed{true}, closed{};
+    std::uint64_t source_generation() const { return generation; }
+    bool revoke_audio(std::uint64_t value) { through = value; return sealed; }
+    void close() { closed = true; }
+    void audio_state(std::uint64_t rev, std::int64_t at, std::uint8_t sources) {
+      revision = rev;
+      pts = at;
+      mask = sources;
+    }
+    void audio(std::uint64_t gen, std::uint64_t rev, std::int64_t at, std::int64_t capture_floor,
+               std::span<const std::int16_t> pcm) {
+      HDRSHOT_CHECK(gen == generation && rev == revision && rev > through && at >= pts);
+      HDRSHOT_CHECK(at == 1000 && capture_floor == 517);
+      HDRSHOT_CHECK(pcm.size() == 2 && pcm[0] == 1200 && pcm[1] == -1200);
+      ++sent;
+    }
+  } sender;
+  Mix mix;
+  Mix::Packet packet;
+  recording_media::Batch batch{1, 1, 1ms, {{1200.f / 32768, -1200.f / 32768}, {1.f, 1.f}, {1.f}}};
+  batch.active_mask = 3;
+  batch.source_generation = {1, 1};
+  recording_media::Timeline timeline;
+  HDRSHOT_CHECK(timeline.start(1s));
+  const auto begin = [&] {
+    return mix.begin(sender, mix.freeze(sender), batch,
+                     recording_media::cast_capture_floor_us(timeline, batch), packet);
+  };
+  mix.update(sender, 0, {}, 0ns);
+  HDRSHOT_CHECK(!sender.revision && !begin());
+  mix.update(sender, 3, {1, 1}, 1ns);
+  HDRSHOT_CHECK(!begin());  // No capture evidence.
+  batch.capture_floor = 1s - 1ns;
+  HDRSHOT_CHECK(!begin());  // A partial pre-origin block must not be clamped to zero.
+  HDRSHOT_CHECK(!mix.begin(sender, mix.freeze(sender), batch, -1, packet));
+  HDRSHOT_CHECK(!mix.begin(sender, mix.freeze(sender), batch, 21, packet));
+  batch.capture_floor = 1s;
+  HDRSHOT_CHECK(sender.revision == 1 && sender.pts == 20 && begin() && packet.capture_floor_us == 0);
+  Mix::convert(batch, packet);
+  mix.revoke(sender);
+  mix.commit(sender, packet);
+  HDRSHOT_CHECK(sender.through == 1 && !sender.sent && !begin());
+  mix.update(sender, 3, {1, 3}, 1ms);
+  mix.commit(sender, packet);
+  HDRSHOT_CHECK(!sender.sent && !begin());
+  batch.source_generation[1] = 3;
+  batch.first_frame = 48;
+  batch.capture_floor = 1s + 517999ns;
+  HDRSHOT_CHECK(begin());
+  Mix::convert(batch, packet);
+  const auto in_flight = mix.freeze(sender);
+  ++sender.generation;
+  mix.commit(sender, packet);
+  HDRSHOT_CHECK(!mix.begin(sender, in_flight, batch, recording_media::cast_capture_floor_us(timeline, batch), packet));
+  HDRSHOT_CHECK(!sender.sent && begin());
+  Mix::convert(batch, packet);
+  mix.commit(sender, packet);
+  HDRSHOT_CHECK(sender.sent == 1);
+  batch.capture_floor.reset();
+  HDRSHOT_CHECK(!begin());
+  mix.commit(sender, packet);
+  HDRSHOT_CHECK(sender.sent == 1);  // Failed admission cannot reuse the previous conversion.
+  batch.capture_floor = 1s + 1ms;
+  mix.revoke(sender);
+  mix.update(sender, 0, {}, 2ms);
+  HDRSHOT_CHECK(!sender.mask && sender.revision == 3 && !begin());
+  sender.sealed = false;
+  mix.revoke(sender);
+  HDRSHOT_CHECK(sender.closed);
+}
+
+void earlier_native_stop() {
+  using namespace recording_media;
+  using windows_recording::limited_cutoff;
+  const auto gate = std::make_shared<RecordingScopeGate>(7);
+  Timeline timeline;
+  HDRSHOT_CHECK(timeline.start(1s));
+  Audio audio(1, 48000, {48000, 48});
+  HDRSHOT_CHECK(audio.activate(1, Source::system, 1, 1s));
+  HDRSHOT_CHECK(audio.activate(1, Source::microphone, 1, 2500ms));
+  gate->close(RecordingClock::time_point{3s});
+  timeline.stop(3s);
+  const auto verified = limited_cutoff(3s, gate);
+  HDRSHOT_CHECK(verified == 3s && audio.used_through(timeline, verified).microphone);
+  // Native closure precedes the GUI stop command. The candidate must be
+  // invalidated without waiting for its version to change.
+  gate->interrupt(RecordingClock::time_point{2s});
+  const auto current = limited_cutoff(verified, gate);
+  HDRSHOT_CHECK(current == 2s && current < verified);
+  timeline.stop(current);
+  const auto used = audio.used_through(timeline, current);
+  HDRSHOT_CHECK(used.system && !used.microphone);
+  gate->close(RecordingClock::time_point{2500ms});
+  HDRSHOT_CHECK(limited_cutoff(3s, gate) == 2s);
+  HDRSHOT_CHECK(limited_cutoff(1500ms, gate) == 1500ms);
+}
+
+void no_callback_close() {
+  WindowsFileStorePort files;
+  WindowsRecordingPort port(files, nullptr, {}, [](recording_media::Source) -> IAudioCaptureClient* {
+    return nullptr;
+  });
+  auto gate = std::make_shared<RecordingScopeGate>(1);
+  RecordingSourceCommand command{1, RecordingAudioSource::microphone, 1, {}, true,
+                                 RecordingClock::now(), {}, gate};
+  HDRSHOT_CHECK(!port.set_audio_source(command, {}));
+  HDRSHOT_CHECK(port.set_audio_source(command, [](auto) {}));
+  command.enabled = false;
+  ++command.generation;
+  HDRSHOT_CHECK(port.set_audio_source(command, {}));
+  HDRSHOT_CHECK(!port.set_audio_source(command, {}));
+  QEventLoop loop;
+  bool released = false;
+  HDRSHOT_CHECK(port.close_audio_scope(1, [&] { released = true; loop.quit(); }));
+  QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+  if (!released) loop.exec();
+  HDRSHOT_CHECK(released);
+}
+
 void early_exit(bool timeout) {
   QTemporaryDir folder;
   HDRSHOT_CHECK(folder.isValid());
@@ -302,6 +524,11 @@ void candidate_lifetime() {
   write_marker(second, "shorter");
   candidate.verified(second, 2s, 95999);
   HDRSHOT_CHECK(!candidate.reuse_or_discard(2s - 1ns, 95999) && !QFile::exists(second));
+  const auto old_layout = file.prepare_trimmed_path();
+  write_marker(old_layout, "system + mic");
+  candidate.verified(old_layout, 2s, 96000, {true, true});
+  HDRSHOT_CHECK(candidate.reuse_or_discard(2s, 96000, {true, true}));
+  HDRSHOT_CHECK(!candidate.reuse_or_discard(2s, 96000, {true, false}) && !QFile::exists(old_layout));
   HDRSHOT_CHECK(read_marker(source.value()) == "source");
   HDRSHOT_CHECK(read_marker(unrelated) == "other attempt");
 }
@@ -439,18 +666,24 @@ void live(const QStringList& args) {
     port.stop_or_cancel({id, RecordingStopReason::user, now, 1});
     port.stop_or_cancel({id, RecordingStopReason::interrupted, *cutoff, 2});
   };
-  port.resolve({{1}, selection, format, audio}, [&](OperationId query, auto resolved) {
+  auto gate = std::make_shared<RecordingScopeGate>(1);
+  bool accepted_audio = true;
+  port.resolve({{1}, selection, format, {}}, [&](OperationId query, auto resolved) {
     if (!resolved) {
       report(resolved.error());
       loop.quit();
       return;
     }
-    port.start({id, resolved.value(), folder.toStdString(), RecordingClock::now() + 6s, query},
+    RecordingRequest request{id, resolved.value(), folder.toStdString(), RecordingClock::now() + 6s, query};
+    request.scope_gate = gate;
+    request.audio_scope = gate->scope;
+    port.start(std::move(request),
         [&](SessionId attempt, RecordingEvent event) {
           wrong_attempt |= attempt != id;
           if (auto first = std::get_if<RecordingFirstFrame>(&event)) {
             const auto& spec = first->resolved;
-            matching_spec = spec.format == format && spec.audio == audio && spec.selection == selection;
+            matching_spec = spec.format == format && spec.audio == RecordingAudioSelection{} &&
+                            spec.selection == selection;
             t0 = first->timeline_at;
             if (zero) {
               // Deliver a delayed stop at the exact first hardware admission boundary.
@@ -458,6 +691,15 @@ void live(const QStringList& args) {
               return;
             }
             port.stop_or_cancel({id, RecordingStopReason::startup_timeout, RecordingClock::now()});
+            // This manual smoke test opens only the explicitly requested
+            // inputs, after the user-approved live video actually started.
+            for (auto source : {RecordingAudioSource::system, RecordingAudioSource::microphone}) {
+              if (audio.includes(source)) {
+                accepted_audio &= port.set_audio_source(
+                    {gate->scope, source, 1, id, true, RecordingClock::now(), display, gate},
+                    [&](auto update) { accepted_audio &= update.phase != RecordingSourcePhase::failed; });
+              }
+            }
             QTimer::singleShot(800, &loop, [&] { port.set_paused({id, 1, true, RecordingClock::now()}); });
           } else if (auto applied = std::get_if<RecordingPauseApplied>(&event)) {
             if (applied->paused) {
@@ -500,7 +742,7 @@ void live(const QStringList& args) {
   }
   HDRSHOT_CHECK(t0 && pause && resume && cutoff && resumed && installed && drained);
   HDRSHOT_CHECK(receipt && !receipt->interruption);
-  HDRSHOT_CHECK(receipt->resolved.format == format && receipt->resolved.audio == audio);
+  HDRSHOT_CHECK(accepted_audio && receipt->resolved.format == format && receipt->used_audio == audio);
   HDRSHOT_CHECK(receipt->duration == pause->at - *t0 + (*cutoff - *resume));
   HDRSHOT_CHECK(QFile::exists(QString::fromStdString(receipt->exact_path)));
 }
@@ -513,6 +755,12 @@ int main(int argc, char** argv) {
   if (args.size() >= 3 && args[1] == "--live")
     return test::run({{"native recording, pause and earlier stop", [&] { live(args); }}});
   return test::run({
+      {"independent casting and movie probes can cancel separately", dual_queries},
+      {"pause cannot shorten already committed silent spans", pause_after_silence},
+      {"approval uses active time and preserves the original PCM floor", approval_after_pause},
+      {"source and video revocation fence live PCM", live_audio_gate},
+      {"earlier native cutoff invalidates pending tracks before GUI stop", earlier_native_stop},
+      {"accepted source can close without a status callback", no_callback_close},
       {"per-source fault and recovery preserve the other track", [] {
          for (auto source : {recording_media::Source::system, recording_media::Source::microphone})
            for (auto duration : {10ms, 200ms}) recovery::missing_source(source, duration);

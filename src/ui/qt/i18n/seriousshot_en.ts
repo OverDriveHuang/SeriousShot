@@ -3,6 +3,378 @@
 <TS version="2.1" language="en" sourcelanguage="zh_CN">
     <context>
         <name></name>
+        <message id="settings.tab.cast">
+            <source>Cast</source>
+            <translation>Cast</translation>
+        </message>
+        <message id="cast.join.title">
+            <source>Join a share</source>
+            <translation>Join a share</translation>
+        </message>
+        <message id="cast.join.invitation">
+            <source>Invitation</source>
+            <translation>Invitation</translation>
+        </message>
+        <message id="cast.join.placeholder">
+            <source>Paste an invitation or session key</source>
+            <translation>Paste an invitation or session key</translation>
+        </message>
+        <message id="cast.join.paste">
+            <source>Paste</source>
+            <translation>Paste</translation>
+        </message>
+        <message id="cast.join.name">
+            <source>My name</source>
+            <translation>My name</translation>
+        </message>
+        <message id="cast.join.name_prompt">
+            <source>Enter your name</source>
+            <translation>Enter your name</translation>
+        </message>
+        <message id="cast.join.name_help">
+            <source>Required. Defaults to your computer name.</source>
+            <translation>Required. Defaults to your computer name.</translation>
+        </message>
+        <message id="cast.join.rejoin">
+            <source>Rejoin</source>
+            <translation>Rejoin</translation>
+        </message>
+        <message id="cast.join.rejoin_help">
+            <source>Restore the last invitation and connect now</source>
+            <translation>Restore the last invitation and connect now</translation>
+        </message>
+        <message id="cast.join.host">
+            <source>Host IP  %1</source>
+            <translation>Host IP  %1</translation>
+        </message>
+        <message id="cast.join.invalid">
+            <source>Paste the full invitation. Check the IP and key length.</source>
+            <translation>Paste the full invitation. Check the IP and key length.</translation>
+        </message>
+        <message id="cast.join.description">
+            <source>An invitation includes the host IP and session key.</source>
+            <translation>An invitation includes the host IP and session key.</translation>
+        </message>
+        <message id="cast.join.kept">
+            <source>    Clipboard empty. Current invitation kept.</source>
+            <translation>    Clipboard empty. Current invitation kept.</translation>
+        </message>
+        <message id="cast.join.empty">
+            <source>Clipboard is empty. Copy an invitation first.</source>
+            <translation>Clipboard is empty. Copy an invitation first.</translation>
+        </message>
+        <message id="cast.join.required">
+            <source>Enter a name to connect.</source>
+            <translation>Enter a name to connect.</translation>
+        </message>
+        <message id="cast.join.privacy">
+            <source>The host will see this name and your IP address.</source>
+            <translation>The host will see this name and your IP address.</translation>
+        </message>
+        <message id="cast.join.connect">
+            <source>Connect</source>
+            <translation>Connect</translation>
+        </message>
+        <message id="cast.join.last">
+            <source>Last share</source>
+            <translation>Last share</translation>
+        </message>
+        <message id="cast.join.trying">
+            <source>Trying</source>
+            <translation>Trying</translation>
+        </message>
+        <message id="cast.join.contact">
+            <source>Contacting the host…</source>
+            <translation>Contacting the host…</translation>
+        </message>
+        <message id="cast.join.cancel">
+            <source>Cancel</source>
+            <translation>Cancel</translation>
+        </message>
+        <message id="cast.join.waiting">
+            <source>Waiting</source>
+            <translation>Waiting</translation>
+        </message>
+        <message id="cast.join.sent">
+            <source>Request sent. Closing Settings cancels it.</source>
+            <translation>Request sent. Closing Settings cancels it.</translation>
+        </message>
+        <message id="cast.join.withdraw">
+            <source>Cancel request</source>
+            <translation>Cancel request</translation>
+        </message>
+        <message id="cast.join.viewing">
+            <source>Viewing</source>
+            <translation>Viewing</translation>
+        </message>
+        <message id="cast.join.active">
+            <source>Closing Settings won’t stop playback.</source>
+            <translation>Closing Settings won’t stop playback.</translation>
+        </message>
+        <message id="cast.join.show">
+            <source>Show viewer</source>
+            <translation>Show viewer</translation>
+        </message>
+        <message id="cast.join.left">
+            <source>Left</source>
+            <translation>Left</translation>
+        </message>
+        <message id="cast.join.last_ip">
+            <source>Last host IP  %1</source>
+            <translation>Last host IP  %1</translation>
+        </message>
+        <message id="cast.join.failed">
+            <source>Failed</source>
+            <translation>Failed</translation>
+        </message>
+        <message id="cast.join.network">
+            <source>Check that the devices can reach each other and the host is still sharing.</source>
+            <translation>Check that the devices can reach each other and the host is still sharing.</translation>
+        </message>
+        <message id="cast.join.retry">
+            <source>Retry</source>
+            <translation>Retry</translation>
+        </message>
+        <message id="cast.join.key">
+            <source>Key</source>
+            <translation>Key</translation>
+        </message>
+        <message id="cast.join.mismatch">
+            <source>The key doesn’t match this share. Ask the host to send the current invitation.</source>
+            <translation>The key doesn’t match this share. Ask the host to send the current invitation.</translation>
+        </message>
+        <message id="cast.join.ended">
+            <source>Ended</source>
+            <translation>Ended</translation>
+        </message>
+        <message id="cast.join.stopped">
+            <source>The host stopped sharing. Ask them to start a new share and send you an invitation.</source>
+            <translation>The host stopped sharing. Ask them to start a new share and send you an invitation.</translation>
+        </message>
+        <message id="cast.join.cancelled">
+            <source>Stopped</source>
+            <translation>Stopped</translation>
+        </message>
+        <message id="cast.join.again">
+            <source>Request cancelled. You can ask again.</source>
+            <translation>Request cancelled. You can ask again.</translation>
+        </message>
+        <message id="cast.join.declined">
+            <source>Declined</source>
+            <translation>Declined</translation>
+        </message>
+        <message id="cast.join.decline_help">
+            <source>The host declined your request. Contact the host first.</source>
+            <translation>The host declined your request. Contact the host first.</translation>
+        </message>
+        <message id="cast.join.removed">
+            <source>Removed</source>
+            <translation>Removed</translation>
+        </message>
+        <message id="cast.join.remove_help">
+            <source>The host removed you. Contact them before requesting access again.</source>
+            <translation>The host removed you. Contact them before requesting access again.</translation>
+        </message>
+        <message id="cast.join.expired">
+            <source>No reply</source>
+            <translation>No reply</translation>
+        </message>
+        <message id="cast.join.timeout">
+            <source>Your request expired. Check with the host before trying again.</source>
+            <translation>Your request expired. Check with the host before trying again.</translation>
+        </message>
+        <message id="cast.join.ask">
+            <source>Request again</source>
+            <translation>Request again</translation>
+        </message>
+        <message id="cast.join.offline">
+            <source>Offline</source>
+            <translation>Offline</translation>
+        </message>
+        <message id="cast.join.lost">
+            <source>Lost connection to %1. Check your network.</source>
+            <translation>Lost connection to %1. Check your network.</translation>
+        </message>
+        <message id="cast.join.unsupported">
+            <source>Playback</source>
+            <translation>Playback</translation>
+        </message>
+        <message id="cast.join.decoder">
+            <source>This device cannot play this video format. Ask the host to change the settings.</source>
+            <translation>This device cannot play this video format. Ask the host to change the settings.</translation>
+        </message>
+        <message id="cast.join.incompatible">
+            <source>Incompatible</source>
+            <translation>Incompatible</translation>
+        </message>
+        <message id="cast.join.protocol">
+            <source>Both devices need compatible sharing components. Check the SeriousShot version and installation on both devices.</source>
+            <translation>Both devices need compatible sharing components. Check the SeriousShot version and installation on both devices.</translation>
+        </message>
+        <message id="cast.join.identity">
+            <source>Identity</source>
+            <translation>Identity</translation>
+        </message>
+        <message id="cast.join.unverified">
+            <source>Could not verify the host. Confirm the invitation with the host.</source>
+            <translation>Could not verify the host. Confirm the invitation with the host.</translation>
+        </message>
+        <message id="cast.join.deferred">
+            <source>The host needs more bandwidth. Your request is still pending.</source>
+            <translation>The host needs more bandwidth. Your request is still pending.</translation>
+        </message>
+        <message id="cast.join.approved">
+            <source>Approved</source>
+            <translation>Approved</translation>
+        </message>
+        <message id="cast.join.first_frame">
+            <source>Waiting for the first frame. Closing Settings will disconnect you.</source>
+            <translation>Waiting for the first frame. Closing Settings will disconnect you.</translation>
+        </message>
+        <message id="cast.join.left_early">
+            <source>You can request access again.</source>
+            <translation>You can request access again.</translation>
+        </message>
+        <message id="cast.join.paused">
+            <source>Paused</source>
+            <translation>Paused</translation>
+        </message>
+        <message id="cast.join.suspended_early">
+            <source>Low bandwidth. Waiting to resume. Closing Settings will disconnect you.</source>
+            <translation>Low bandwidth. Waiting to resume. Closing Settings will disconnect you.</translation>
+        </message>
+        <message id="cast.join.suspended">
+            <source>Low bandwidth. Audio and video will resume when bandwidth recovers.</source>
+            <translation>Low bandwidth. Audio and video will resume when bandwidth recovers.</translation>
+        </message>
+        <message id="cast.join.pause_cause_early">
+            <source>%1. Waiting to resume. Closing Settings will disconnect you.</source>
+            <translation>%1. Waiting to resume. Closing Settings will disconnect you.</translation>
+        </message>
+        <message id="cast.join.pause_cause">
+            <source>%1. Audio and video will resume automatically.</source>
+            <translation>%1. Audio and video will resume automatically.</translation>
+        </message>
+        <message id="settings.cast.title">
+            <source>Sharing</source>
+            <translation>Sharing</translation>
+        </message>
+        <message id="settings.cast.preference">
+            <source>Priority</source>
+            <translation>Priority</translation>
+        </message>
+        <message id="settings.cast.smooth">
+            <source>Prioritize motion (default)</source>
+            <translation>Prioritize motion (default)</translation>
+        </message>
+        <message id="settings.cast.quality">
+            <source>Prioritize quality</source>
+            <translation>Prioritize quality</translation>
+        </message>
+        <message id="settings.cast.smooth_help">
+            <source>Keep motion smooth when bandwidth drops. Best for demos and video.</source>
+            <translation>Keep motion smooth when bandwidth drops. Best for demos and video.</translation>
+        </message>
+        <message id="settings.cast.quality_help">
+            <source>Send fewer frames when bandwidth drops to keep text and details clear.</source>
+            <translation>Send fewer frames when bandwidth drops to keep text and details clear.</translation>
+        </message>
+        <message id="settings.cast.fps">
+            <source>Frame rate</source>
+            <translation>Frame rate</translation>
+        </message>
+        <message id="settings.cast.fps_30">
+            <source>Up to 30 fps (default)</source>
+            <translation>Up to 30 fps (default)</translation>
+        </message>
+        <message id="settings.cast.fps_60">
+            <source>Up to 60 fps</source>
+            <translation>Up to 60 fps</translation>
+        </message>
+        <message id="settings.hdr_reference_white">
+            <source>PQ HDR reference white</source>
+            <translation>PQ HDR reference white</translation>
+        </message>
+        <message id="settings.hdr_reference_white.default">
+            <source>203 nit (default)</source>
+            <translation>203 nit (default)</translation>
+        </message>
+        <message id="settings.cast.bitrate">
+            <source>Video bitrate</source>
+            <translation>Video bitrate</translation>
+        </message>
+        <message id="settings.cast.automatic">
+            <source>Automatic  ·  1080p  %1 Mbps  ·  4K  %2 Mbps</source>
+            <translation>Automatic  ·  1080p  %1 Mbps  ·  4K  %2 Mbps</translation>
+        </message>
+        <message id="settings.cast.bitrate_help">
+            <source>Estimates per viewer for motion on a fast connection. Actual rates vary with available bandwidth.</source>
+            <translation>Estimates per viewer for motion on a fast connection. Actual rates vary with available bandwidth.</translation>
+        </message>
+        <message id="settings.cast.save_failed">
+            <source>Could not save sharing settings (%1).</source>
+            <translation>Could not save sharing settings (%1).</translation>
+        </message>
+        <message id="settings.cast.unverified">
+            <source>Could not save or verify sharing settings (%1). Showing the last known values.</source>
+            <translation>Could not save or verify sharing settings (%1). Showing the last known values.</translation>
+        </message>
+        <message id="settings.cast.saved">
+            <source>Sharing settings saved.</source>
+            <translation>Sharing settings saved.</translation>
+        </message>
+        <message id="cast.viewer.title">
+            <source>Viewing — SeriousShot</source>
+            <translation>Viewing — SeriousShot</translation>
+        </message>
+        <message id="cast.viewer.live">
+            <source>Live</source>
+            <translation>Live</translation>
+        </message>
+        <message id="cast.viewer.move">
+            <source>Drag to move viewer</source>
+            <translation>Drag to move viewer</translation>
+        </message>
+        <message id="cast.viewer.mute">
+            <source>Mute</source>
+            <translation>Mute</translation>
+        </message>
+        <message id="cast.viewer.mapping_on">
+            <source>Tone mapping on. Click to turn off.</source>
+            <translation>Tone mapping on. Click to turn off.</translation>
+        </message>
+        <message id="cast.viewer.collapse">
+            <source>Collapse viewer</source>
+            <translation>Collapse viewer</translation>
+        </message>
+        <message id="cast.viewer.full">
+            <source>Full screen</source>
+            <translation>Full screen</translation>
+        </message>
+        <message id="cast.viewer.leave">
+            <source>Leave</source>
+            <translation>Leave</translation>
+        </message>
+        <message id="cast.viewer.unmute">
+            <source>Unmute</source>
+            <translation>Unmute</translation>
+        </message>
+        <message id="cast.viewer.mapping_off">
+            <source>Tone mapping off. Highlights may clip. Click to turn on.</source>
+            <translation>Tone mapping off. Highlights may clip. Click to turn on.</translation>
+        </message>
+        <message id="cast.viewer.exit_full">
+            <source>Exit full screen</source>
+            <translation>Exit full screen</translation>
+        </message>
+        <message id="cast.viewer.expand">
+            <source>Expand viewer</source>
+            <translation>Expand viewer</translation>
+        </message>
+        <message id="cast.viewer.short_map">
+            <source>SDR</source>
+            <translation>SDR</translation>
+        </message>
         <message id="capture.export.jpeg_limit">
             <source>Image %1 × %2 exceeds the JPEG limit of %3 px per side. Reduce the selection or use PNG.</source>
             <translation>Image %1 × %2 exceeds the JPEG limit of %3 px per side. Reduce the selection or use PNG.</translation>
@@ -1002,6 +1374,10 @@
             <source>General</source>
             <translation>General</translation>
         </message>
+        <message id="settings.section.capture_output">
+            <source>Capture and output</source>
+            <translation>Capture and output</translation>
+        </message>
         <message id="settings.login.label">
             <source>Launch at login</source>
             <translation>Launch at login</translation>
@@ -1066,13 +1442,9 @@
             <source>Format</source>
             <translation>Format</translation>
         </message>
-        <message id="settings.diffuse_white.hint">
-            <source>Applies to HDR Display P3 PQ output only.</source>
-            <translation>Applies to HDR Display P3 PQ output only.</translation>
-        </message>
-        <message id="settings.diffuse_white.label">
-            <source>PQ Diffuse White</source>
-            <translation>PQ Diffuse White</translation>
+        <message id="settings.hdr_reference_white.hint">
+            <source>Applies to HDR PNGs, HDR recordings and HDR screen sharing.</source>
+            <translation>Applies to HDR PNGs, HDR recordings and HDR screen sharing.</translation>
         </message>
         <message id="settings.png_precision.highest">
             <source>Very high (16-bit PQ)</source>
@@ -1127,8 +1499,8 @@
             <translation>Win 10 brightness fix</translation>
         </message>
         <message id="settings.windows_compatibility.gain_hint">
-            <source>scRGB RGB gain for Windows capture (0–3). Default: 0.5.</source>
-            <translation>scRGB RGB gain for Windows capture (0–3). Default: 0.5.</translation>
+            <source>scRGB gain (0–3, default 0.5) applies only when checked. It affects screenshots, new recordings and new screen shares you start on this PC.</source>
+            <translation>scRGB gain (0–3, default 0.5) applies only when checked. It affects screenshots, new recordings and new screen shares you start on this PC.</translation>
         </message>
         <message id="settings.windows_compatibility.bypass">
             <source>Skip SDRWhiteLevel normalization for HDR capture.</source>
@@ -1400,13 +1772,13 @@ Current app: %1</translation>
             <source>Output format updated.</source>
             <translation>Output format updated.</translation>
         </message>
-        <message id="settings.diffuse_white.save_failed">
-            <source>Could not update PQ Diffuse White.</source>
-            <translation>Could not update PQ Diffuse White.</translation>
+        <message id="settings.hdr_reference_white.save_failed">
+            <source>Could not update HDR reference white.</source>
+            <translation>Could not update HDR reference white.</translation>
         </message>
-        <message id="settings.diffuse_white.saved">
-            <source>PQ Diffuse White updated.</source>
-            <translation>PQ Diffuse White updated.</translation>
+        <message id="settings.hdr_reference_white.saved">
+            <source>HDR reference white updated.</source>
+            <translation>HDR reference white updated.</translation>
         </message>
         <message id="settings.windows_compatibility.gain_invalid">
             <source>Win 10 brightness fix: scRGB gain must be a finite number from 0 to 3.</source>
@@ -1866,13 +2238,65 @@ Details: %1</translation>
             <source>Microphone</source>
             <translation>Microphone</translation>
         </message>
-        <message id="recording.audio.both">
-            <source>%1 + %2</source>
-            <translation>%1 + %2</translation>
+        <message id="recording.audio.cancel">
+            <source>%1. Click to cancel.</source>
+            <translation>%1. Click to cancel.</translation>
         </message>
-        <message id="recording.audio.none">
-            <source>No Audio</source>
-            <translation>No Audio</translation>
+        <message id="recording.audio.denied">
+            <source>Access denied</source>
+            <translation>Access denied</translation>
+        </message>
+        <message id="recording.audio.disconnected">
+            <source>Device lost</source>
+            <translation>Device lost</translation>
+        </message>
+        <message id="recording.audio.interrupted">
+            <source>Interrupted</source>
+            <translation>Interrupted</translation>
+        </message>
+        <message id="recording.audio.not_supported">
+            <source>Unsupported</source>
+            <translation>Unsupported</translation>
+        </message>
+        <message id="recording.audio.off">
+            <source>Off. Click to turn on.</source>
+            <translation>Off. Click to turn on.</translation>
+        </message>
+        <message id="recording.audio.on">
+            <source>On. %1. Click to turn off.</source>
+            <translation>On. %1. Click to turn off.</translation>
+        </message>
+        <message id="recording.audio.opening">
+            <source>Opening…</source>
+            <translation>Opening…</translation>
+        </message>
+        <message id="recording.audio.paused">
+            <source>Recording paused. Click to turn off.</source>
+            <translation>Recording paused. Click to turn off.</translation>
+        </message>
+        <message id="recording.audio.retained">
+            <source>Selected for the next start. Input is off. Click to deselect.</source>
+            <translation>Selected for the next start. Input is off. Click to deselect.</translation>
+        </message>
+        <message id="recording.audio.retry">
+            <source>%1. Click to retry.</source>
+            <translation>%1. Click to retry.</translation>
+        </message>
+        <message id="recording.audio.selected">
+            <source>Selected</source>
+            <translation>Selected</translation>
+        </message>
+        <message id="recording.audio.unavailable">
+            <source>Unavailable</source>
+            <translation>Unavailable</translation>
+        </message>
+        <message id="recording.audio.waiting">
+            <source>Awaiting access</source>
+            <translation>Awaiting access</translation>
+        </message>
+        <message id="recording.video_summary">
+            <source>  ·  Recording  %1  ·  %2  ·  %3 fps</source>
+            <translation>  ·  Recording  %1  ·  %2  ·  %3 fps</translation>
         </message>
         <message id="recording.audio.label">
             <source>Audio</source>
@@ -1901,26 +2325,6 @@ Details: %1</translation>
         <message id="recording.audio.input_failed">
             <source>Audio could not be recorded. Check your audio sources and try again.</source>
             <translation>Audio could not be recorded. Check your audio sources and try again.</translation>
-        </message>
-        <message id="recording.audio.allow_microphone">
-            <source>Allow microphone access</source>
-            <translation>Allow microphone access</translation>
-        </message>
-        <message id="recording.audio.check_microphone">
-            <source>Check microphone access again</source>
-            <translation>Check microphone access again</translation>
-        </message>
-        <message id="recording.audio.waiting_permission">
-            <source>Waiting for microphone permission…</source>
-            <translation>Waiting for microphone permission…</translation>
-        </message>
-        <message id="recording.audio.meter_permission">
-            <source>Permission needed</source>
-            <translation>Permission needed</translation>
-        </message>
-        <message id="recording.audio.meter_unavailable">
-            <source>Source unavailable</source>
-            <translation>Source unavailable</translation>
         </message>
         <message id="recording.audio.meter_level">
             <source>Audio level %1 of 5</source>
@@ -1994,6 +2398,10 @@ Details: %1</translation>
             <source>Could not protect the recording controls. Try recording again.</source>
             <translation>Could not protect the recording controls. Try recording again.</translation>
         </message>
+        <message id="recording.toolbar.move">
+            <source>Drag to move the toolbar</source>
+            <translation>Drag to move the toolbar</translation>
+        </message>
         <message id="recording.stop_save">
             <source>Stop and save</source>
             <translation>Stop and save</translation>
@@ -2035,6 +2443,174 @@ Details: %1</translation>
         <message id="settings.recording.file_type_value">
             <source>MP4 (H.265 hardware encoding)</source>
             <translation>MP4 (H.265 hardware encoding)</translation>
+        </message>
+        <message id="cast.host.start">
+            <source>Start sharing</source>
+            <translation>Start sharing</translation>
+        </message>
+        <message id="cast.host.stop">
+            <source>Stop sharing</source>
+            <translation>Stop sharing</translation>
+        </message>
+        <message id="cast.host.invite">
+            <source>Invite</source>
+            <translation>Invite</translation>
+        </message>
+        <message id="cast.host.viewer">
+            <source>%1 viewer</source>
+            <translation>%1 viewer</translation>
+        </message>
+        <message id="cast.host.viewers">
+            <source>%1 viewers</source>
+            <translation>%1 viewers</translation>
+        </message>
+        <message id="cast.host.request">
+            <source>%1 request</source>
+            <translation>%1 request</translation>
+        </message>
+        <message id="cast.host.requests">
+            <source>%1 requests</source>
+            <translation>%1 requests</translation>
+        </message>
+        <message id="cast.host.preparing">
+            <source>Preparing…</source>
+            <translation>Preparing…</translation>
+        </message>
+        <message id="cast.host.time">
+            <source>Shared %1</source>
+            <translation>Shared %1</translation>
+        </message>
+        <message id="cast.host.idle">
+            <source>Ends in %1</source>
+            <translation>Ends in %1</translation>
+        </message>
+        <message id="cast.host.title">
+            <source>Invite viewers</source>
+            <translation>Invite viewers</translation>
+        </message>
+        <message id="cast.host.ip">
+            <source>Host IP</source>
+            <translation>Host IP</translation>
+        </message>
+        <message id="cast.host.key">
+            <source>Session key</source>
+            <translation>Session key</translation>
+        </message>
+        <message id="cast.host.copy_hint">
+            <source>Copies both IP and key</source>
+            <translation>Copies both IP and key</translation>
+        </message>
+        <message id="cast.host.copy">
+            <source>Copy invitation</source>
+            <translation>Copy invitation</translation>
+        </message>
+        <message id="cast.host.copied">
+            <source>Copied</source>
+            <translation>Copied</translation>
+        </message>
+        <message id="cast.host.copy_failed">
+            <source>Copy failed. Try again.</source>
+            <translation>Copy failed. Try again.</translation>
+        </message>
+        <message id="cast.host.empty">
+            <source>No viewers yet</source>
+            <translation>No viewers yet</translation>
+        </message>
+        <message id="cast.host.watching">
+            <source>Watching</source>
+            <translation>Watching</translation>
+        </message>
+        <message id="cast.host.pending">
+            <source>Join requests</source>
+            <translation>Join requests</translation>
+        </message>
+        <message id="cast.host.remove">
+            <source>Remove</source>
+            <translation>Remove</translation>
+        </message>
+        <message id="cast.host.deny">
+            <source>Deny</source>
+            <translation>Deny</translation>
+        </message>
+        <message id="cast.host.allow">
+            <source>Allow</source>
+            <translation>Allow</translation>
+        </message>
+        <message id="cast.host.audio_retry">
+            <source>Viewers can’t hear you. Turn audio off and back on to retry.</source>
+            <translation>Viewers can’t hear you. Turn audio off and back on to retry.</translation>
+        </message>
+        <message id="cast.host.audio_unavailable">
+            <source>Audio not sent</source>
+            <translation>Audio not sent</translation>
+        </message>
+        <message id="cast.host.confirming">
+            <source>Waiting for confirmation</source>
+            <translation>Waiting for confirmation</translation>
+        </message>
+        <message id="cast.host.deferred">
+            <source>Waiting for bandwidth</source>
+            <translation>Waiting for bandwidth</translation>
+        </message>
+        <message id="cast.host.paused">
+            <source>Stream paused</source>
+            <translation>Stream paused</translation>
+        </message>
+        <message id="cast.host.paused_bandwidth">
+            <source>Low bandwidth</source>
+            <translation>Low bandwidth</translation>
+        </message>
+        <message id="cast.host.paused_decoder">
+            <source>Decoder busy</source>
+            <translation>Decoder busy</translation>
+        </message>
+        <message id="cast.host.paused_encoder">
+            <source>Encoder busy</source>
+            <translation>Encoder busy</translation>
+        </message>
+        <message id="cast.host.paused_reason">
+            <source>Paused · %1</source>
+            <translation>Paused · %1</translation>
+        </message>
+        <message id="cast.host.protection">
+            <source>Sharing stopped because the controls could not be hidden from viewers.</source>
+            <translation>Sharing stopped because the controls could not be hidden from viewers.</translation>
+        </message>
+        <message id="cast.host.unavailable">
+            <source>Sharing unavailable. %1</source>
+            <translation>Sharing unavailable. %1</translation>
+        </message>
+        <message id="cast.host.unsafe_audio">
+            <source>Sharing stopped because audio could not be turned off safely.</source>
+            <translation>Sharing stopped because audio could not be turned off safely.</translation>
+        </message>
+        <message id="cast.host.partly_paused">
+            <source>%1 paused</source>
+            <translation>%1 paused</translation>
+        </message>
+        <message id="cast.host.network_error">
+            <source>Could not share. Check local network access and try again.</source>
+            <translation>Could not share. Check local network access and try again.</translation>
+        </message>
+        <message id="cast.host.capture_error">
+            <source>Could not start sharing. Check screen recording permission and try again.</source>
+            <translation>Could not start sharing. Check screen recording permission and try again.</translation>
+        </message>
+        <message id="cast.host.incompatible">
+            <source>The sharing components are incompatible or unavailable. Check the SeriousShot installation on this device.</source>
+            <translation>The sharing components are incompatible or unavailable. Check the SeriousShot installation on this device.</translation>
+        </message>
+        <message id="cast.host.video_unsupported">
+            <source>Sharing ended because the encoded video exceeded the supported sharing format limits.</source>
+            <translation>Sharing ended because the encoded video exceeded the supported sharing format limits.</translation>
+        </message>
+        <message id="cast.host.network_lost">
+            <source>Sharing ended. Check the local network before starting again.</source>
+            <translation>Sharing ended. Check the local network before starting again.</translation>
+        </message>
+        <message id="cast.host.source_lost">
+            <source>Sharing ended. Check the display and screen recording permission.</source>
+            <translation>Sharing ended. Check the display and screen recording permission.</translation>
         </message>
 </context>
 </TS>

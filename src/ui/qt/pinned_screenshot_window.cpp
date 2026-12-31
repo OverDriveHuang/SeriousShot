@@ -109,6 +109,7 @@ PinnedScreenshotWindow::PinnedScreenshotWindow(analysis::Input input,
   toolbar_ = new QFrame(this);
   toolbar_->setObjectName("pinnedToolbar");
   toolbar_->setAttribute(Qt::WA_NativeWindow);
+  toolbar_->setMouseTracking(true);  // The native bar covers the window's top resize strip.
   auto *row = new QHBoxLayout(toolbar_);
   row->setContentsMargins(toolbar_style::horizontal_margin, toolbar_style::vertical_margin, toolbar_style::horizontal_margin, toolbar_style::vertical_margin);
   row->setSpacing(toolbar_style::spacing);
@@ -342,8 +343,7 @@ void PinnedScreenshotWindow::set_collapsed(bool collapsed) {
     // while the existing presentation controller cancels pending hidden draws.
     source_->hide();
     status_->hide();
-    const int bar_height = toolbar_->height() + 2 * std::max(0, toolbar_->y());
-    setFixedSize(width(), bar_height);
+    setFixedSize(width(), toolbar_->height());
   } else {
     setMinimumSize(expanded_minimum_size_);
     setMaximumSize(expanded_maximum_size_);
@@ -425,7 +425,7 @@ void PinnedScreenshotWindow::refresh_presentation() {
 void PinnedScreenshotWindow::resizeEvent(QResizeEvent *e) {
   QWidget::resizeEvent(e);
   if (!collapsed_) source_->setGeometry(rect());
-  toolbar_->setGeometry(0,4,width(), toolbar_style::button_size + 2*toolbar_style::vertical_margin);
+  toolbar_->setGeometry(0,0,width(), toolbar_style::button_size + 2*toolbar_style::vertical_margin);
   if (horizontal_.edge || vertical_.edge || trackpad_.momentum!=Trackpad::Momentum::none) {
     trackpad_.interrupt();
     stop_pan(true);
@@ -805,6 +805,11 @@ bool PinnedScreenshotWindow::eventFilter(QObject *object, QEvent *event) {
       widget->setCursor(corner ? (((edges&Qt::LeftEdge)&&(edges&Qt::TopEdge))||
           ((edges&Qt::RightEdge)&&(edges&Qt::BottomEdge)) ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor) :
           (edges&(Qt::LeftEdge|Qt::RightEdge) ? Qt::SizeHorCursor : Qt::SizeVerCursor));
+      // Propagation to the parent would restore the bar's arrow cursor.
+      if (widget==toolbar_ && mouse->buttons()==Qt::NoButton) {
+        mouse->accept();
+        return true;
+      }
     }
   }
   return false;

@@ -1,5 +1,6 @@
 #include "platform/qt/qt_application_restart.hpp"
 #include "platform/ui_language.hpp"
+#include "platform/qt/qt_recording_lifecycle.hpp"
 #include "ui/qt/ui_language_runtime.hpp"
 #include "platform/macos/macos_login_startup_port.hpp"
 #include "platform/macos/macos_launch_origin.hpp"
@@ -30,6 +31,7 @@
 #include "platform/qt/qt_capture_recording_exclusion.hpp"
 #include "application/export_workflow.hpp"
 #include "application/multi_display_preview_presenter.hpp"
+#include "application/settings_workflow.hpp"
 #include "adapters/shared/libultrahdr_encoder.hpp"
 #include "domain/annotation/annotation_document.hpp"
 #include "domain/geometry/selection_model.hpp"
@@ -38,6 +40,7 @@
 #include "platform/macos/macos_global_hotkey_port.hpp"
 #include "platform/macos/macos_recording_port.hpp"
 #include "ui/qt/recording_overlay.hpp"
+#include "ui/qt/cast_join.hpp"
 #include "platform/macos/macos_metal_export_pixel_processor.hpp"
 #include "platform/macos/macos_qt_input_platform_adapter.hpp"
 #include "platform/macos/macos_preview_presenter_port.hpp"
@@ -165,6 +168,7 @@ class MacApplicationShell final {
     if (recording_app_observer_) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:recording_app_observer_];
     if (recording_display_observer_) [NSNotificationCenter.defaultCenter removeObserver:recording_display_observer_];
     updater_.reset();
+    recording_lifecycle_.reset();
     if (tray_menu_) tray_menu_->hide();
     tray_menu_panel_.reset();
     if (settings_window_) settings_window_->hide();
@@ -244,14 +248,10 @@ class MacApplicationShell final {
         [this](auto command, auto snapshot, auto completed, QWidget *source) {
           return request_export(command, std::move(snapshot), std::move(completed), source);
         }, [this] { return settings_; }, [this](std::string preferences) {
-          hdrshot::SettingsPatch patch;
-          patch.analyzer_preferences_json = std::move(preferences);
-          const auto saved = settings_store_->save(patch);
-          if (saved) {
-            const auto current = settings_store_->load();
-            if (current) settings_ = current.value();
-          }
-          else hdrshot::record_diagnostic_failure(diagnostics_.get(), "analysis.preferences", saved.error());
+          const auto saved = hdrshot::SettingsWorkflow::save_analyzer_preferences(
+              std::move(preferences), settings_, *settings_store_);
+          if (!saved) hdrshot::record_diagnostic_failure(
+              diagnostics_.get(), "analysis.preferences", saved.error());
         }, diagnostics_);
     pinned_ = std::make_unique<hdrshot::QtPinnedScreenshotController>(
         dispatch_context_, hdrshot::prepare_macos_pinned_screenshot,
@@ -293,7 +293,7 @@ class MacApplicationShell final {
     auto update_identity = hdrshot::update::runtime_identity(update_native->install_identity());
     updater_ = std::make_unique<hdrshot::update::Runtime>(
         std::move(update_identity), std::move(update_native), [this] { return restart_busy(); },
-        [this] { return shutdown(); }, nullptr, hdrshot::update::make_macos_sparkle_driver());
+        [this] { return shutdown(true); }, nullptr, hdrshot::update::make_macos_sparkle_driver());
     updater_->set_interactive_presentation_enabled(false);
     updater_->start();
     return true;
@@ -304,26 +304,28 @@ class MacApplicationShell final {
     if (origin == hdrshot::MacLaunchOrigin::manual) show_settings();
   }
 
-  bool shutdown() {
+  bool shutdown(bool require_idle = false) {
     if (shutting_down_ || close_confirmation_active_ || (updater_ && updater_->quit_blocked()))
       return false;
     close_confirmation_active_ = true;
-    const bool can_close = !analyzer_ || analyzer_->close_windows();
+    const auto confirm = [this] { return !analyzer_ || analyzer_->close_windows(); };
+    const bool can_close = recording_lifecycle_
+        ? recording_lifecycle_->confirm_exit(require_idle, confirm) : confirm();
     close_confirmation_active_ = false;
     if (!can_close) return false;
     const auto confirmed_at = hdrshot::RecordingClock::now();
     shutting_down_ = true;
-    // Dismiss the popup while Qt can still handle the native panel losing key.
-    if (tray_menu_) tray_menu_->hide();
-    recording_activation_.cancel_pending_mouse_stop_focus();
-    if (recording_) {
-      recording_->quit(confirmed_at, [this] {
+    if (recording_lifecycle_) {
+      recording_lifecycle_->quit(settings_window_ ? &settings_window_->cast_join() : nullptr, confirmed_at, [this] {
         recording_shutdown_ready_ = true;
         complete_shutdown();
       });
     } else {
       recording_shutdown_ready_ = true;
     }
+    // Dismiss the popup while Qt can still handle the native panel losing key.
+    if (tray_menu_) tray_menu_->hide();
+    recording_activation_.cancel_pending_mouse_stop_focus();
     if (hotkey_registered_ && !capture_hotkey_pause_.paused()) {
       const auto unregistered = hotkey_->unregister_hotkey();
       if (!unregistered) {
@@ -361,7 +363,8 @@ class MacApplicationShell final {
           if (tray_) tray_->showMessage(QStringLiteral("SeriousShot"),
               hdrshot::recording_failure_message(failure), QSystemTrayIcon::Warning);
         }, &recording_activation_, hdrshot::RecordingHotkeyClockSample::now, &recording_windows_);
-    recording_->set_diagnostics(diagnostics_.get());
+    recording_lifecycle_ = std::make_unique<hdrshot::QtRecordingLifecycle>(*recording_);
+    recording_->set_diagnostics(diagnostics_);
     recording_->set_range_confirmed_handler([this](hdrshot::RecordingRange range) {
       hdrshot::SettingsPatch patch;
       patch.recording_range = range;
@@ -396,10 +399,9 @@ class MacApplicationShell final {
       tray_->showMessage(QStringLiteral("SeriousShot"), hdrshot::recording_shortcut_failure_message(),
           QSystemTrayIcon::Warning);
     app_.installEventFilter(&quit_filter_);
+    const auto seal_recording = recording_lifecycle_->interruption_handler();
     void (^interrupt)(NSNotification*) = ^(NSNotification*) {
-      const auto at = hdrshot::RecordingClock::now();
-      QTimer::singleShot(0, &dispatch_context_,
-          [this, at] { recording_->interrupt(at, hdrshot::RecordingStopReason::interrupted); });
+      seal_recording(hdrshot::RecordingClock::now());
     };
     recording_lock_observer_ = [NSDistributedNotificationCenter.defaultCenter
         addObserverForName:@"com.apple.screenIsLocked" object:nil queue:nil usingBlock:interrupt];
@@ -412,7 +414,7 @@ class MacApplicationShell final {
           if (recording_->recording()) recording_activation_.remember_other_application(active.processIdentifier);
         }];
     recording_display_observer_ = [NSNotificationCenter.defaultCenter
-        addObserverForName:NSApplicationDidChangeScreenParametersNotification object:NSApp queue:nil
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification object:NSApp queue:NSOperationQueue.mainQueue
         usingBlock:^(NSNotification*) {
           const auto at = hdrshot::RecordingClock::now();
           if (recording_->busy()) recording_->update_displays(recording_screens(), at);
@@ -501,6 +503,7 @@ class MacApplicationShell final {
     // Include capture teardown, outstanding screenshot publication on the UI
     // thread, recording finalization and pending analyzer/pin preparations.
     return shutting_down_ || close_confirmation_active_ || restart_request_ ||
+        (recording_lifecycle_ && recording_lifecycle_->blocks_restart()) ||
         capture_recording_exclusion_.blocks_recording() || capture_recording_exclusion_.blocks_capture() ||
         export_executor_.pending() ||
         (analyzer_ && (analyzer_->has_windows() || analyzer_->has_pending_work())) ||
@@ -512,7 +515,7 @@ class MacApplicationShell final {
       return hdrshot::UiRestartOutcome::busy;
     return updater_->request_language_restart([this, language] {
       auto request = hdrshot::make_application_restart_request(language, language_runtime_);
-      if (!shutdown()) return false;
+      if (!shutdown(true)) return false;
       restart_request_ = std::move(request);
       return true;
     });
@@ -649,6 +652,7 @@ class MacApplicationShell final {
           input_platform_,
           kDefaultGlobalHotkey,
           diagnostics_folder_);
+      settings_window_->cast_join().set_diagnostics(diagnostics_);
       settings_window_->set_language_runtime(language_runtime_);
       recording_activation_.set_settings_window(settings_window_);
       settings_window_->set_hidden_handler([this] {
@@ -665,7 +669,7 @@ class MacApplicationShell final {
         settings_ = settings;
         recording_->apply_settings(settings_);
         diagnostics_->set_detailed_logging(settings_.detailed_logging);
-        if (recording_) recording_->set_diagnostics(diagnostics_.get());
+        if (recording_) recording_->set_diagnostics(diagnostics_);
         if (capture_) capture_->diagnostic_snapshot();
         if (catalog_) catalog_->diagnostic_snapshot();
         record_runtime_environment();
@@ -1139,6 +1143,7 @@ class MacApplicationShell final {
   id recording_app_observer_{};
   std::unique_ptr<hdrshot::RecordingPort> recording_port_;
   std::unique_ptr<hdrshot::RecordingOverlay> recording_;
+  std::unique_ptr<hdrshot::QtRecordingLifecycle> recording_lifecycle_;
   hdrshot::QtCaptureRecordingExclusion capture_recording_exclusion_{
       [this](auto pressed) { return capture_lifecycle_.active() || capture_session_ ||
                               (capture_ && capture_->busy(pressed)); },

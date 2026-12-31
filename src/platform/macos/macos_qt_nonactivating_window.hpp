@@ -12,7 +12,7 @@ namespace hdrshot {
 // receives input through the original native NSView.
 class MacQtNonactivatingWindow {
  public:
-  enum class Role { overlay, popup, settings };
+  enum class Role { overlay, popup, settings, cast_control };
 
   explicit MacQtNonactivatingWindow(QWidget& widget, Role role = Role::overlay);
   ~MacQtNonactivatingWindow();

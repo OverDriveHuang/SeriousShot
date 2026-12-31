@@ -1,4 +1,6 @@
 #include "platform/qt/qt_session_diagnostics_port.hpp"
+#include "platform/qt/cast_trace_fields.hpp"
+#include "application/recording_diagnostics.hpp"
 
 #include <QDateTime>
 #include <QDir>
@@ -47,6 +49,37 @@ std::optional<Integer> native_integer(const std::string& text) {
   if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return {};
   return value;
 }
+QByteArray cast_fields_for_log(const DiagnosticEvent& event) {
+  QByteArray line;
+  const auto append = [&](const char* key) {
+    if (const auto n = native_integer<std::uint64_t>(field(event, key))) {
+      line += ' ';
+      line += key;
+      line += '=';
+      line += QByteArray::number(static_cast<qulonglong>(*n));
+    }
+  };
+  for (const auto* key : {"sec", "span_ms", "missing", "log_lost"}) append(key);
+  if (event.stage == "wire") {
+    for (const auto* key : cast_fields::wire) append(key);
+  } else {
+    const bool tx = event.stage == "tx";
+    if (tx) {
+      append("wire_state");
+      append("wire_gap");
+      append("wire_invalid");
+      append("wire_sec");
+      append("wire_lag_ms");
+    } else {
+      for (const auto* key : {"width", "height", "bits", "generation", "suspended", "await_key"}) append(key);
+    }
+    const auto end = tx ? cast_fields::rx_begin : cast_fields::native_count;
+    for (std::size_t i = tx ? 0 : cast_fields::rx_begin; i < end; ++i)
+      append(cast_fields::native[i]);
+  }
+  return line;
+}
+
 bool recording_publish(const DiagnosticEvent& event) {
   return event.subsystem == "recording" && field(event, "operation") == "publish";
 }
@@ -56,6 +89,11 @@ QByteArray native_fields(const DiagnosticEvent& event) {
     out += " hresult=0x" + QByteArray::number(*code, 16).rightJustified(8, '0').toUpper();
   }
   auto value = field(event, "nativeCode");
+  if (event.subsystem == "recording" && field(event, "nativeDomain") == "OSStatus") {
+    if (const auto code = native_integer<std::int32_t>(value))
+      out += " nativeCode=" + QByteArray::number(*code);
+    return out;
+  }
   if (recording_publish(event) && value.empty()) value = field(event, "native_error");
 #ifdef _WIN32
   // QtRecordingFile historically stored the DWORD as a signed int.
@@ -107,10 +145,12 @@ bool recording_reason(std::string_view value) {
       "capture_texture", "chroma_444", "current_format", "display_size", "encode_frame", "encoder_drain",
       "intel_hevc_unavailable", "invalid_frame", "video_finalize", "video_no_samples", "video_open",
       "video_write", "display_range", "wasapi", "data_discontinuity", "first_packet_timeout", "video_submit", "media_wait",
-      "publish", "audio_source_unsupported", "audio_source_unavailable", "audio_source_permission",
+      "publish", "audio_render",
       "wgc_unmatched", "wgc_unavailable", "wgc_denied", "wgc_async", "wgc_timeout", "wgc_access_error",
       "wgc_set_error", "wgc_read_error", "wgc_border_on", "wgc_border_off"};
-  return std::ranges::find(allowed, value) != std::end(allowed);
+  return std::ranges::find(allowed, value) != std::end(allowed) ||
+      (!value.empty() && std::ranges::find(recording_source_log::reasons, value) !=
+          std::end(recording_source_log::reasons));
 }
 
 bool recording_api(std::string_view value) {
@@ -127,7 +167,9 @@ bool recording_api(std::string_view value) {
       "IMFSourceReader.SetStreamSelection", "IMFSourceReader.GetNativeMediaType", "IMFSourceReader.ReadSample",
       "IMFAttributes.GetGUID", "MFGetAttributeSize", "IMFAttributes.GetBlob", "IMFAttributes.GetUINT32",
       "IMFSample.GetTotalLength", "MoveFileExW"};
-  return std::ranges::find(allowed, value) != std::end(allowed);
+  return std::ranges::find(allowed, value) != std::end(allowed) ||
+      (!value.empty() && std::ranges::find(recording_source_log::apis, value) !=
+          std::end(recording_source_log::apis));
 }
 
 QByteArray recording_token(std::string_view value, std::initializer_list<std::string_view> allowed) {
@@ -166,7 +208,8 @@ QByteArray recording_fields(const DiagnosticEvent& event) {
       domain == "NSCocoaErrorDomain" || domain == "SCStreamErrorDomain" || domain == "AVFoundationErrorDomain")
     out += " nativeDomain=" + QByteArray::fromStdString(domain);
   const auto phase = field(event, "phase");
-  if (phase == "probe" || phase == "startup" || phase == "capture" || phase == "finish" || phase == "publish")
+  if (phase == "probe" || phase == "startup" || phase == "capture" || phase == "finish" || phase == "publish" ||
+      std::ranges::find(recording_source_log::stages, phase) != std::end(recording_source_log::stages))
     out += " phase=" + QByteArray::fromStdString(phase);
   if (recording_api(api)) out += " api=" + QByteArray::fromStdString(api);
   const auto add_unsigned = [&](const char* key) {
@@ -180,13 +223,18 @@ QByteArray recording_fields(const DiagnosticEvent& event) {
       out += QByteArray(" ") + key + '=' + QByteArray::number(static_cast<qlonglong>(*n));
   }
   for (const char* key : {"firstFrame", "endFrame", "count", "version", "dropped", "generation",
+                          "scope", "sourceOperation", "sourceGeneration", "sourceInstance", "sourceSeq",
                           "prevPosition", "position", "queuedPackets", "maxPackets", "queuedFrames", "maxFrames"})
     add_unsigned(key);
+  for (const char* key : {"deviceMatch", "aggregate", "formatValid", "authorized", "exception"}) {
+    const auto value = field(event, key);
+    if (value == "0" || value == "1") out += QByteArray(" ") + key + '=' + value.front();
+  }
   for (const char* key : {"flags", "prevFrames", "frames", "rateHz", "captureCapacityFrames", "renderCapacityFrames"}) {
     if (const auto n = native_integer<std::uint32_t>(field(event, key)))
       out += QByteArray(" ") + key + '=' + QByteArray::number(*n);
   }
-  for (const char* key : {"durationNs", "pollTargetNs", "pollIntervalNs"}) {
+  for (const char* key : {"durationNs", "pollTargetNs", "pollIntervalNs", "sourceNs"}) {
     if (const auto n = native_integer<std::int64_t>(field(event, key)); n && *n >= 0)
       out += QByteArray(" ") + key + '=' + QByteArray::number(static_cast<qlonglong>(*n));
   }
@@ -251,18 +299,63 @@ QByteArray detailed_fields(const DiagnosticEvent& event) {
 QtSessionDiagnosticsPort::QtSessionDiagnosticsPort(std::string directory)
     : directory_(std::move(directory)) {}
 
+const char* QtSessionDiagnosticsPort::write_line(const QByteArray& line) {
+  if (!file_->isOpen() || file_->write(line) != line.size()) return "write_failed";
+  return file_->flush() ? nullptr : "flush_failed";
+}
+
 Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::append(const QByteArray& line) {
-  if (!file_.isOpen() || file_.write(line) != line.size()) {
-    return Result<DiagnosticReceipt, Error>::failure(log_error("write_failed"));
+  if (cast_writing_) {
+    if (deferred_.size() + line.size() > 64 * 1024) {
+      ++lost_;
+      return Result<DiagnosticReceipt, Error>::failure(log_error("write_queue_full"));
+    }
+    deferred_ += line;
+    ++deferred_count_;
+    return Result<DiagnosticReceipt, Error>::success({++sequence_, true});
   }
-  if (!file_.flush()) return Result<DiagnosticReceipt, Error>::failure(log_error("flush_failed"));
+  // A failed deferred write can include the marker that disabled detailed
+  // logging. Report that loss even if no further cast interval is published.
+  const auto* error = lost_ ? write_line(now() + " logging lost=" +
+      QByteArray::number(static_cast<qulonglong>(lost_)) + '\n' + line) : write_line(line);
+  if (error) return Result<DiagnosticReceipt, Error>::failure(log_error(error));
+  lost_ = 0;
   return Result<DiagnosticReceipt, Error>::success({++sequence_});
+}
+
+Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::append_cast(
+    QByteArray line, QMutexLocker<QMutex>& lock) {
+  if (cast_writing_) return Result<DiagnosticReceipt, Error>::failure(log_error("write_busy"));
+  // Admission, epoch checks, and the mode marker's position in the stream are
+  // atomic. Only the background consumer touches QFile until the FIFO drains.
+  const auto receipt = ++sequence_;
+  cast_writing_ = true;
+  const char* status = nullptr;
+  std::uint64_t pending{};
+  for (;;) {
+    if (lost_) {
+      line.prepend(now() + " logging lost=" + QByteArray::number(static_cast<qulonglong>(lost_)) + '\n');
+    }
+    const auto reported = std::exchange(lost_, 0);
+    lock.unlock();
+    const char* error = write_line(line);
+    lock.relock();
+    if (!pending) status = error;
+    if (error) lost_ += pending + reported;
+    if (deferred_.isEmpty()) break;
+    line.clear();
+    line.swap(deferred_);
+    pending = std::exchange(deferred_count_, 0);
+  }
+  cast_writing_ = false;
+  if (status) return Result<DiagnosticReceipt, Error>::failure(log_error(status));
+  return Result<DiagnosticReceipt, Error>::success({receipt});
 }
 
 Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::start(
     const std::string& build, const std::string& platform) {
   const QMutexLocker lock(&mutex_);
-  if (file_.isOpen() || directory_.empty()) {
+  if (cast_writing_ || file_->isOpen() || directory_.empty()) {
     return Result<DiagnosticReceipt, Error>::failure(log_error("invalid_start"));
   }
   const QDir directory(QString::fromStdString(directory_));
@@ -275,20 +368,21 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::start(
   for (int collision = 0; collision < 1000; ++collision) {
     const auto suffix = QStringLiteral("-%1").arg(
         static_cast<qulonglong>(launch_sequence.fetch_add(1)), 6, 10, QLatin1Char('0'));
-    file_.setFileName(directory.filePath(stem + suffix + QStringLiteral(".log")));
-    if (file_.open(QIODevice::WriteOnly | QIODevice::NewOnly)) break;
-    if (!QFileInfo::exists(file_.fileName())) {
+    file_->setFileName(directory.filePath(stem + suffix + QStringLiteral(".log")));
+    if (file_->open(QIODevice::WriteOnly | QIODevice::NewOnly)) break;
+    if (!QFileInfo::exists(file_->fileName())) {
       return Result<DiagnosticReceipt, Error>::failure(log_error("create_failed"));
     }
   }
-  if (!file_.isOpen()) {
+  if (!file_->isOpen()) {
     return Result<DiagnosticReceipt, Error>::failure(log_error("name_exhausted"));
   }
+  file_name_ = file_->fileName().toStdString();
   const auto started = append(now() + " start SeriousShot build=" + token(build) +
                               " platform=" + token(platform) + '\n');
   if (!started) {
-    file_.close();
-    (void)file_.remove();  // Only the failed new file; all previous logs stay.
+    file_->close();
+    (void)file_->remove();  // Only the failed new file; all previous logs stay.
     return started;
   }
 
@@ -304,7 +398,7 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::start(
         a.lastModified() > b.lastModified();
   });
   for (const auto& info : previous) {
-    if (!owned_log(info) || info.absoluteFilePath() == QFileInfo(file_).absoluteFilePath()) continue;
+    if (!owned_log(info) || info.absoluteFilePath() == QFileInfo(*file_).absoluteFilePath()) continue;
     if (!kept_previous) { kept_previous = true; continue; }
     if (!QFile::remove(info.absoluteFilePath())) {
       return Result<DiagnosticReceipt, Error>::failure(log_error("cleanup_failed"));
@@ -314,7 +408,20 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::start(
 }
 
 Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::record(const DiagnosticEvent& event) {
-  const QMutexLocker lock(&mutex_);
+  QMutexLocker lock(&mutex_);
+  if (event.subsystem == "cast") {
+    // Recheck after taking the same lock as set_detailed_logging. No fallback to
+    // general_fields, command, error source location or any user-supplied text.
+    if (!detailed_ || !event.detail_only || event.operation_id.value != detail_revision_->load() ||
+        (event.stage != "tx" && event.stage != "rx" && event.stage != "wire") ||
+        (event.outcome != "second" && event.outcome != "tail"))
+      return Result<DiagnosticReceipt, Error>::success({sequence_});
+    return append_cast(now() + " cast." + QByteArray::fromStdString(event.stage) +
+                  ' ' + QByteArray::fromStdString(event.outcome) + " attempt=" +
+                  QByteArray::number(static_cast<qulonglong>(event.session_id.value)) +
+                  " epoch=" + QByteArray::number(static_cast<qulonglong>(event.operation_id.value)) +
+                  cast_fields_for_log(event) + '\n', lock);
+  }
   if (!detailed_ && event.detail_only) return Result<DiagnosticReceipt, Error>::success({sequence_});
   const bool export_result = event.subsystem == "export" && event.stage == "complete" &&
       (event.outcome == "success" || event.outcome == "failure" || event.outcome == "cancelled");
@@ -329,10 +436,10 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::record(const Diagnost
       line += "recording." + recording_token(event.stage, {
           "probe", "start", "fault", "recovered", "gap", "cleanup", "summary", "backend_stop",
           "backend_failure", "backend_finish", "effective_cutoff", "cutoff_installed", "stop", "provisional",
-          "interruption", "result"}) + ' ' + recording_token(event.outcome, {
+          "interruption", "result", "source"}) + ' ' + recording_token(event.outcome, {
           "requested", "observed", "available", "submitted", "failure", "user", "startup_timeout",
           "display_changed", "interrupted", "quit", "partial", "saved", "failed",
-          "publish_failed_retained", "recovery_path", "cancelled"});
+          "publish_failed_retained", "recovery_path", "cancelled", "active", "first_packet"});
     } else {
       line += token(event.subsystem) + '.' + token(event.stage) + ' ' +
           token(event.outcome) + " command=" + token(event.command, 24) +
@@ -368,19 +475,19 @@ Result<DiagnosticReceipt, Error> QtSessionDiagnosticsPort::record(const Diagnost
 
 std::string QtSessionDiagnosticsPort::exact_path() const {
   const QMutexLocker lock(&mutex_);
-  return file_.fileName().toStdString();
+  return file_name_;
 }
 
 void QtSessionDiagnosticsPort::set_detailed_logging(bool enabled) {
   const QMutexLocker lock(&mutex_);
   if (detailed_ == enabled) return;
   detailed_ = enabled;
-  if (file_.isOpen())
+  detail_revision_->fetch_add(1, std::memory_order_release);
+  if (cast_writing_ || file_->isOpen())
     (void)append(now() + " logging mode=" + (enabled ? "detailed\n" : "simple\n"));
 }
 
 bool QtSessionDiagnosticsPort::detailed_logging() const {
-  const QMutexLocker lock(&mutex_);
-  return detailed_;
+  return (detail_revision_->load(std::memory_order_acquire) & 1) != 0;
 }
 }  // namespace hdrshot

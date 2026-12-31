@@ -8,6 +8,10 @@ class QtWindowActivationPort {
   virtual ~QtWindowActivationPort() = default;
   virtual void prepare_overlay(QWidget&) {}
   virtual void prepare_recording_toolbar(QWidget& window) { prepare_overlay(window); }
+  // Nonactivating, keyboard-capable controls. Preserve native per-pixel hit
+  // testing in the transparent space between the two audio buttons.
+  virtual void prepare_recording_audio(QWidget& window) { prepare_recording_toolbar(window); }
+  virtual void prepare_cast_window(QWidget& window) { prepare_recording_toolbar(window); }
   // Qt delivers in-process presses. A nonactivating toolbar can also remain open
   // while the user clicks another application. Clear the callback on dismissal.
   virtual void watch_outside_menu_clicks(std::function<void()>) {}

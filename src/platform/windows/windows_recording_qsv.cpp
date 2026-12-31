@@ -45,9 +45,16 @@ mfxU16 aligned(unsigned value, unsigned unit) {
 }
 }  // namespace
 
+unsigned cast_kbps(unsigned bps) {
+  if (!bps || bps % 1000 || bps / 1000 > 65535)
+    throw std::invalid_argument("QSV cast rate cannot be represented exactly");
+  return bps / 1000;
+}
+
 Parameters::Parameters(Format f) {
   if (!f.width || !f.height || ((f.width | f.height) & 1) || f.width > 16384 || f.height > 16384 ||
-      !f.fps || f.fps > 120 || f.quality < 0 || f.quality > 2)
+      !f.fps || f.fps > 120 || f.quality < 0 || f.quality > 2 ||
+      (!!f.target_kbps != !!f.peak_kbps) || f.target_kbps > f.peak_kbps || f.peak_kbps > 65535)
     throw std::invalid_argument("QSV invalid video format");
   video.AsyncDepth = 1;
   video.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
@@ -57,8 +64,14 @@ Parameters::Parameters(Format f) {
   m.TargetUsage = MFX_TARGETUSAGE_BALANCED;
   m.GopPicSize = 30;
   m.GopRefDist = 1;
-  m.RateControlMethod = MFX_RATECONTROL_CQP;
-  m.QPI = m.QPP = m.QPB = quantizer(f);
+  if (f.target_kbps) {
+    m.RateControlMethod = MFX_RATECONTROL_VBR;
+    m.TargetKbps = static_cast<mfxU16>(f.target_kbps);
+    m.MaxKbps = static_cast<mfxU16>(f.peak_kbps);
+  } else {
+    m.RateControlMethod = MFX_RATECONTROL_CQP;
+    m.QPI = m.QPP = m.QPB = quantizer(f);
+  }
   auto& i = m.FrameInfo;
   i.FourCC = f.hdr ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
   i.BitDepthLuma = i.BitDepthChroma = f.hdr ? 10 : 8;
@@ -93,11 +106,17 @@ bool Parameters::matches(Format f) const {
   const auto& m = video.mfx;
   const auto& i = m.FrameInfo;
   const auto depth = f.hdr ? 10 : 8;
+  const auto multiplier = std::max<unsigned>(1, m.BRCParamMultiplier);
+  const bool rate = f.target_kbps
+                        ? m.RateControlMethod == MFX_RATECONTROL_VBR &&
+                              m.TargetKbps * multiplier == f.target_kbps &&
+                              m.MaxKbps * multiplier == f.peak_kbps
+                        : m.RateControlMethod == MFX_RATECONTROL_CQP &&
+                              m.QPI == quantizer(f) && m.QPP == quantizer(f);
   return video.IOPattern == MFX_IOPATTERN_IN_VIDEO_MEMORY && video.AsyncDepth == 1 &&
          m.CodecId == MFX_CODEC_HEVC &&
          m.CodecProfile == (f.hdr ? MFX_PROFILE_HEVC_MAIN10 : MFX_PROFILE_HEVC_MAIN) &&
-         m.RateControlMethod == MFX_RATECONTROL_CQP && m.GopRefDist == 1 && !m.EncodedOrder &&
-         m.QPI == quantizer(f) && m.QPP == quantizer(f) &&
+         rate && m.GopRefDist == 1 && !m.EncodedOrder &&
          hevc.PicWidthInLumaSamples == aligned(f.width, 8) &&
          hevc.PicHeightInLumaSamples == aligned(f.height, 8) &&
          i.FourCC == static_cast<mfxU32>(f.hdr ? MFX_FOURCC_P010 : MFX_FOURCC_NV12) &&
@@ -123,7 +142,7 @@ Stream::Stream(Format format, mfxSession session, mfxU32 buffer_size,
 }
 
 void Stream::send(mfxFrameSurface1& surface, std::int64_t pts, const Sink& sink) {
-  if (closed_ || pts <= last_ || (last_ < 0 && pts != 0) || pending_.size() >= 8)
+  if (closed_ || pts <= last_ || (last_ < 0 && pts != 0 && !format_.target_kbps) || pending_.size() >= 8)
     throw std::runtime_error("QSV invalid input order or excessive latency");
   // oneVPL timestamps use 90 kHz. Keep original 100 ns MP4 timestamps even
   // for successive WGC inputs which map to the same 90 kHz tick.
@@ -149,12 +168,13 @@ bool Stream::submit(mfxFrameSurface1* input, std::int64_t pts, const Sink& sink)
   stream_.MaxLength = capacity_;
   stream_.TimeStamp = static_cast<mfxU64>(MFX_TIMESTAMP_UNKNOWN);
   control_ = {};
-  const bool force_idr = input && last_ < 0;
+  const bool force_idr = input && (last_ < 0 || sink.force_idr);
   if (force_idr) control_.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+  else if (input && format_.manual_gop) control_.FrameType = MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF;
   const auto deadline = std::chrono::steady_clock::now() + 2s;
   mfxSyncPoint point{};
   for (;;) {
-    const auto status = encode_(session_, force_idr ? &control_ : nullptr, input, &stream_, &point);
+    const auto status = encode_(session_, control_.FrameType ? &control_ : nullptr, input, &stream_, &point);
     if (status == MFX_WRN_DEVICE_BUSY && !point && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
       continue;
@@ -296,12 +316,26 @@ struct Encoder::State {
     require_runtime(MFXVideoCORE_SetHandle(session, MFX_HANDLE_D3D11_DEVICE, device.Get()),
                     "MFXVideoCORE_SetHandle");
 
+    configure(false);
+  }
+
+  void configure(bool reset) {
     Parameters requested(format), negotiated(format), active(format);
     auto status = MFXVideoENCODE_Query(session, &requested.video, &negotiated.video);
     check_parameters(status, negotiated, format, "Query");
-    status = MFXVideoENCODE_Init(session, &negotiated.video);
-    initialized = status >= MFX_ERR_NONE;
-    check_parameters(status, negotiated, format, "Init");
+    if (reset) {
+      status = MFXVideoENCODE_Reset(session, &negotiated.video);
+      check_parameters(status, negotiated, format, "Reset");
+    } else {
+      status = MFXVideoENCODE_Init(session, &negotiated.video);
+      initialized = status >= MFX_ERR_NONE;
+      check_parameters(status, negotiated, format, "Init");
+    }
+    if (format.target_kbps) {
+      // Do not mistake an untouched requested rate for device readback.
+      active.video.mfx.TargetKbps = active.video.mfx.MaxKbps = 0;
+      active.video.mfx.RateControlMethod = 0;
+    }
     check(MFXVideoENCODE_GetVideoParam(session, &active.video), "read HEVC parameters");
     check_parameters(MFX_ERR_NONE, active, format, "GetVideoParam");
     // Check the allocation contract during resolution, before starting WGC.
@@ -331,5 +365,16 @@ void Encoder::send(ID3D11Texture2D* texture, std::int64_t pts, const Sink& sink)
 }
 
 void Encoder::finish(const Sink& sink) { state_->stream->finish(sink); }
+
+void Encoder::change(unsigned target_kbps, unsigned peak_kbps, const Sink& sink) {
+  if (!state_->format.target_kbps || !target_kbps || peak_kbps < target_kbps || peak_kbps > 65535)
+    throw std::invalid_argument("QSV invalid rate transition");
+  // Emit delayed frames against their original plan. Re-negotiate both
+  // the rate and required bitstream capacity before the next forced IDR.
+  finish(sink);
+  state_->format.target_kbps = target_kbps;
+  state_->format.peak_kbps = peak_kbps;
+  state_->configure(true);
+}
 
 }  // namespace hdrshot::qsv

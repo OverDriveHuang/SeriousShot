@@ -8,6 +8,7 @@
 #include <QWidget>
 
 @interface SeriousShotInputPanel : NSPanel
+@property(nonatomic) BOOL castControl;
 - (void)setQtWidget:(QWidget*)widget settings:(BOOL)settings;
 @end
 
@@ -21,8 +22,16 @@
   _settings = settings;
 }
 
+- (BOOL)isZoomed {
+  // AppKit can report a borderless cast panel as zoomed. Qt then calls
+  // zoom: on first show to restore it and expands it to the whole desktop.
+  return self.castControl ? NO : [super isZoomed];
+}
+
 - (BOOL)canBecomeKeyWindow {
-  return _widget && !(_widget->windowFlags() &
+  // Capture exclusion can order a completely transparent panel before its
+  // controls are shown. It must not intercept keyboard navigation meanwhile.
+  return _widget && self.alphaValue > 0 && !(_widget->windowFlags() &
                        (Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput));
 }
 
@@ -119,6 +128,7 @@ MacQtNonactivatingWindow::MacQtNonactivatingWindow(QWidget& widget, Role role)
       styleMask:style | NSWindowStyleMaskNonactivatingPanel
       backing:NSBackingStoreBuffered defer:NO screen:source.screen];
   if (!panel) return;
+  panel.castControl = role == Role::cast_control;
   [panel setQtWidget:&widget settings:settings];
   panel.releasedWhenClosed = NO;
   // A status menu needs to keep the key panel through the action click.

@@ -2,7 +2,13 @@
 #define NOMINMAX
 #endif
 #include "windows_recording_video.hpp"
+#include "windows_cast_sender.hpp"
+#if defined(HDRSHOT_CAST_MOONLIGHT) && HDRSHOT_CAST_MOONLIGHT
+#include "windows_cast_sender_format.hpp"
+#endif
+#include "platform/qt/cast_transport.hpp"
 #include "windows_recording_video_detail.hpp"
+#include "windows_recording_video_refresh.hpp"
 #include "windows_recording_video_amf_vui.hpp"
 #include "windows_recording_qsv.hpp"
 #include "windows_capture.hpp"
@@ -23,6 +29,7 @@
 #include <deque>
 #include <mutex>
 #include <system_error>
+#include <cstddef>
 #include <cstring>
 
 #pragma warning(push, 0)
@@ -135,9 +142,15 @@ struct Driver {
   }
 };
 
+void fallback_to_420(ResolvedRecording& mode, Error reason) {
+  mode.fallback = std::move(reason);
+  mode.chroma = RecordingChroma::yuv420;
+}
+
 struct Format {
   UINT w, h, fps;
   bool hdr, p3, full;
+  PqDiffuseWhite hdr_reference_white;
   int quality;
   explicit Format(const ResolvedRecording& mode)
       : w(static_cast<UINT>(mode.selection.local_pixels.width)),
@@ -146,6 +159,7 @@ struct Format {
         hdr(mode.format.range == RecordingRange::hdr),
         p3(!hdr && mode.format.sdr_gamut == RecordingSdrGamut::display_p3),
         full(mode.chroma == RecordingChroma::yuv444),
+        hdr_reference_white(mode.format.hdr_reference_white),
         quality(mode.format.quality == RecordingQuality::low    ? 0
                 : mode.format.quality == RecordingQuality::high ? 2
                                                                 : 1) {}
@@ -161,12 +175,27 @@ struct Format {
 // Hold exactly one compressed access unit until its successor establishes
 // the real duration. The first PTS is already zero on the session timeline.
 struct Writer {
+  windows_cast::Sender* live{};
+  windows_cast::SpsValidator validate_sps;
+  bool force_idr{};
   com_ptr<IMFSinkWriter> writer;
   DWORD track{};
   com_ptr<IMFSample> pending;
   Ticks last = -1;
   std::size_t samples{};
   RecordingClock::time_point accepted_at{};
+  std::uint64_t ahead_input{}, last_ahead{};
+  void accepted() noexcept {
+    accepted_at = RecordingClock::now();
+    if (live && live->trace()) {
+      // A backup may predate the acceptance of its front texture under a
+      // new marker. Count the shared observation once even after restoration.
+      if (ahead_input > last_ahead) {
+        last_ahead = ahead_input;
+        live->trace()->batch({{CastMetric::submitted}, {CastMetric::source_ahead_submit}});
+      } else live->trace()->add(CastMetric::submitted);
+    }
+  }
   void open(const std::filesystem::path& path, const Format& fmt) {
     com_ptr<IMFAttributes> attr;
     check_hresult(MFCreateAttributes(attr.put(), 2));
@@ -203,6 +232,12 @@ struct Writer {
   void stage(void* data, size_t size, Ticks pts, bool clean) {
     if (!data || !size || size > MAXDWORD || pts <= last || (last < 0 && pts != 0))
       throw std::runtime_error("Invalid HEVC output");
+    if (live) {
+      live->video(pts, {static_cast<const std::uint8_t*>(data), size}, validate_sps);
+      last = pts;
+      ++samples;
+      return;
+    }
     try {
       write(pts);
       com_ptr<IMFMediaBuffer> bytes;
@@ -248,6 +283,7 @@ cbuffer C : register(b0) {
   uint2 origin, size;
   float scale;
   uint pitch;
+  float legacy_gain;
 };
 float enc(float c) {
   return c <= 0.0031308 ? 12.92*c : 1.055*pow(c,1.0/2.4)-0.055;
@@ -262,6 +298,7 @@ float3 convert(uint2 xy) {
 #endif
   float3 x=src.Load(int3(xy+origin,0)).rgb;
 #ifdef LEGACY
+  x*=legacy_gain;
   float3 p3=windows_icc_device_to_p3(float3(enc(x.r),enc(x.g),enc(x.b)));
 #ifdef P3
   x=p3;
@@ -331,7 +368,7 @@ struct Converter {
   UINT pitch{};
   bool pad_edges{};
   void create(ID3D11Device* d, const Format& f, const WindowsDisplayInfo& display, PixelRect roi,
-              bool align_for_qsv = false) {
+              bool align_for_qsv = false, WindowsCaptureOptions options = {}) {
     pad_edges = align_for_qsv;
     const bool legacy = display.advanced_color_mode == 0;
     if (legacy) {
@@ -341,16 +378,22 @@ struct Converter {
     }
     auto white = WindowsColor::scrgb_to_edr_scale(display.source_white);
     if (!white) throw white.error();
-    // An SDR-only desktop has no absolute scale. Anchor its diffuse white
-    // at 203 nits for HDR output. Native HDR scRGB is always 80 nits/unit.
-    const float scale = f.hdr ? (display.source_white.hdr_active ? 80.f : 203.f) : white.value();
+    const auto adjustment = resolve_capture_adjustment(options, display.source_white.hdr_active, white.value());
+    if (!adjustment) throw adjustment.error();
+    // Legacy gain precedes the device OETF and ICC lookup. Linear modes fold it into scale.
+    const float gain = static_cast<float>(adjustment.value().effective_gain);
+    float scale = adjustment.value().white_scale * (legacy ? 1.0F : gain);
+    if (f.hdr) scale *= static_cast<float>(pq_diffuse_white_nits(f.hdr_reference_white));
     pitch = (f.w * 2 + 255) & ~255u;
-    struct {
+    struct Constants {
       int x, y, w, h;
       float scale;
       UINT pitch;
-      UINT padding[2];
-    } values{roi.x, roi.y, roi.width, roi.height, scale, pitch, {}};
+      float legacy_gain;
+      UINT padding;
+    } values{roi.x, roi.y, roi.width, roi.height, scale, pitch, legacy ? gain : 1.0F, 0};
+    static_assert(sizeof(Constants) == 32 && offsetof(Constants, pitch) == 20 &&
+                  offsetof(Constants, legacy_gain) == 24);
     D3D11_BUFFER_DESC b{};
     b.ByteWidth = sizeof(values);
     b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -407,6 +450,40 @@ struct Converter {
       }
     }
   }
+  // Live 4:2:0 only. Preserve the texture registered with the hardware
+  // encoder. An optional shot can be discarded right up to its commit.
+  Converter candidate_surface(ID3D11Device* device) const {
+    if (!texture || !views[0] || !views[1]) throw std::logic_error("Invalid cast surface");
+    Converter candidate = *this;
+    candidate.copy = nullptr;
+    candidate.texture = nullptr;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    check_hresult(device->CreateTexture2D(&desc, nullptr, candidate.texture.put()));
+    for (auto& view : candidate.views) {
+      D3D11_UNORDERED_ACCESS_VIEW_DESC vd{};
+      view->GetDesc(&vd);
+      view = nullptr;
+      check_hresult(device->CreateUnorderedAccessView(candidate.texture.get(), &vd, view.put()));
+    }
+    return candidate;
+  }
+
+  com_ptr<ID3D11Texture2D> backup_surface(ID3D11Device* device, ID3D11DeviceContext* context) const {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    desc.BindFlags = 0;
+    com_ptr<ID3D11Texture2D> backup;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, backup.put()))) return {};
+    context->CopyResource(backup.get(), texture.get());
+    return backup;
+  }
+
+  void replace_surface(ID3D11DeviceContext* context, ID3D11Texture2D* next) {
+    context->CopyResource(texture.get(), next);
+    if (!pad_edges) context->Flush();
+  }
+
   void run(ID3D11Device* d, ID3D11DeviceContext* c, ID3D11Texture2D* raw, const Format& f) {
     com_ptr<ID3D11ShaderResourceView> srv;
     if (FAILED(d->CreateShaderResourceView(raw, nullptr, srv.put()))) {
@@ -497,6 +574,30 @@ struct CudaBuffer {
 };
 
 struct Nvidia {
+  NV_ENC_INITIALIZE_PARAMS initial{};
+  NV_ENC_CONFIG config{};
+  int dynamic_rate{};
+
+  static void limits(NV_ENC_CONFIG& cfg, const CastVideoPlan& plan) {
+    auto& rc = cfg.rcParams;
+    rc.targetQuality = rc.targetQualityLSB = 0;
+    rc.averageBitRate = plan.target_bps;
+    rc.maxBitRate = plan.peak_bps;
+    rc.vbvBufferSize = plan.target_bps / 5;
+    rc.vbvInitialDelay = 0;
+  }
+  void change(const CastVideoPlan& plan) {
+    if (!dynamic_rate || !api.nvEncReconfigureEncoder || mapped || locked)
+      throw std::runtime_error("NVENC dynamic bitrate unavailable");
+    auto next = config;
+    limits(next, plan);
+    NV_ENC_RECONFIGURE_PARAMS args{NV_ENC_RECONFIGURE_PARAMS_VER};
+    args.reInitEncodeParams = initial;
+    args.reInitEncodeParams.encodeConfig = &next;
+    args.forceIDR = !windows_cast::moonlight_continuity(plan);
+    check(api.nvEncReconfigureEncoder(enc, &args), "reconfigure");
+    config = next;
+  }
   Driver driver;
   CudaBuffer cuda;
   NV_ENCODE_API_FUNCTION_LIST api{NV_ENCODE_API_FUNCTION_LIST_VER};
@@ -525,7 +626,8 @@ struct Nvidia {
     check(api.nvEncRegisterResource(enc, &rr), "register");
     reg = rr.registeredResource;
   }
-  void create(ID3D11Device* d, const Format& f, Converter& converter) {
+  void create(ID3D11Device* d, const Format& f, Converter& converter,
+              const CastVideoPlan* plan = nullptr) {
     driver.open(L"nvEncodeAPI64.dll");
     auto create_api =
         driver.symbol<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>("NvEncodeAPICreateInstance");
@@ -554,13 +656,15 @@ struct Nvidia {
                       : f.hdr ? NV_ENC_HEVC_PROFILE_MAIN10_GUID
                               : NV_ENC_HEVC_PROFILE_MAIN_GUID;
     cfg.frameIntervalP = 1;
-    cfg.gopLength = 30;
+    const bool manual_gop = plan && windows_cast::moonlight_continuity(*plan);
+    cfg.gopLength = manual_gop ? NVENC_INFINITE_GOPLENGTH : 30;
     cfg.rcParams.enableLookahead = 0;
     cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
     cfg.rcParams.targetQuality = static_cast<uint8_t>(36 - 10 * f.quality);
     cfg.rcParams.averageBitRate = 0;
     cfg.rcParams.maxBitRate = 0;
     auto& he = cfg.encodeCodecConfig.hevcConfig;
+    if (manual_gop) he.idrPeriod = NVENC_INFINITE_GOPLENGTH;
     he.chromaFormatIDC = f.full ? 3 : 1;
     he.inputBitDepth = he.outputBitDepth = f.hdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
     he.repeatSPSPPS = 1;
@@ -581,7 +685,16 @@ struct Nvidia {
     init.frameRateDen = 1;
     init.enablePTD = 1;
     init.encodeConfig = &cfg;
-    check(api.nvEncInitializeEncoder(enc, &init), "initialize");
+    if (plan) {
+      NV_ENC_CAPS_PARAM caps{NV_ENC_CAPS_PARAM_VER};
+      caps.capsToQuery = NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
+      check(api.nvEncGetEncodeCaps(enc, init.encodeGUID, &caps, &dynamic_rate), "dynamic bitrate");
+      limits(cfg, *plan);
+      initial = init;
+      config = cfg;
+      initial.encodeConfig = &config;
+    }
+    check(api.nvEncInitializeEncoder(enc, plan ? &initial : &init), "initialize");
     if (!f.planar()) bind(f, converter.texture.get(), 0);
     NV_ENC_CREATE_BITSTREAM_BUFFER bb{NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
     check(api.nvEncCreateBitstreamBuffer(enc, &bb), "bitstream");
@@ -603,8 +716,12 @@ struct Nvidia {
     pic.inputTimeStamp = pts;
     pic.outputBitstream = buffer;
     pic.frameIdx = index++;
-    check(api.nvEncEncodePicture(enc, &pic), "send");
-    sink.accepted_at = RecordingClock::now();
+    if (sink.force_idr) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    const auto sent = api.nvEncEncodePicture(enc, &pic);
+    if (sent != NV_ENC_SUCCESS && sink.live && sink.live->trace())
+      sink.live->trace()->add(CastMetric::encoder_error);
+    check(sent, "send");
+    sink.accepted();
     NV_ENC_LOCK_BITSTREAM lock{NV_ENC_LOCK_BITSTREAM_VER};
     lock.outputBitstream = buffer;
     check(api.nvEncLockBitstream(enc, &lock), "lock");
@@ -642,12 +759,39 @@ struct Amd {
   Driver driver;
   amf::AMFContextPtr context;
   amf::AMFComponentPtr encoder;
+  bool manual_gop{};
   static void check(AMF_RESULT r, const char* where) {
     if (r != AMF_OK) throw std::runtime_error(std::string(where) + " AMF=" + std::to_string(r));
   }
-  void create(ID3D11Device* device, const Format& f) {
+  void confirm(const CastVideoPlan& plan) {
+    amf_int64 method{}, target{}, peak{};
+    check(encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, &method), "method readback");
+    check(encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, &target), "target readback");
+    check(encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, &peak), "peak readback");
+    if (method != AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR ||
+        target != plan.target_bps || peak != plan.peak_bps)
+      throw std::runtime_error("AMF rate readback mismatch");
+  }
+  void change(const CastVideoPlan& plan, unsigned previous_target) {
+    const auto target = [&] {
+      check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, amf_int64(plan.target_bps)), "target");
+    };
+    const auto peak = [&] {
+      check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(plan.peak_bps)), "peak");
+    };
+    if (plan.target_bps < previous_target) {
+      target();
+      peak();
+    } else {
+      peak();
+      target();
+    }
+    confirm(plan);
+  }
+  void create(ID3D11Device* device, const Format& f, const CastVideoPlan* plan = nullptr) {
     using namespace amf;
     if (f.full) throw std::runtime_error("AMF HEVC 4:4:4 unavailable");
+    manual_gop = plan && windows_cast::moonlight_continuity(*plan);
     driver.open(L"amfrt64.dll");
     amf_uint64 version{};
     check(driver.symbol<AMFQueryVersion_Fn>("AMFQueryVersion")(&version), "version");
@@ -669,10 +813,22 @@ struct Amd {
     set(AMF_VIDEO_ENCODER_HEVC_USAGE, 0);
     set(AMF_VIDEO_ENCODER_HEVC_PROFILE, f.hdr ? 2 : 1);
     set(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, f.hdr ? 10 : 8);
-    set(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE, 1);
+    set(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE, manual_gop ? AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED
+                                                               : AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_GOP_ALIGNED);
     set(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, 5);
-    set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, 30);
-    set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, 0);
+    set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, manual_gop ? 0 : 30);
+    if (manual_gop) set(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, 0);
+    if (plan) {
+      set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+          AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR);
+      set(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, plan->target_bps / 5);
+      set(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, plan->peak_bps);
+      set(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, plan->target_bps);
+      check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false), "filler data");
+      check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false), "frame skip");
+    } else {
+      set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, 0);
+    }
     check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true), "low latency");
     set(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE, f.hdr ? 2 : 1);
     set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, f.hdr ? 2 : 1);
@@ -683,6 +839,24 @@ struct Amd {
     check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, AMFConstructSize(f.w, f.h)), "size");
     check(encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, AMFConstructRate(f.fps, 1)), "fps");
     check(encoder->Init(f.hdr ? AMF_SURFACE_P010 : AMF_SURFACE_NV12, f.w, f.h), "init HEVC");
+    if (manual_gop) {
+      AMFVariant size, idrs;
+      check(encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<AMFVariantStruct*>(&size)),
+            "GOP size readback");
+      check(encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<AMFVariantStruct*>(&idrs)),
+            "GOPs per IDR readback");
+      const auto size_type = AMFVariantGetType(&size);
+      const auto idrs_type = AMFVariantGetType(&idrs);
+      if (size_type != AMF_VARIANT_INT64 || idrs_type != AMF_VARIANT_INT64)
+        throw std::runtime_error("AMF SSC2 GOP readbacks must be INT64. GOP size type " + std::to_string(size_type) +
+                                 ", GOPs per IDR type " + std::to_string(idrs_type));
+      const auto gop_size = AMFVariantGetInt64(&size);
+      const auto gops_per_idr = AMFVariantGetInt64(&idrs);
+      if (gop_size != 0 || gops_per_idr != 0)
+        throw std::runtime_error("AMF changed SSC2 GOP size to " + std::to_string(gop_size) +
+                                 " and GOPs per IDR to " + std::to_string(gops_per_idr));
+    }
+    if (plan) return confirm(*plan);
     set(AMF_VIDEO_ENCODER_HEVC_QP_I, 34 - 10 * f.quality);
     set(AMF_VIDEO_ENCODER_HEVC_QP_P, 34 - 10 * f.quality);
   }
@@ -692,8 +866,19 @@ struct Amd {
     check(context->CreateSurfaceFromDX11Native(converter.texture.get(), &surface, nullptr), "surface");
     surface->SetPts(pts);
     surface->SetDuration(10000000 / f.fps);
-    check(encoder->SubmitInput(surface), "submit");
-    sink.accepted_at = RecordingClock::now();
+    if (sink.force_idr || manual_gop) {
+      check(surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                                 amf_int64(sink.force_idr ? AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR
+                                                        : AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_P)), "picture type");
+    }
+    if (sink.force_idr) {
+      check(surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true), "repeat headers");
+    }
+    const auto sent = encoder->SubmitInput(surface);
+    if (sent != AMF_OK && sink.live && sink.live->trace())
+      sink.live->trace()->add(CastMetric::encoder_error);
+    check(sent, "submit");
+    sink.accepted();
     auto deadline = RecordingClock::now() + 2s;
     for (;;) {
       AMFDataPtr data;
@@ -705,9 +890,8 @@ struct Amd {
           throw std::runtime_error("AMF invalid output or PTS");
         amf_int64 kind{};
         check(data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &kind), "frame type");
-        auto centered = center_amf_headers(
-            {static_cast<const std::uint8_t*>(buffer->GetNative()), buffer->GetSize()},
-            f.primaries(), f.transfer(), f.matrix());
+        const windows_cast::View raw{static_cast<const std::uint8_t*>(buffer->GetNative()), buffer->GetSize()};
+        auto centered = center_amf_headers(raw, f.primaries(), f.transfer(), f.matrix());
         if (sink.last < 0 && (centered.empty() || kind != AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR))
           throw std::runtime_error("AMF first frame missing SPS or IDR");
         sink.stage(centered.empty() ? buffer->GetNative() : centered.data(),
@@ -740,11 +924,11 @@ struct Amd {
     if (context) context->Terminate();
   }
 };
-}  // namespace
-struct WindowsRecordingVideo::Impl {
-  using Queue = CaptureQueue<capture::Direct3D11CaptureFrame>;
-  std::shared_ptr<Queue> queue = std::make_shared<Queue>();
-  WindowsDisplayInfo frozen;
+
+// The live and movie paths use the same converter and exactly one hardware
+// session. Movie quality is never driven by a CastVideoPlan.
+struct EncoderSet {
+  explicit EncoderSet(const ResolvedRecording& spec) : mode(spec), format(mode) {}
   ResolvedRecording mode;
   Format format;
   com_ptr<ID3D11Device> device;
@@ -755,21 +939,276 @@ struct WindowsRecordingVideo::Impl {
   std::unique_ptr<qsv::Encoder> intel;
   Writer writer;
   qsv::Sink intel_sink() {
-    return {[this] { writer.accepted_at = RecordingClock::now(); },
+    return {[this] { writer.accepted(); },
             [this](void* data, std::size_t size, Ticks pts, bool key) {
               writer.stage(data, size, pts, key);
-            }};
+            }, writer.force_idr};
   }
+
+  qsv::Backend backend{};
+  CastVideoPlan configured{};
+  std::uint64_t attempted{};
+  bool blocked{}, configured_manual_gop{};
+
+  void create(const CastVideoPlan* plan) {
+    if (nvidia || amd || intel) throw std::logic_error("HEVC session already open");
+    const bool manual_gop = plan && windows_cast::moonlight_continuity(*plan);
+    if (backend == qsv::Backend::intel) {
+      try {
+        intel = std::make_unique<qsv::Encoder>(device.get(), qsv::Format{
+            format.w, format.h, format.fps, format.hdr, format.p3, format.quality,
+            plan ? qsv::cast_kbps(plan->target_bps) : 0, plan ? qsv::cast_kbps(plan->peak_bps) : 0, manual_gop});
+      } catch (const qsv::Unavailable& error) {
+        throw failure(ErrorCode::unsupported_encoding, "intel_hevc_unavailable", error.what());
+      }
+    } else if (backend == qsv::Backend::nvidia) {
+      nvidia = std::make_unique<Nvidia>();
+      nvidia->create(device.get(), format, converter, plan);
+    } else if (backend == qsv::Backend::amd) {
+      amd = std::make_unique<Amd>();
+      amd->create(device.get(), format, plan);
+    } else {
+      throw std::runtime_error("Unsupported recording adapter");
+    }
+    configured_manual_gop = manual_gop;
+  }
+
+  void open_encoder(qsv::Backend adapter, windows_cast::Sender* live) {
+    backend = adapter;
+    writer.live = live;
+    if (!live) return create(nullptr);
+#if defined(HDRSHOT_CAST_MOONLIGHT) && HDRSHOT_CAST_MOONLIGHT
+    writer.validate_sps = windows_cast::sunshine_sps_validator(static_cast<int>(format.w),
+        static_cast<int>(format.h), format.hdr, format.p3, format.full);
+#endif
+    const auto& settings = mode.cast_settings.value();
+    configured = live->configure(static_cast<int>(format.w), static_cast<int>(format.h),
+                                  settings.preference, settings.frame_rate);
+    attempted = configured.revision;
+    try {
+      create(&configured);
+    } catch (...) {
+      live->report(configured, CastVideoStatus::configuration_failed);
+      throw;
+    }
+  }
+
+  void drain() {
+    if (nvidia) nvidia->finish();
+    else if (intel) intel->finish(intel_sink());
+    else if (amd) amd->finish();
+  }
+
+  void retire() {
+    nvidia.reset();
+    amd.reset();
+    intel.reset();
+    writer.live->retired();
+  }
+
+  // Apply a revision once. A partial property write or a driver error makes
+  // the existing session untrusted. Only a new explicit rebuild can resume it.
+  bool apply(const CastVideoPlan& plan) {
+    auto& live = *writer.live;
+    if (plan.revision <= attempted)
+      return plan.revision == attempted && !blocked && (!plan.suspended || plan.probe);
+    attempted = plan.revision;
+    if (plan.suspended && !plan.probe) {
+      live.report(plan, CastVideoStatus::suspended);
+      return false;
+    }
+    try {
+      // The host may have encoded its capability frame before the transport
+      // was selected. Switch GOP policy once when an active plan negotiates it.
+      const bool switch_gop = !blocked && !plan.probe &&
+                              configured_manual_gop != windows_cast::moonlight_continuity(plan);
+      if (plan.rebuild || switch_gop) {
+        drain();
+        retire();
+        if (plan.rebuild) {
+          const auto current = live.freeze();
+          if (!current || current->revision != plan.revision) {
+            blocked = true;
+            return false;
+          }
+        }
+        create(&plan);
+      } else if (blocked) {
+        live.report(plan, CastVideoStatus::configuration_failed);
+        return false;
+      } else if (plan.target_bps != configured.target_bps || plan.peak_bps != configured.peak_bps) {
+        if (nvidia) nvidia->change(plan);
+        else if (amd) amd->change(plan, configured.target_bps);
+        else intel->change(qsv::cast_kbps(plan.target_bps), qsv::cast_kbps(plan.peak_bps), intel_sink());
+      }
+      configured = plan;
+      blocked = false;
+      return true;
+    } catch (...) {
+      retire();
+      blocked = true;
+      live.report(plan, CastVideoStatus::configuration_failed);
+      if (!live.active() || !live.first_idr_at()) throw;
+      return false;
+    }
+  }
+
+  // A new marker on already submitted pixels is still a repeat. A retry
+  // refers only to a conversion the hardware has not accepted yet.
+  enum class InputOrigin { converted, retry, repeat };
+
+  // Snapshot taken before the ROI conversion (or a static refresh).
+  bool encode_converted(Ticks pts, const std::optional<CastVideoPlan>& frozen,
+                        std::uint64_t capture_revision = 0,
+                        const std::function<bool()>& still_current = {},
+                        const windows_cast::CaptureEvidence* evidence = nullptr,
+                        InputOrigin origin = InputOrigin::converted) {
+    auto* live = writer.live;
+    auto* trace = live ? live->trace().get() : nullptr;
+    writer.accepted_at = {};
+    if (live) {
+      if (trace && origin == InputOrigin::retry) trace->add(CastMetric::win_retry_try);
+      if (!frozen || !apply(*frozen)) {
+        if (trace) trace->add(CastMetric::win_apply_block);
+        return false;
+      }
+      // A slow reconfigure can overlap a stop or a new source generation.
+      // Never retag a texture with a plan read after conversion.
+      if (!live->eligible(*frozen, evidence)) {
+        if (trace) trace->add(CastMetric::win_post_plan);
+        return false;
+      }
+      if (still_current && !still_current()) {
+        if (trace) trace->add(CastMetric::win_post_gate);
+        return false;
+      }
+    }
+    bool staging = live != nullptr;
+    try {
+      if (live) {
+        const auto force = live->stage_input(pts, *frozen, frozen->target_bps,
+                                              frozen->peak_bps, capture_revision, evidence);
+        staging = false;
+        if (!force) {
+          if (trace) trace->add(CastMetric::win_stage_race);
+          return false;
+        }
+        writer.force_idr = *force;
+        writer.ahead_input = origin != InputOrigin::repeat && evidence && evidence->ahead() ? evidence->sequence() : 0;
+        if (trace) {
+          if (origin == InputOrigin::repeat) trace->batch({{CastMetric::submit}, {CastMetric::refresh}});
+          else if (origin == InputOrigin::retry) trace->batch({{CastMetric::submit}, {CastMetric::win_retry_submit}});
+          else trace->add(CastMetric::submit);
+        }
+      }
+      if (nvidia) nvidia->send(format, converter, pts, writer);
+      else if (intel) intel->send(converter.texture.get(), pts, intel_sink());
+      else amd->send(format, converter, pts, writer);
+      return true;
+    } catch (...) {
+      if (!live) throw;
+      if (staging && trace) trace->add(CastMetric::win_stage_error);
+      retire();
+      blocked = true;
+      live->report(*frozen, CastVideoStatus::encoder_failed);
+      if (!live->active() || !live->first_idr_at()) throw;
+      return false;
+    }
+  }
+
+  // The GPU holds one converted ROI. Keep provenance attached to its pixels
+  // across submission, asynchronous output, and any number of static repeats.
+  RetainedSurface retained;
+  std::optional<FrozenSurfaceCapture> pixels;
+  void retain(const CastVideoPlan& plan, Ticks pts, const windows_cast::CaptureEvidence* evidence) {
+    retained = {plan.generation, plan.admission_revision};
+    pixels.reset();
+    if (evidence && evidence->matches(plan))
+      pixels.emplace(FrozenSurfaceCapture{plan, *evidence, pts});
+  }
+  std::optional<windows_cast::CaptureEvidence> renewal(
+      const CastVideoPlan& plan, const windows_cast::CaptureAdmission& admission) const {
+    if (!pixels || plan.suspended || plan.probe || plan.generation != retained.generation ||
+        windows_cast::moonlight_continuity(plan) != windows_cast::moonlight_continuity(pixels->plan)) return {};
+    if (plan.admission_revision == retained.revision) {
+      if (pixels->submitted) return {};  // Plain repeat, no new approval.
+    } else if (!windows_cast::moonlight_continuity(plan) || !pixels->matches(retained, plan)) {
+      return {};  // Neither preflight nor a legacy surface can be promoted.
+    }
+    return admission.renewal(plan, pixels->evidence);
+  }
+  bool encode_retained(Ticks pts, const CastVideoPlan& plan, const std::function<bool()>& still_current,
+                       InputOrigin origin = InputOrigin::converted,
+                       const windows_cast::CaptureEvidence* renewed = nullptr) {
+    const auto* evidence = renewed ? renewed : pixels ? &pixels->evidence : nullptr;
+    const auto tag = renewed ? plan.admission_revision : retained.revision;
+    const bool sent = encode_converted(pts, plan, tag, still_current, evidence, origin);
+    if (pixels && writer.accepted_at != CaptureTime{}) {
+      // QSV can accept this input and return an older output or MORE_DATA.
+      // Commit only this surface. Pending inputs already hold frozen copies.
+      pixels->submitted = true;
+      if (renewed) {
+        retained.revision = tag;
+        pixels->plan = plan;
+        pixels->evidence = *renewed;
+      }
+    }
+    return sent;
+  }
+};
+}  // namespace
+
+struct WindowsRecordingVideo::Impl : EncoderSet {
+  using Queue = CaptureQueue<capture::Direct3D11CaptureFrame>;
+  using Frame = capture::Direct3D11CaptureFrame;
+  struct Refresh {
+    std::shared_ptr<Queue> inbox = std::make_shared<Queue>();
+    capture::Direct3D11CaptureFramePool pool{nullptr};
+    capture::GraphicsCaptureSession session{nullptr};
+    CastVideoPlan plan;
+    ~Refresh() { retire_refresh(*inbox, session, pool); }
+  };
+  std::shared_ptr<Queue> queue = std::make_shared<Queue>();
+  WindowsDisplayInfo frozen;
   capture::GraphicsCaptureItem item{nullptr};
   capture::Direct3D11CaptureFramePool pool{nullptr};
   capture::GraphicsCaptureSession session{nullptr};
-  capture::Direct3D11CaptureFrame frame{nullptr};
+  dx::Direct3D11::IDirect3DDevice runtime_device{nullptr};
+  std::optional<windows_recording::WakeSignal> notify;
+  std::optional<RefreshProfile> profile;
+  std::shared_ptr<RecordingScopeGate> scope_gate;
+  bool borderless_allowed{};
+  RefreshRequest request;
+  std::unique_ptr<Refresh> refresh;
+  Frame frame{nullptr};
+  bool from_refresh{};
+  CaptureTime received{}, effective{};
+  Ticks source_ticks{};
+  std::uint64_t sequence{};
+  struct Backup {
+    com_ptr<ID3D11Texture2D> image;
+    std::optional<FrozenSurfaceCapture> proof;
+    explicit operator bool() const noexcept { return bool(image); }
+  };
+  ProtectedHistory<Backup> history;
+  // This is the trusted primary cursor. The queue also tracks selected
+  // supplemental images, without turning a future stamp into a watermark.
   Ticks last_source = -1;
-  explicit Impl(const ResolvedRecording& spec) : mode(spec), format(mode) {}
+  const WindowsCaptureOptions capture_options;
+  Impl(const ResolvedRecording& spec, WindowsCaptureOptions options)
+      : EncoderSet(spec), capture_options(options) {}
   ~Impl() { close(); }
   void close() noexcept {
     queue->close();
+    if (frame) queue->reject({CastMetric::win_reject_unconsumed}, from_refresh);
     frame = nullptr;
+    refresh.reset();
+    retained = {};
+    pixels.reset();
+    history = {};
+    received = {};
+    notify.reset();
+    runtime_device = nullptr;
     if (session) {
       try {
         session.Close();
@@ -786,7 +1225,7 @@ struct WindowsRecordingVideo::Impl {
     }
     item = nullptr;
   }
-  void prepare(const WindowsDisplayInfo& display) {
+  void prepare(const WindowsDisplayInfo& display, windows_cast::Sender* live) {
     frozen = display;
     com_ptr<IDXGIFactory4> factory;
     check_hresult(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())));
@@ -795,7 +1234,7 @@ struct WindowsRecordingVideo::Impl {
                                              IID_PPV_ARGS(adapter.put())));
     DXGI_ADAPTER_DESC1 desc{};
     check_hresult(adapter->GetDesc1(&desc));
-    const auto backend = qsv::backend(desc.VendorId);
+    backend = qsv::backend(desc.VendorId);
     if (backend == qsv::Backend::unsupported)
       throw failure(ErrorCode::unsupported_encoding, "hardware_hevc_unavailable", display.gpu_name);
     if (backend == qsv::Backend::intel && format.full)
@@ -806,28 +1245,21 @@ struct WindowsRecordingVideo::Impl {
                                     context.put()));
     context.as<ID3D11Multithread>()->SetMultithreadProtected(TRUE);
     converter.create(device.get(), format, display, mode.selection.local_pixels,
-                     backend == qsv::Backend::intel);
-    if (backend == qsv::Backend::intel) {
-      try {
-        intel = std::make_unique<qsv::Encoder>(device.get(), qsv::Format{
-            format.w, format.h, format.fps, format.hdr, format.p3, format.quality});
-      } catch (const qsv::Unavailable& error) {
-        throw failure(ErrorCode::unsupported_encoding, "intel_hevc_unavailable", error.what());
-      }
-    } else if (backend == qsv::Backend::nvidia) {
-      nvidia = std::make_unique<Nvidia>();
-      nvidia->create(device.get(), format, converter);
-    } else {
-      amd = std::make_unique<Amd>();
-      amd->create(device.get(), format);
-    }
+                     backend == qsv::Backend::intel, capture_options);
+    open_encoder(backend, live);
   }
-  static std::unique_ptr<Impl> configure(ResolvedRecording mode) {
+  static std::unique_ptr<Impl> configure(ResolvedRecording mode, windows_cast::Sender* live,
+                                         WindowsCaptureOptions options) {
+    const auto cast = mode.target == RecordingTarget::cast;
+    if (!valid_video_policy(mode))
+      throw failure(ErrorCode::invalid_input, "cast_settings");
     auto& selection = mode.selection;
     auto state = windows_query_recording_display(selection.display.id.value);
     if (!state) throw state.error();
     if (selection.display.capture_size_px != state.value().snapshot.capture_size_px)
       throw failure(ErrorCode::display_configuration_changed, "display_size");
+    if (cast && !matches_selected_display(selection.display, state.value(), false))
+      throw failure(ErrorCode::display_configuration_changed, "display_identity");
     if (incompatible_range(mode.format.range, state.value().snapshot.dynamic_range))
       throw failure(ErrorCode::display_configuration_changed, "display_range");
     auto roi = selection.local_pixels;
@@ -835,16 +1267,16 @@ struct WindowsRecordingVideo::Impl {
       throw failure(ErrorCode::invalid_input, "selection_out_of_bounds");
     for (;;) {
       try {
-        auto result = std::make_unique<Impl>(mode);
-        result->prepare(state.value());
+        auto result = std::make_unique<Impl>(mode, options);
+        result->prepare(state.value(), live);
         return result;
       } catch (...) {
         auto error = caught(ErrorCode::unsupported_encoding, "current_format");
-        if (mode.chroma != RecordingChroma::yuv444 || error.code != ErrorCode::unsupported_encoding)
+        if (cast || mode.chroma != RecordingChroma::yuv444 ||
+            error.code != ErrorCode::unsupported_encoding)
           throw error;
         error.safe_context["reason"] = "chroma_444";
-        mode.fallback = std::move(error);
-        mode.chroma = RecordingChroma::yuv420;
+        fallback_to_420(mode, std::move(error));
       }
     }
   }
@@ -863,6 +1295,10 @@ struct WindowsRecordingVideo::Impl {
                                          winrt::guid_of<capture::GraphicsCaptureItem>(),
                                          winrt::put_abi(item)));
     check_size(item.Size());
+    if (writer.live) {
+      queue->live = true;
+      queue->trace = writer.live->trace();
+    }
     item.Closed([state = queue, wake](auto&&, auto&&) noexcept {
       if (state->target_closed()) wake.notify();
     });
@@ -877,69 +1313,391 @@ struct WindowsRecordingVideo::Impl {
     } catch (const winrt::hresult_error&) {
     }
     start_session(session, access, border);
-  }
-  std::optional<RecordingClock::time_point> poll() {
-    frame = nullptr;
-    if (!pool) throw failure(ErrorCode::precondition_failed, "capture_closed");
-    std::lock_guard lock(queue->mutex);
-    while (!queue->pending.empty()) {
-      auto next = std::move(queue->pending.front());
-      queue->pending.pop_front();
-      check_size(next.ContentSize());
-      auto pts = next.SystemRelativeTime().count();
-      if (pts <= last_source) continue;
-      last_source = pts;
-      frame = std::move(next);
-      break;
+    if (writer.live) {
+      runtime_device = rt;
+      notify = wake;
+      if (matches_selected_display(mode.selection.display, frozen, true)) profile = read_profile(session);
+      using Status = winrt::Windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+      borderless_allowed = access.allowed && access.source == WindowsBorderlessAccess::Source::capability &&
+                           access.native_code == static_cast<std::uint32_t>(Status::Allowed);
     }
+  }
+  // Only the recording worker touches the sessions. The callback owns a
+  // distinct inbox per request, never an Impl or a pointer to the sender.
+  bool capture_open() const noexcept { return !queue->closed && (!scope_gate || scope_gate->open()); }
+  bool refresh_allowed(const CastVideoPlan& plan) const {
+    return writer.live && capture_open() && writer.live->eligible(plan) &&
+           capture_open() && request.current(plan, RecordingClock::now());
+  }
+  bool validated_refresh_allowed(const CastVideoPlan& plan, const windows_cast::CaptureEvidence* evidence) const {
+    if (!windows_cast::moonlight_continuity(plan)) return refresh_allowed(plan);
+    return evidence && capture_open() && writer.live->eligible(plan, evidence) && capture_open() &&
+           request.accepts(plan, *evidence, source_ticks, received, RecordingClock::now());
+  }
+  bool no_newer_primary(Ticks through, CaptureTime floor) const noexcept {
+    return queue->idle_after_discard([&](const Queue::Sample& sample) {
+      return primary_discard(sample.ticks, through, sample.received, floor);
+    });
+  }
+  bool check_refresh_source() {
+    if (!item || !session || !profile || read_profile(session) != profile) return false;
+    check_size(item.Size());
+    const auto current = windows_query_recording_display(frozen.monitor);
+    return current && same_refresh_display(frozen, current.value(), mode.selection.local_pixels);
+  }
+  void request_refresh(const CastVideoPlan& plan, CaptureTime floor) {
+    if (!writer.live || !profile || !notify || !runtime_device || !pool || frame ||
+        !no_newer_primary(last_source, floor) || !request.claim(plan, floor, RecordingClock::now())) return;
+    refresh.reset();
+    if (!refresh_allowed(plan)) return;
+    try {
+      if (!check_refresh_source()) return;
+      auto shot = std::make_unique<Refresh>();
+      shot->inbox->live = true;
+      shot->inbox->sequence = queue->sequence;
+      shot->inbox->floor = request.lower;
+      shot->inbox->trace = queue->trace;
+      shot->plan = plan;
+      shot->pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+          runtime_device, dx::DirectXPixelFormat::R16G16B16A16Float, 1, item.Size());
+      shot->pool.FrameArrived([state = shot->inbox, parent = queue, wake = *notify,
+                               expires = request.expires](auto&& source, auto&&) {
+        if (!parent->closed && state->receive(source, expires)) wake.notify();
+      });
+      shot->session = shot->pool.CreateCaptureSession(item);
+      if (!copy_profile(shot->session, *profile, borderless_allowed) ||
+          !no_newer_primary(last_source, floor) || !refresh_allowed(plan)) return;
+      shot->session.StartCapture();
+      if (read_profile(shot->session) != profile || !refresh_allowed(plan)) return;
+      refresh = std::move(shot);
+    } catch (...) {
+      // Optional refresh failures never fall back to a different monitor,
+      // pixel format or access request. The main session is still the source.
+      // Re-throw protection loss rather than treating it as an empty shot.
+      writer.live->require_protection();
+    }
+  }
+  bool poll_refresh() {
+    if (!refresh || !refresh_allowed(refresh->plan)) return false;
+    auto& inbox = *refresh->inbox;
+    Frame candidate{nullptr};
+    CaptureTime at{}, bounded{};
+    Ticks source{};
+    std::uint64_t order{};
+    {
+      std::lock_guard lock(inbox.mutex);
+      if (inbox.closed) return false;
+      if (inbox.pending.empty()) return true;  // Still within the one-shot deadline.
+      auto& sample = inbox.pending.front();
+      candidate = std::move(sample.frame);
+      source = sample.ticks;
+      at = sample.received;
+      bounded = sample.effective();
+      order = sample.sequence;
+      inbox.pending.clear();
+    }
+    auto reason = CastMetric::win_reject_stamp;
+    try {
+      if (source <= last_source) {
+        inbox.reject({CastMetric::win_reject_order}, true);
+        return false;
+      }
+      if (auto why = request.rejection(source, at, RecordingClock::now())) {
+        inbox.reject(why, true);
+        return false;
+      }
+      reason = CastMetric::win_reject_geometry;
+      check_size(candidate.ContentSize());
+      reason = CastMetric::win_reject_texture;
+      (void)texture(candidate, true);
+      reason = CastMetric::win_reject_profile;
+      if (read_profile(refresh->session) != profile || !check_refresh_source()) {
+        inbox.reject({reason}, true);
+        return false;
+      }
+      reason = CastMetric::win_reject_gate;
+      if (!refresh_allowed(refresh->plan)) {
+        inbox.reject({reason}, true);
+        return false;
+      }
+      if (!queue->select_shot(source, at, request.source_floor, &reason)) {
+        inbox.reject({reason}, true);
+        return false;
+      }
+      frame = std::move(candidate);
+      received = at;
+      effective = bounded;
+      source_ticks = source;
+      sequence = order;
+      from_refresh = true;
+      return true;
+    } catch (...) {
+      inbox.reject({reason}, true);
+      writer.live->require_protection();
+      return false;
+    }
+  }
+  std::optional<RecordingClock::time_point> poll(CaptureTime floor, bool local_only) {
+    if (frame) queue->reject({CastMetric::win_reject_unconsumed}, from_refresh);
+    frame = nullptr;
+    received = {};
+    if (std::exchange(from_refresh, false) || local_only) refresh.reset();
+    if (!pool) throw failure(ErrorCode::precondition_failed, "capture_closed");
+    {
+      std::lock_guard lock(queue->mutex);
+      if (writer.live) queue->floor = floor;
+      if (writer.live && local_only) queue->discard(CastMetric::win_reject_suspended);
+      while (!queue->pending.empty()) {
+        auto next = std::move(queue->pending.front());
+        queue->pending.pop_front();
+        Ticks pts;
+        auto reason = CastMetric::win_reject_stamp;
+        try {
+          pts = writer.live ? next.ticks : next.frame.SystemRelativeTime().count();
+          if (writer.live) {
+            if (auto why = capture_time_rejection(pts, next.received, floor)) {
+              queue->reject(why);
+              continue;
+            }
+          }
+          reason = CastMetric::win_reject_geometry;
+          check_size(next.frame.ContentSize());
+        } catch (...) {
+          queue->reject({reason});
+          throw;
+        }
+        if (pts <= last_source) {
+          queue->reject({CastMetric::win_reject_order});
+          continue;
+        }
+        if (frame && queue->trace) queue->trace->batch({{CastMetric::replaced}, {CastMetric::win_coalesced}});
+        if (!writer.live || !next.ahead()) last_source = pts;
+        source_ticks = pts;
+        if (writer.live) effective = next.effective();
+        sequence = next.sequence;
+        received = next.received;
+        frame = std::move(next.frame);
+        if (!writer.live) break;
+      }
+    }
+    if (refresh && (frame || !poll_refresh())) refresh.reset();
     if (!frame) {
       if (auto error = queue->take_failure()) throw std::move(*error);
       return {};
     }
     // WGC's SystemRelativeTime and MSVC steady_clock both use QPC since boot.
-    return RecordingClock::time_point{std::chrono::duration_cast<RecordingClock::duration>(
-        winrt::Windows::Foundation::TimeSpan{last_source})};
+    if (queue->trace) {
+      if (from_refresh) queue->trace->batch({{CastMetric::picked}, {CastMetric::win_shot_picked}});
+      else queue->trace->add(CastMetric::picked);
+    }
+    return writer.live ? effective : RecordingClock::time_point{std::chrono::duration_cast<RecordingClock::duration>(
+        winrt::Windows::Foundation::TimeSpan{source_ticks})};
   }
-  void submit(Ticks pts) {
-    if (!frame || pts < 0 || pts <= writer.last)
-      throw failure(ErrorCode::precondition_failed, "invalid_frame");
-    auto current = std::exchange(frame, nullptr);
-    auto access =
+  bool idle() const noexcept {
+    return !frame && queue->idle() && (!refresh || refresh->inbox->idle());
+  }
+  com_ptr<ID3D11Texture2D> texture(const Frame& current, bool supplementary = false) const {
+    const auto access =
         current.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
     com_ptr<ID3D11Texture2D> raw;
     check_hresult(access->GetInterface(IID_PPV_ARGS(raw.put())));
-    D3D11_TEXTURE2D_DESC td{};
-    raw->GetDesc(&td);
-    if (td.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
-        !contains_roi({static_cast<int>(td.Width), static_cast<int>(td.Height)},
-                      mode.selection.local_pixels))
+    D3D11_TEXTURE2D_DESC desc{};
+    raw->GetDesc(&desc);
+    const PixelSize size{static_cast<int>(desc.Width), static_cast<int>(desc.Height)};
+    if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || !contains_roi(size, mode.selection.local_pixels))
       throw failure(ErrorCode::unsupported_pixel_format, "capture_texture");
+    if (supplementary) {
+      com_ptr<ID3D11Device> owner;
+      raw->GetDevice(owner.put());
+      if (size != frozen.snapshot.capture_size_px || owner.get() != device.get())
+        throw failure(ErrorCode::display_configuration_changed, "refresh_texture");
+    }
+    return raw;
+  }
+  bool preserve(RetainedSurface next) {
+    return history.preserve(*writer.live, retained, next, [this] {
+      return Backup{converter.backup_surface(device.get(), context.get()), pixels};
+    });
+  }
+  bool restore(const CastVideoPlan& plan, RetainedSurface desired) {
+    if (retained == desired) return true;
+    auto* live = writer.live;
+    const auto backup = history.restore(*live, plan, desired);
+    if (!backup || !preserve(desired) || !idle() ||
+        !live->reusable_capture(plan, desired.revision)) return false;
+    converter.replace_surface(context.get(), backup.image.get());
+    retained = desired;
+    pixels = backup.proof;
+    return true;
+  }
+  bool has_frozen_capture(const CastVideoPlan& current, std::uint64_t tag) const {
+    return pixels && !pixels->submitted && retained.revision == tag && windows_cast::moonlight_continuity(current) &&
+           !blocked && attempted <= pixels->plan.revision && pixels->matches(retained, current);
+  }
+  // A failed optional shot must not overwrite the last authorized ROI.
+  // Stage into a temporary surface with the same converters and view formats.
+  bool convert_refresh(const Frame& current, const CastVideoPlan& plan, const windows_cast::CaptureEvidence* evidence,
+                       ShotConversion& shot) {
+    if (!refresh || !validated_refresh_allowed(plan, evidence)) return false;
+    shot.reason = CastMetric::win_reject_newer;
+    if (!no_newer_primary(last_source, request.source_floor)) return false;
+    try {
+      shot.reason = CastMetric::win_reject_texture;
+      auto raw = texture(current, true);
+      shot.reason = CastMetric::win_reject_conversion;
+      auto candidate = converter.candidate_surface(device.get());
+      shot.stage = ShotConversion::Stage::run;
+      candidate.run(device.get(), context.get(), raw.get(), format);
+      shot.stage = ShotConversion::Stage::converted;
+      if (queue->trace) queue->trace->batch({{CastMetric::convert}, {CastMetric::win_shot_convert}});
+      shot.reason = CastMetric::win_reject_profile;
+      if (read_profile(refresh->session) != profile || !check_refresh_source()) return false;
+      shot.reason = CastMetric::win_reject_history;
+      if (!preserve({plan.generation, plan.admission_revision})) return false;
+      shot.reason = CastMetric::win_reject_gate;
+      if (!validated_refresh_allowed(plan, evidence)) return false;
+      shot.reason = CastMetric::win_reject_newer;
+      if (!no_newer_primary(last_source, request.source_floor)) return false;
+      retained = {};
+      shot.reason = CastMetric::win_reject_conversion;
+      converter.replace_surface(context.get(), candidate.texture.get());
+      return true;
+    } catch (...) {
+      try {
+        writer.live->require_protection();
+      } catch (...) {
+        // Protection loss bypasses the caller's normal rejection path.
+        if (shot.stage == ShotConversion::Stage::run && queue->trace)
+          queue->trace->add(CastMetric::win_convert_error);
+        throw;
+      }
+      return false;
+    }
+  }
+  bool submit(Ticks pts, bool repeat_live_frame, const std::optional<CastVideoPlan>& plan,
+              std::uint64_t capture_revision, const windows_cast::CaptureEvidence* evidence) {
+    auto* live = writer.live;
+    const auto block = [&](CastMetric reason = CastMetric::win_repeat_block) {
+      if (live && live->trace()) {
+        if (repeat_live_frame && reason != CastMetric::win_repeat_block)
+          live->trace()->batch({{reason}, {CastMetric::win_repeat_block}});
+        else live->trace()->add(reason);
+      }
+      return false;
+    };
+    if (live) {
+      if (!plan) return block(CastMetric::win_pre_plan);
+      if (!capture_open()) return block(CastMetric::win_pre_gate);
+      if (!live->eligible(*plan, evidence)) return block(CastMetric::win_pre_plan);
+    }
+    if (repeat_live_frame) {
+      // Static WGC targets can stop issuing FrameArrived. Retain only the
+      // converted ROI on the GPU, never the original display surface.
+      if (!live || pts <= writer.last || !pool || !retained.generation) return block();
+      if (evidence) {
+        // Only a proof issued by the worker for these exact, still-current
+        // pixels may accompany a new marker. Check for arrivals again after
+        // any GPU backup or reconfiguration, just before staging the input.
+        if (!pixels || capture_revision != plan->admission_revision || !evidence->matches(*plan) ||
+            retained.generation != plan->generation || pts < pixels->first_pts ||
+            evidence->sequence() != pixels->evidence.sequence() ||
+            evidence->original() != pixels->evidence.original() ||
+            evidence->received() != pixels->evidence.received() || !idle()) return block();
+        const bool promotion = retained.revision != capture_revision;
+        if (promotion && (!windows_cast::moonlight_continuity(*plan) || !pixels->matches(retained, *plan) ||
+                          !preserve({plan->generation, capture_revision}))) return block();
+        check_size(item.Size());
+        return encode_retained(pts, *plan, [this, promotion] {
+          return capture_open() && (!promotion || check_refresh_source()) && capture_open() && idle();
+        }, pixels->submitted ? InputOrigin::repeat : InputOrigin::retry, evidence);
+      }
+      if (has_frozen_capture(*plan, capture_revision)) {
+        if (!idle() || pts < pixels->first_pts) return block();
+        check_size(item.Size());
+        const auto captured = pixels->plan;
+        return encode_retained(pts, captured, [this] { return capture_open() && idle(); }, InputOrigin::retry);
+      }
+      if (!plan->probe && !restore(*plan, {plan->generation, capture_revision})) return block();
+      auto current = [&] {
+        if (!capture_open() || !idle()) return false;
+        // Local probes may sample the surface but can never promote it.
+        if (plan->probe) return plan->suspended && !capture_revision;
+        return !plan->suspended && retained.matches(*plan, capture_revision,
+            live->reusable_capture(*plan, capture_revision));
+      };
+      if (!current()) return block();
+      check_size(item.Size());
+      if (!plan->probe && pixels && pixels->evidence.matches(*plan))
+        return encode_retained(pts, *plan, current, pixels->submitted ? InputOrigin::repeat : InputOrigin::retry);
+      return encode_converted(pts, plan, capture_revision, current, nullptr, InputOrigin::repeat);
+    }
+    if (!frame || pts < 0 || pts <= writer.last)
+      throw failure(ErrorCode::precondition_failed, "invalid_frame");
+    if (live && (capture_revision != plan->admission_revision || !evidence || !evidence->matches(*plan) ||
+                 evidence->sequence() != sequence || evidence->received() != received ||
+                 evidence->original() != capture_point(source_ticks)))
+      return block(CastMetric::win_pre_tag);
+    auto current = std::exchange(frame, nullptr);
+    if (from_refresh) {
+      ShotConversion shot;
+      const auto converted = live && convert_refresh(current, *plan, evidence, shot);
+      current = nullptr;
+      from_refresh = false;
+      refresh.reset();
+      if (!converted) {
+        queue->reject_shot(shot);
+        return false;
+      }
+      retain(*plan, pts, evidence);
+      return encode_retained(pts, *plan, [this] {
+        return capture_open() && no_newer_primary(last_source, request.source_floor);
+      });
+    }
+    com_ptr<ID3D11Texture2D> raw;
+    try {
+      raw = texture(current);
+    } catch (...) {
+      queue->reject({CastMetric::win_reject_texture});
+      throw;
+    }
+    if (live && !preserve({plan->generation, capture_revision})) {
+      queue->reject({CastMetric::win_reject_history});
+      return false;
+    }
     auto encode = [&] {
-      converter.run(device.get(), context.get(), raw.get(), format);
-      if (nvidia)
-        nvidia->send(format, converter, pts, writer);
-      else if (intel)
-        intel->send(converter.texture.get(), pts, intel_sink());
-      else
-        amd->send(format, converter, pts, writer);
+      retained = {};
+      pixels.reset();
+      try {
+        converter.run(device.get(), context.get(), raw.get(), format);
+      } catch (...) {
+        if (queue->trace) queue->trace->add(CastMetric::win_convert_error);
+        throw;
+      }
+      if (queue->trace) queue->trace->add(CastMetric::convert);
+      // Retain these pixels even if a plan race vetoes this submission.
+      if (live) {
+        retain(*plan, pts, evidence);
+        return encode_retained(pts, *plan, [this] { return capture_open(); });
+      }
+      return encode_converted(pts, plan);
     };
     try {
-      encode();
+      return encode();
     } catch (...) {
       auto reason = caught(ErrorCode::unsupported_encoding, "chroma_444");
-      if (!format.full || !nvidia || writer.last >= 0 || reason.code != ErrorCode::unsupported_encoding)
+      if (writer.live || !format.full || !nvidia || writer.last >= 0 ||
+          reason.code != ErrorCode::unsupported_encoding)
         throw;
       // CUDA map/register and NVENC rejection can first happen on a real
       // frame. Reuse its WGC surface and PTS before exposing the first frame.
       nvidia.reset();
       converter = {};
-      mode.fallback = std::move(reason);
-      mode.chroma = RecordingChroma::yuv420;
+      fallback_to_420(mode, std::move(reason));
       format = Format(mode);
-      converter.create(device.get(), format, frozen, mode.selection.local_pixels);
+      converter.create(device.get(), format, frozen, mode.selection.local_pixels, false, capture_options);
       nvidia = std::make_unique<Nvidia>();
       nvidia->create(device.get(), format, converter);
-      encode();
+      return encode();
     }
   }
 };
@@ -949,37 +1707,54 @@ WindowsRecordingVideo::~WindowsRecordingVideo() = default;
 const ResolvedRecording& WindowsRecordingVideo::actual_spec() const noexcept { return impl_->mode; }
 bool WindowsRecordingVideo::may_delay_output() const noexcept { return impl_->intel != nullptr; }
 
-Result<ResolvedRecording, Error> WindowsRecordingVideo::resolve(const RecordingQuery& query) {
+std::shared_ptr<CastSink> windows_recording_video_detail::capability_sink(RecordingTarget target) {
+  if (target == RecordingTarget::cast) return std::make_shared<CastQueue>();
+  return {};
+}
+
+Result<ResolvedRecording, Error> WindowsRecordingVideo::resolve(
+    const RecordingQuery& query, WindowsCaptureOptions options) {
   using Out = Result<ResolvedRecording, Error>;
   try {
-    ResolvedRecording mode{query.selection,
-                           query.format,
-                           query.format.chroma_preference == RecordingChromaPreference::prefer_444
-                               ? RecordingChroma::yuv444
-                               : RecordingChroma::yuv420,
-                           {},
-                           query.audio};
+    if (!valid_video_white(query.target, query.format.hdr_reference_white, query.cast_settings))
+      return Out::failure(failure(ErrorCode::invalid_input, "cast_settings"));
+    auto mode = video_policy(query);
     auto& roi = mode.selection.local_pixels;
     if (!contains_roi(mode.selection.display.capture_size_px, roi))
       return Out::failure(failure(ErrorCode::invalid_input, "selection_out_of_bounds"));
     roi.width &= ~1;
     roi.height &= ~1;
     if (roi.empty()) return Out::failure(failure(ErrorCode::invalid_input, "selection_too_small"));
-    return Out::success(Impl::configure(mode)->mode);
+    // Use the same rate-control mode and initial plan as the real launch.
+    // Only a movie query can fall back to a different chroma mode.
+    auto queue = capability_sink(mode.target);
+    std::optional<windows_cast::Sender> probe;
+    if (queue) probe.emplace(std::move(queue));
+    return Out::success(Impl::configure(mode, probe ? &*probe : nullptr, options)->mode);
   } catch (...) {
     return Out::failure(caught(ErrorCode::unsupported_encoding, "current_format"));
   }
 }
 Result<std::unique_ptr<WindowsRecordingVideo>, Error> WindowsRecordingVideo::open(
     const RecordingRequest& request, const std::filesystem::path& path,
-    windows_recording::WakeSignal wake, WindowsBorderlessAccess access, RecordingDiagnostic* border) {
+    windows_recording::WakeSignal wake, WindowsBorderlessAccess access, RecordingDiagnostic* border,
+    windows_cast::Sender* live, WindowsCaptureOptions options) {
   using Out = Result<std::unique_ptr<WindowsRecordingVideo>, Error>;
   try {
-    auto impl = Impl::configure(request.resolved);
-    try {
-      impl->writer.open(path, impl->format);
-    } catch (...) {
-      return Out::failure(caught(ErrorCode::path_not_writable, "video_open"));
+    if (bool(request.cast) != bool(live) || bool(live) != (request.resolved.target == RecordingTarget::cast))
+      return Out::failure(failure(ErrorCode::precondition_failed, "invalid_cast_sink"));
+    auto impl = Impl::configure(request.resolved, live, options);
+    impl->scope_gate = request.scope_gate;
+    if (live) {
+      // Configuration can block inside the driver. Recheck before WGC.
+      live->require_protection();
+      if (!live->active()) return Out::failure(failure(ErrorCode::capture_failed, "cast_closed"));
+    } else {
+      try {
+        impl->writer.open(path, impl->format);
+      } catch (...) {
+        return Out::failure(caught(ErrorCode::path_not_writable, "video_open"));
+      }
     }
     impl->start(wake, access, border);
     return Out::success(
@@ -988,18 +1763,67 @@ Result<std::unique_ptr<WindowsRecordingVideo>, Error> WindowsRecordingVideo::ope
     return Out::failure(caught(ErrorCode::capture_failed, "capture_start"));
   }
 }
-Result<std::optional<RecordingClock::time_point>, Error> WindowsRecordingVideo::poll_frame() {
+Result<std::optional<RecordingClock::time_point>, Error> WindowsRecordingVideo::poll_frame(
+    RecordingClock::time_point floor, bool local_only) {
   using Out = Result<std::optional<RecordingClock::time_point>, Error>;
   try {
-    return Out::success(impl_->poll());
+    return Out::success(impl_->poll(floor, local_only));
   } catch (...) {
     return Out::failure(caught(ErrorCode::capture_failed, "capture_frame"));
   }
 }
-Result<RecordingClock::time_point, Error> WindowsRecordingVideo::submit_frame(std::chrono::nanoseconds pts) {
+RecordingClock::time_point WindowsRecordingVideo::frame_original_at() const noexcept {
+  return impl_->frame && impl_->writer.live ? capture_point(impl_->source_ticks) : RecordingClock::time_point{};
+}
+RecordingClock::time_point WindowsRecordingVideo::frame_received_at() const noexcept {
+  return impl_->frame ? impl_->received : RecordingClock::time_point{};
+}
+std::uint64_t WindowsRecordingVideo::frame_sequence() const noexcept {
+  return impl_->frame ? impl_->sequence : 0;
+}
+void WindowsRecordingVideo::request_refresh(const CastVideoPlan& plan, RecordingClock::time_point floor) {
+  impl_->request_refresh(plan, floor);
+}
+void WindowsRecordingVideo::cancel_refresh() noexcept {
+  if (impl_->frame) impl_->queue->reject({CastMetric::win_reject_cancel}, impl_->from_refresh);
+  impl_->frame = nullptr;
+  impl_->received = {};
+  impl_->from_refresh = false;
+  impl_->refresh.reset();
+}
+void WindowsRecordingVideo::update_idle(const CastVideoPlan& plan) {
+  if (!plan.suspended || plan.probe || !impl_->writer.live || !impl_->writer.live->eligible(plan)) return;
+  cancel_refresh();
+  impl_->history = {};
+  impl_->pixels.reset();
+  (void)impl_->apply(plan);
+}
+bool WindowsRecordingVideo::has_surface() const noexcept {
+  return impl_->retained.generation && impl_->idle();
+}
+std::optional<windows_cast::CaptureEvidence> WindowsRecordingVideo::renewal(
+    const CastVideoPlan& plan, const windows_cast::CaptureAdmission& admission) const {
+  if (!impl_->writer.live || !impl_->capture_open() || !impl_->idle()) return {};
+  const auto proof = impl_->renewal(plan, admission);
+  if (!proof || (plan.admission_revision != impl_->retained.revision && !impl_->check_refresh_source())) return {};
+  return proof;
+}
+std::optional<std::uint64_t> WindowsRecordingVideo::retained_revision(const CastVideoPlan& plan) const {
+  if (!impl_->writer.live) return {};
+  const auto idle = impl_->idle();
+  if (idle && has_frozen_capture(plan, impl_->retained.revision)) return impl_->retained.revision;
+  return impl_->history.select(*impl_->writer.live, impl_->retained, plan, idle);
+}
+bool WindowsRecordingVideo::has_frozen_capture(const CastVideoPlan& plan, std::uint64_t capture_revision) const {
+  return impl_->has_frozen_capture(plan, capture_revision);
+}
+Result<RecordingClock::time_point, Error> WindowsRecordingVideo::submit_frame(
+    std::chrono::nanoseconds pts, bool repeat_live_frame, std::optional<CastVideoPlan> frozen,
+    std::uint64_t capture_revision, const windows_cast::CaptureEvidence* evidence) {
   using Out = Result<RecordingClock::time_point, Error>;
   try {
-    impl_->submit(media_ticks(pts));
+    if (!impl_->submit(media_ticks(pts), repeat_live_frame, frozen, capture_revision, evidence))
+      return Out::success(RecordingClock::time_point{});
     return Out::success(impl_->writer.accepted_at);
   } catch (...) {
     return Out::failure(caught(ErrorCode::capture_failed, "encode_frame"));
@@ -1017,13 +1841,9 @@ Result<WindowsRecordingVideo::Completion, Error> WindowsRecordingVideo::finish(
   using Out = Result<Completion, Error>;
   std::optional<Error> drain_failure;
   close_capture();
+  if (impl_->writer.live) return Out::success({impl_->writer.samples, {}});
   try {
-    if (impl_->nvidia)
-      impl_->nvidia->finish();
-    else if (impl_->intel)
-      impl_->intel->finish(impl_->intel_sink());
-    else
-      impl_->amd->finish();
+    impl_->drain();
   } catch (...) {
     auto error = caught(ErrorCode::capture_failed, "encoder_drain");
     // A delayed encoder may fail after handing off complete access units.

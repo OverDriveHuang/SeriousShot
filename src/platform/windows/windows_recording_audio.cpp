@@ -1,5 +1,7 @@
 #include "platform/windows/windows_recording_audio.hpp"
 #include "platform/windows/windows_recording_mp4.hpp"
+#include "platform/windows/windows_recording_sources_device.hpp"
+#include "platform/windows/windows_recording_spool.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -102,10 +104,70 @@ SourceState state_for(const Diagnostic& d) {
 struct Packet {
   UINT64 position{};
   Time time{};
+  std::optional<Time> capture_floor;
   UINT32 frames{};
   DWORD flags{};
   std::vector<float> samples;
+
+  PcmBlock finish(const Packet& next) {
+    // The next anchor bounds this packet, but never dates its samples.
+    const DeviceSpan span{position, next.position, {time, next.time}};
+    PcmBlock block{span.source_time, std::move(samples), DevicePacketTiming{span, position}};
+    block.capture_floor = capture_floor;
+    return block;
+  }
 };
+
+// ReleaseBuffer can fail after GetBuffer has already exposed samples. Keep
+// only clock evidence, independent of the confirmed anchors and PCM. Even
+// promotion from preview must not re-date a packet that the device retries.
+struct FailedRelease {
+  UINT64 first{UINT64_MAX}, end{};
+  UINT64 position{};
+  UINT32 frames{};
+  Time time{};
+  std::optional<Time> floor;
+
+  void constrain(Packet& packet) const {
+    // decode() already checked that this device span cannot overflow.
+    if (packet.position >= end || packet.position + packet.frames <= first) return;
+    if (packet.position == position && packet.frames == frames && packet.time == time &&
+        floor && packet.capture_floor) {
+      packet.capture_floor = std::min(*floor, *packet.capture_floor);
+    } else {
+      // An uncertain overlap remains usable in the movie, never in a cast.
+      packet.capture_floor.reset();
+    }
+  }
+
+  void remember(const Packet& packet, bool valid) {
+    if (!packet.frames) return;
+    // Bound storage even on repeated failures. Only an exact retry of the
+    // last failure can be identified inside the range of failed positions.
+    position = packet.position;
+    frames = packet.frames;
+    time = packet.time;
+    first = std::min(first, position);
+    end = std::max(end, position + std::min<UINT64>(frames, UINT64_MAX - position));
+    floor = valid ? packet.capture_floor : std::nullopt;
+  }
+};
+
+// The retry token intentionally owns neither an IMMDevice nor an audio client.
+struct EndpointIdentity final : RecordingSourceIdentity {
+  explicit EndpointIdentity(Source id) : source(id) {}
+  Source source;
+  std::wstring id;
+};
+
+struct CancelledOpen {};
+
+void still_wanted(const source_device::Callbacks* callbacks) {
+  if (!callbacks) return;
+  const auto mode = callbacks->mode();
+  if (mode != source_device::Mode::preview && mode != source_device::Mode::recording)
+    throw CancelledOpen{};
+}
 
 // All COM interfaces, including the silent loopback driver and borrowed
 // capture buffers, stay on the endpoint's own MTA thread.
@@ -119,8 +181,10 @@ class Endpoint {
   Point poll_start{};
   Time poll_interval{};
 
-  void open(bool start, const AudioCapture::ClientFactory& factory = {}) {
+  void open(bool start, const AudioCapture::ClientFactory& factory = {},
+            const source_device::Callbacks* callbacks = nullptr, const EndpointIdentity* retry = nullptr) {
     const bool system = source == Source::system;
+    still_wanted(callbacks);
     if (factory) {
       capture.Attach(factory(source));
       if (!capture) throw problem(source, "packet_format");
@@ -136,8 +200,21 @@ class Endpoint {
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devices)),
         "enumerator");
     ComPtr<IMMDevice> device;
-    require_api(devices->GetDefaultAudioEndpoint(system ? eRender : eCapture, eConsole, &device),
-                "default_device");
+    still_wanted(callbacks);
+    if (retry)
+      require_api(devices->GetDevice(retry->id.c_str(), &device), "default_device");
+    else
+      require_api(devices->GetDefaultAudioEndpoint(system ? eRender : eCapture, eConsole, &device),
+                  "default_device");
+    if (callbacks) {
+      LPWSTR raw_id{};
+      require_api(device->GetId(&raw_id), "default_device");
+      std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(raw_id, CoTaskMemFree);
+      if (!raw_id || !*raw_id || (retry && retry->id != raw_id))
+        throw native_failure(source, AUDCLNT_E_DEVICE_INVALIDATED, "default_device");
+      identity->id = raw_id;
+      still_wanted(callbacks);
+    }
     require_api(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr, &client),
                 "capture_activate");
     WAVEFORMATEX* raw = nullptr;
@@ -168,32 +245,54 @@ class Endpoint {
       return;
     }
     if (system) downmix = SystemDownmix(channels, mask);
-    constexpr REFERENCE_TIME buffer = 2'000'000;
+    still_wanted(callbacks);
     require_api(client->Initialize(AUDCLNT_SHAREMODE_SHARED, system ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0,
                                    buffer, 0, raw, nullptr), "capture_initialize");
     require_api(client->GetService(IID_PPV_ARGS(&capture)), "capture_service");
     REFERENCE_TIME period{};
     require_api(client->GetDevicePeriod(&period, nullptr), "device_period");
     require_api(client->GetBufferSize(&capture_capacity), "capture_size");
-    auto capacity = capture_capacity;
     if (system) {
-      // An idle render engine may send no loopback packets at all. Only
-      // actual captured packets establish silence/coverage.
-      require_api(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr, &driver),
-                  "render_activate");
-      require_api(driver->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, buffer, 0, raw, nullptr),
-                  "render_initialize");
-      require_api(driver->GetBufferSize(&render_capacity), "render_size");
-      require_api(driver->GetService(IID_PPV_ARGS(&render)), "render_service");
-      feed();
-      require_api(driver->Start(), "render_start");
-      driver_started = true;
-      capacity = std::min(capacity, render_capacity);
+      // Keep the exact endpoint for promotion. Preview needs no render
+      // stream. A movie or cast still drives idle loopback with silence.
+      render_device = std::move(device);
+      render_format = std::move(format);
+      if (!callbacks || callbacks->mode() == source_device::Mode::recording)
+        start_driver(callbacks);
     }
-    const auto half_buffer = std::chrono::milliseconds(500LL * capacity / rate);
-    interval = std::clamp(std::min(std::chrono::milliseconds(period / 10'000), half_buffer), 1ms, 10ms);
+    const auto half_buffer = std::chrono::milliseconds(500LL * capture_capacity / rate);
+    interval = std::clamp(std::min({interval, std::chrono::milliseconds(period / 10'000), half_buffer}), 1ms, 10ms);
+    still_wanted(callbacks);
     require_api(client->Start(), "capture_start");
     client_started = true;
+  }
+
+  std::shared_ptr<EndpointIdentity> identity{std::make_shared<EndpointIdentity>(source)};
+
+  void start_driver(const source_device::Callbacks* callbacks) {
+    if (!render_device || driver_started) return;
+    still_wanted(callbacks);
+    require_api(render_device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr, &driver),
+                "render_activate");
+    require_api(driver->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, buffer, 0, render_format.get(), nullptr),
+                "render_initialize");
+    require_api(driver->GetBufferSize(&render_capacity), "render_size");
+    require_api(driver->GetService(IID_PPV_ARGS(&render)), "render_service");
+    still_wanted(callbacks);
+    feed();
+    still_wanted(callbacks);
+    require_api(driver->Start(), "render_start");
+    driver_started = true;
+    interval = std::clamp(std::chrono::milliseconds(500LL * render_capacity / rate), 1ms, interval);
+    render_device.Reset();
+    render_format.reset();
+  }
+
+  void reset_clock() {
+    previous.reset();
+    last_clock = {};
+    poll_start = {};
+    poll_interval = {};
   }
 
   void stop(const auto& report) {
@@ -228,6 +327,7 @@ class Endpoint {
     auto hr = require_api(capture->GetBuffer(&bytes, &packet.frames, &packet.flags, &packet.position, &qpc),
                           "capture_get_buffer");
     if (hr == AUDCLNT_S_BUFFER_EMPTY) return {};
+    const auto received = RecordingClock::now();
     struct Lease {
       IAudioCaptureClient* owner;
       UINT32 frames;
@@ -237,7 +337,8 @@ class Endpoint {
     bool valid = packet.frames != 0;
     if (valid) {
       try {
-        decode(packet, bytes, qpc);
+        decode(packet, bytes, qpc, received);
+        failed_release.constrain(packet);
         if (auto d = discontinuity(packet)) {
           broken = true;
           report(describe(std::move(*d), &packet));
@@ -254,6 +355,7 @@ class Endpoint {
     try {
       require_api(capture->ReleaseBuffer(packet.frames), "capture_release_buffer");
     } catch (Diagnostic& d) {
+      failed_release.remember(packet, valid);
       if (broken) d.kind = Diagnostic::Kind::cleanup;
       throw describe(std::move(d), &packet);
     }
@@ -287,11 +389,11 @@ class Endpoint {
     return hr;
   }
 
-  void decode(Packet& packet, const BYTE* bytes, UINT64 qpc) {
+  void decode(Packet& packet, const BYTE* bytes, UINT64 qpc, Point received) {
     if ((packet.flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || !qpc || qpc > INT64_MAX / 100)
       throw problem(source, "packet_time");
     packet.time = Time(qpc * 100);  // WASAPI QPC in 100 ns, same epoch as MSVC steady_clock.
-    auto ahead = Point(packet.time) - RecordingClock::now();
+    auto ahead = Point(packet.time) - received;
     if (ahead > fresh) {
       auto d = problem(source, "future_clock");
       d.observed = Time(ahead).count();
@@ -304,6 +406,9 @@ class Endpoint {
       d.expected = last_clock.count();
       throw d;
     }
+    // Keep the earliest evidence even for silent packets and QPCs slightly
+    // ahead of the host. Neither clipping nor later delivery can advance it.
+    packet.capture_floor = std::min(packet.time, Time(received.time_since_epoch()));
     const bool silent = packet.flags & AUDCLNT_BUFFERFLAGS_SILENT;
     if (packet.frames > capture_capacity || packet.position > UINT64_MAX - packet.frames || (!bytes && !silent))
       throw problem(source, "packet_format");
@@ -354,10 +459,14 @@ class Endpoint {
   }
 
   SystemDownmix downmix;
+  FailedRelease failed_release;
   unsigned channels{};
   bool floating{}, driver_started{}, client_started{};
   Time last_clock{};
   UINT32 capture_capacity{}, render_capacity{};
+  static constexpr REFERENCE_TIME buffer = 2'000'000;
+  ComPtr<IMMDevice> render_device;
+  std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> render_format{nullptr, CoTaskMemFree};
   ComPtr<IAudioClient> client, driver;
   ComPtr<IAudioCaptureClient> capture;
   ComPtr<IAudioRenderClient> render;
@@ -400,6 +509,87 @@ RecordingAudioStatus probe_audio_source(RecordingAudioSource which, RecordingDia
     if (problem_out) *problem_out = std::move(d);
     return status;
   }
+}
+
+void source_device::run(Source source, const AudioCapture::ClientFactory& factory,
+                        const std::shared_ptr<const RecordingSourceIdentity>& expected,
+                        const Callbacks& callbacks) {
+  using Error = RecordingSourceError;
+  const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  {
+    Endpoint endpoint(source);
+    auto report = [&](Diagnostic fact) { callbacks.problem(std::move(fact), Error::none); };
+    bool started = false;
+    try {
+      if (FAILED(com)) throw native_failure(source, com, "com_initialize");
+      const auto* retry = dynamic_cast<const EndpointIdentity*>(expected.get());
+      if (expected && (!expected->retry_valid() || !retry || retry->source != source ||
+                       retry->id.empty() != bool(factory)))
+        throw native_failure(source, AUDCLNT_E_DEVICE_INVALIDATED, "default_device");
+      endpoint.open(true, factory, &callbacks, retry);
+      if (expected && !expected->retry_valid())
+        throw native_failure(source, AUDCLNT_E_DEVICE_INVALIDATED, "default_device");
+      if (!callbacks.started(endpoint.identity, endpoint.rate)) throw CancelledOpen{};
+      started = true;
+      bool promoted = false;
+      for (;;) {
+        const auto mode = callbacks.mode();
+        if (mode == Mode::stop) break;
+        if (mode == Mode::recording && !promoted) {
+          endpoint.reset_clock();
+          endpoint.start_driver(&callbacks);
+          promoted = true;
+        }
+        if (mode == Mode::drain && !promoted) break;
+        const auto now = RecordingClock::now();
+        if (endpoint.poll_start != Point{}) endpoint.poll_interval = now - endpoint.poll_start;
+        endpoint.poll_start = now;
+        unsigned count = 0;
+        try {
+          if (mode == Mode::recording) endpoint.feed();
+          if (mode == Mode::preview) callbacks.preview(0);
+          for (; count < 64 && callbacks.mode() == mode; ++count) {
+            auto next = endpoint.read(report);
+            if (!next) break;
+            if (mode == Mode::preview) {
+              callbacks.preview(peak_for(next->samples).value_or(0.f));
+              next->samples.clear();
+            } else if (endpoint.previous) {
+              callbacks.pcm(endpoint.previous->finish(*next));
+            }
+            endpoint.previous = std::move(next);
+          }
+        } catch (Diagnostic& fact) {
+          // A temporary buffer failure does not change the selected endpoint.
+          // Keep the last confirmed QPC, but never bridge PCM across a missing
+          // anchor or advance the clock on a failed ReleaseBuffer.
+          if (fact.hresult != static_cast<std::uint32_t>(AUDCLNT_E_BUFFER_ERROR)) throw;
+          report(endpoint.describe(std::move(fact)));
+          endpoint.previous.reset();
+        }
+        if (count < 64) callbacks.wait(endpoint.interval);
+      }
+    } catch (const CancelledOpen&) {
+      // Lost the selection or generation during an asynchronous open.
+    } catch (Diagnostic& fact) {
+      // The failure may outlive the UI ticket or even the media drain. Mark
+      // this exact owner before handing off any fallible/filtered callbacks.
+      endpoint.identity->invalidate_retry();
+      const auto state = state_for(fact);
+      callbacks.problem(endpoint.describe(std::move(fact)),
+          state == SourceState::unauthorized ? Error::permission_denied :
+          state == SourceState::disconnected ? Error::disconnected :
+          started ? Error::interrupted : Error::unavailable);
+    } catch (...) {
+      endpoint.identity->invalidate_retry();
+      callbacks.problem(problem(source, "pcm_rejected"), Error::unavailable);
+    }
+    endpoint.stop([&](Diagnostic fact) {
+      endpoint.identity->invalidate_retry();
+      report(std::move(fact));
+    });
+  }
+  if (SUCCEEDED(com)) CoUninitialize();
 }
 
 struct AudioCapture::Impl {
@@ -459,10 +649,7 @@ struct AudioCapture::Impl {
   void admit(Lane& input, const Packet& next, std::optional<Packet>& previous) {
     auto now = RecordingClock::now();
     std::optional<PcmBlock> block;
-    if (previous) {
-      DeviceSpan span{previous->position, next.position, {previous->time, next.time}};
-      block = PcmBlock{span.source_time, std::move(previous->samples), DevicePacketTiming{span, previous->position}};
-    }
+    if (previous) block = previous->finish(next);
     std::lock_guard lock(mutex);
     if (closed) return;
     if (!ready) {
@@ -716,14 +903,46 @@ void check(HRESULT hr, const char* stage, Location origin = Location::current())
   throw ApiError{std::move(d), std::format("{} (HRESULT 0x{:08X})", stage, static_cast<unsigned>(hr))};
 }
 
+struct PcmFiles {
+  Path dir;
+  std::vector<Path> raw;
+  std::optional<spool::Sources> sources;
+
+  void ensure_directory(const Path& video) {
+    if (!dir.empty()) return;
+    Path path = video;
+    path += L".audio";
+    std::error_code ec;
+    if (!std::filesystem::create_directory(path, ec))
+      throw std::runtime_error("Cannot create private PCM scratch directory");
+    dir = std::move(path);
+  }
+
+  ~PcmFiles() {
+    std::error_code ec;
+    for (auto& path : raw) std::filesystem::remove(path, ec);
+    if (sources) {
+      for (const auto& lane : *sources)
+        if (!lane.path.empty()) std::filesystem::remove(lane.path, ec);
+    }
+    if (!dir.empty()) std::filesystem::remove(dir, ec);
+  }
+};
+
 struct Encoder {
   ComPtr<IMFSinkWriter> sink;
   DWORD stream{};
   std::ifstream pcm;
+  std::optional<spool::Reader> reader;
   unsigned channels;
-  Encoder(const Path& input, const Path& path, unsigned channel_count) : channels(channel_count) {
-    pcm.exceptions(std::ios::failbit | std::ios::badbit);
-    pcm.open(input, std::ios::binary);
+  Encoder(const PcmFiles& files, size_t index, const Path& path, const Track& track, FrameIndex frames)
+      : channels(track.channels) {
+    if (files.sources) {
+      reader.emplace(*files.sources, track.kind, frames);
+    } else {
+      pcm.exceptions(std::ios::failbit | std::ios::badbit);
+      pcm.open(files.raw[index], std::ios::binary);
+    }
     ComPtr<IMFAttributes> attrs;
     check(MFCreateAttributes(&attrs, 1), "AAC attributes");
     check(attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE), "AAC offline encoding");
@@ -761,7 +980,8 @@ struct Encoder {
     BYTE* data{};
     check(buffer->Lock(&data, nullptr, nullptr), "AAC lock");
     try {
-      pcm.read(reinterpret_cast<char*>(data), length);
+      if (reader) reader->read(offset, count, reinterpret_cast<short*>(data));
+      else pcm.read(reinterpret_cast<char*>(data), length);
     } catch (...) {
       buffer->Unlock();
       throw;
@@ -772,16 +992,6 @@ struct Encoder {
     check(sample->SetSampleTime(ticks(offset)), "AAC time");
     check(sample->SetSampleDuration(ticks(offset + count) - ticks(offset)), "AAC duration");
     check(sink->WriteSample(stream, sample.Get()), "AAC write");
-  }
-};
-
-struct PcmFiles {
-  Path dir;
-  std::vector<Path> raw;
-  ~PcmFiles() {
-    std::error_code ec;
-    for (auto& path : raw) std::filesystem::remove(path, ec);
-    if (!dir.empty()) std::filesystem::remove(dir, ec);
   }
 };
 
@@ -855,7 +1065,7 @@ struct EncodingPass {
     auto mf = SUCCEEDED(com) ? MFStartup(MF_VERSION) : com;
     try {
       check(mf, "AAC worker startup");
-      encoder.emplace(files->raw[index], aac[index], tracks[index].channels);
+      encoder.emplace(*files, index, aac[index], tracks[index], frames);
       encode(index, *encoder);
     } catch (ApiError& e) {
       fail(std::move(e.fault), std::move(e.detail));
@@ -945,6 +1155,8 @@ struct AudioWriter::Impl {
   std::condition_variable changed;
   std::deque<Batch> pending;
   FrameIndex accepted{}, written{};
+  // Absolute cursors include all-off ranges. Only queued payloads occupy RAM.
+  size_t queued_frames{};
   std::optional<std::string> error;
   std::optional<Diagnostic> pcm_fault, encoding_fault;
   RecordingClock::time_point deadline;
@@ -955,7 +1167,7 @@ struct AudioWriter::Impl {
     if (tracks.empty() || sealed || error || pending.size() >= options.pcm_capacity_batches) return 0;
     // Track layout is fixed. At most five floats per frame across all
     // selected tracks, or 960,000 bytes of samples at the default capacity.
-    return options.pcm_capacity_frames - static_cast<size_t>(accepted - written);
+    return options.pcm_capacity_frames - queued_frames;
   }
 
   void wake_failure() noexcept {
@@ -988,30 +1200,45 @@ struct AudioWriter::Impl {
         // Keep a slot charged while conversion and file I/O run unlocked.
         auto batch = std::move(pending.front());
         lock.unlock();
-        for (track = 0; track < tracks.size(); ++track) {
+        // In dynamic mode only the independent sources are spooled. Mix is
+        // reconstructed from float samples at the final, possibly earlier cut.
+        for (track = files->sources ? 1 : 0; track < tracks.size(); ++track) {
           const auto& data = batch.interleaved[track];
-          buffer.resize(data.size());
-          std::ranges::transform(data, buffer.begin(), [](float v) {
-            return static_cast<short>(std::lround(std::clamp(v, -1.f, 1.f) * 32767.f));
-          });
+          if (files->sources && (!(batch.active_mask & (1u << (track - 1))) ||
+                                 std::ranges::all_of(data, [](float v) { return v == 0.f; }))) continue;
           if (options.before_pcm_write) {
             options.before_pcm_write(tracks[track].kind, batch.first_frame);
             std::lock_guard check_timeout(mutex);
             if (error) break;
           }
-          auto& file = pcm[track];
-          file.write(reinterpret_cast<const char*>(buffer.data()), buffer.size() * sizeof(short));
-          file.flush();
+          if (files->sources) {
+            files->ensure_directory(video);
+            auto lane = static_cast<unsigned>(track - 1);
+            (*files->sources)[lane].append(pcm[lane], files->dir, lane, batch.first_frame, batch.frame_count, data);
+          } else {
+            buffer.resize(data.size());
+            std::ranges::transform(data, buffer.begin(), spool::Reader::quantize);
+            auto& file = pcm[track];
+            file.write(reinterpret_cast<const char*>(buffer.data()), buffer.size() * sizeof(short));
+            file.flush();
+          }
           std::lock_guard progress(mutex);
           if (error) break;
           deadline = RecordingClock::now() + options.stall_timeout;
-          if (track + 1 == tracks.size()) {
-            written += batch.frame_count;
-            pending.pop_front();
-          }
         }
+        lock.lock();
+        if (error) break;
+        queued_frames -= batch.frame_count;
+        pending.pop_front();
+        // Include the following proved silent run only after every lane of
+        // this batch has flushed. A later failed batch never advances this.
+        written = pending.empty() ? accepted : pending.front().first_frame;
+        deadline = RecordingClock::now() + options.stall_timeout;
       }
-      for (track = 0; track < pcm.size(); ++track) pcm[track].close();
+      for (size_t i = 0; i < pcm.size(); ++i) {
+        track = files->sources ? i + 1 : i;
+        if (pcm[i].is_open()) pcm[i].close();
+      }
     } catch (const std::exception& e) {
       auto d = writer_fault(true);
       auto name = track < tracks.size() ? tracks[track].name : std::string_view{};
@@ -1035,19 +1262,22 @@ AudioWriter::AudioWriter(const Path& video, std::span<const Track> tracks, Encod
   impl_->video = video;
   impl_->tracks.assign(tracks.begin(), tracks.end());
   if (tracks.empty()) return;
-  Path dir = video;
-  dir += L".audio";
-  if (!std::filesystem::create_directory(dir))
-    throw std::runtime_error("PCM scratch directory already exists");
-  impl_->files->dir = dir;
+  impl_->files->ensure_directory(video);
   for (size_t i = 0; i < tracks.size(); ++i) {
     auto name = std::to_wstring(i);
-    impl_->files->raw.push_back(dir / (name + L".pcm"));
+    impl_->files->raw.push_back(impl_->files->dir / (name + L".pcm"));
     auto& file = impl_->pcm.emplace_back();
     file.exceptions(std::ios::failbit | std::ios::badbit);
     file.open(impl_->files->raw.back(), std::ios::out | std::ios::binary | std::ios::trunc);
   }
   impl_->pcm_worker = std::jthread([state = impl_.get()] { state->run_pcm(); });
+}
+AudioWriter::AudioWriter(const Path& video, EncodingOptions options) : impl_(std::make_unique<Impl>()) {
+  impl_->options = std::move(options);
+  impl_->video = video;
+  impl_->tracks = recording_media::tracks_for({true, true});
+  impl_->files->sources.emplace();
+  impl_->pcm.resize(2);
 }
 AudioWriter::~AudioWriter() { drain(); }
 
@@ -1058,13 +1288,15 @@ void AudioWriter::note_video_pts(Time pts) {
   times.push_back(pts);
 }
 
-void AudioWriter::retain_video_prefix(std::size_t samples, recording_media::Timeline& timeline) {
-  auto& times = impl_->video_pts;
-  if (!samples || samples > times.size() || !timeline.cutoff())
-    throw std::logic_error("Invalid HEVC prefix");
-  if (samples == times.size()) return;
-  auto remaining = times[samples];
-  times.resize(samples);
+namespace {
+FrameIndex pcm_frames(Time duration) {
+  if (duration <= Time{}) throw std::logic_error("Invalid PCM duration");
+  const auto ns = static_cast<FrameIndex>(duration.count());
+  return ns / 1'000'000'000 * audio_sample_rate +
+         (ns % 1'000'000'000 * audio_sample_rate + 999'999'999) / 1'000'000'000;
+}
+
+void retain_prefix(Time remaining, recording_media::Timeline& timeline) {
   for (const auto& interval : timeline.intervals(*timeline.cutoff())) {
     if (remaining <= interval.end - interval.begin) {
       timeline.stop(interval.begin + remaining);
@@ -1072,6 +1304,26 @@ void AudioWriter::retain_video_prefix(std::size_t samples, recording_media::Time
     }
     remaining -= interval.end - interval.begin;
   }
+}
+}  // namespace
+
+void AudioWriter::retain_video_prefix(std::size_t samples, recording_media::Timeline& timeline) {
+  auto& times = impl_->video_pts;
+  if (!samples || samples > times.size() || !timeline.cutoff())
+    throw std::logic_error("Invalid HEVC prefix");
+  if (samples == times.size()) return;
+  retain_prefix(times[samples], timeline);
+  times.resize(samples);
+}
+
+void AudioWriter::retain_audio_prefix(FrameIndex frames, recording_media::Timeline& timeline) {
+  if (!timeline.cutoff()) throw std::logic_error("Missing PCM cutoff");
+  const auto duration = timeline.elapsed(*timeline.cutoff());
+  if (duration <= Time{} || frames >= pcm_frames(duration)) return;
+  const auto seconds = frames / audio_sample_rate;
+  const auto remaining = std::chrono::seconds{static_cast<Time::rep>(seconds)} +
+      Time{static_cast<Time::rep>((frames % audio_sample_rate) * 1'000'000'000 / audio_sample_rate)};
+  retain_prefix(remaining, timeline);
 }
 
 size_t AudioWriter::writable_frames() const {
@@ -1091,11 +1343,20 @@ FrameIndex AudioWriter::written_frames() const {
 
 FrameIndex AudioWriter::recoverable_frames() const { return impl_->recoverable; }
 
+void AudioWriter::advance_silence(FrameIndex cursor) {
+  std::lock_guard lock(impl_->mutex);
+  if (impl_->error) throw std::runtime_error(*impl_->error);
+  if (!impl_->files->sources || impl_->sealed || cursor < impl_->accepted)
+    throw std::logic_error("Invalid silent PCM cursor");
+  impl_->accepted = cursor;
+  if (impl_->pending.empty()) impl_->written = cursor;
+}
+
 void AudioWriter::write(Batch batch) {
   std::unique_lock lock(impl_->mutex);
   if (impl_->error) throw std::runtime_error(*impl_->error);
   if (impl_->sealed) throw std::logic_error("PCM already sealed");
-  if (!batch.frame_count || batch.first_frame != impl_->accepted ||
+  if (!batch.frame_count || batch.frame_count > UINT64_MAX - impl_->accepted || batch.first_frame != impl_->accepted ||
       batch.interleaved.size() != impl_->tracks.size())
     throw std::runtime_error("Inconsistent PCM batch");
   if (batch.frame_count > impl_->writable_locked()) throw std::runtime_error("PCM queue full");
@@ -1103,8 +1364,15 @@ void AudioWriter::write(Batch batch) {
     if (batch.interleaved[i].size() != batch.frame_count * impl_->tracks[i].channels)
       throw std::runtime_error("Invalid PCM sample count");
   }
+  if (impl_->files->sources) {
+    const auto mask = (batch.source_generation[0] ? 1u : 0u) | (batch.source_generation[1] ? 2u : 0u);
+    if (batch.active_mask != mask) throw std::logic_error("Invalid PCM generation mask");
+    if (!impl_->pcm_worker.joinable())
+      impl_->pcm_worker = std::jthread([state = impl_.get()] { state->run_pcm(); });
+  }
   impl_->pending.push_back(std::move(batch));
   impl_->accepted += impl_->pending.back().frame_count;
+  impl_->queued_frames += impl_->pending.back().frame_count;
   if (impl_->pending.size() == 1) impl_->deadline = RecordingClock::now() + impl_->options.stall_timeout;
   lock.unlock();
   impl_->changed.notify_one();
@@ -1136,9 +1404,12 @@ std::optional<RecordingDiagnostic> AudioWriter::encoding_fault() const {
 }
 
 void AudioWriter::drain() {
-  if (!impl_->pcm_worker.joinable()) return;
   std::unique_lock lock(impl_->mutex);
   impl_->sealed = true;
+  if (!impl_->pcm_worker.joinable()) {
+    impl_->done = true;
+    return;
+  }
   if (impl_->pending.empty()) impl_->deadline = RecordingClock::now() + impl_->options.stall_timeout;
   impl_->changed.notify_one();
   while (!impl_->done && !impl_->error) {
@@ -1156,25 +1427,43 @@ void AudioWriter::drain() {
 }
 
 std::optional<std::string> AudioWriter::finish(const Path& destination, Time duration, FrameIndex frames) {
+  return finish_impl(destination, duration, frames, std::nullopt);
+}
+
+std::optional<std::string> AudioWriter::finish(const Path& destination, Time duration, FrameIndex frames,
+                                               Selection used) {
+  return finish_impl(destination, duration, frames, used);
+}
+
+std::optional<std::string> AudioWriter::finish_impl(const Path& destination, Time duration, FrameIndex frames,
+                                                    std::optional<Selection> used) {
   impl_->recoverable = 0;
   impl_->encoding_fault.reset();
   try {
     drain();
-    if (!impl_->tracks.empty() && (!frames || frames > impl_->written))
-      throw std::runtime_error("Missing PCM coverage at final cutoff");
+    if (used.has_value() != impl_->files->sources.has_value())
+      throw std::logic_error("Wrong PCM layout mode");
     auto pass = std::make_shared<EncodingPass>();
     pass->files = impl_->files;
     pass->options.stall_timeout = impl_->options.stall_timeout;
     pass->options.before_submit = impl_->options.before_submit;
-    pass->tracks = impl_->tracks;
+    pass->tracks = used ? recording_media::tracks_for(*used) : impl_->tracks;
+    if (used && frames != (pass->tracks.empty() ? 0 : pcm_frames(duration)))
+      throw std::logic_error("PCM duration does not match final track layout");
+    if (!pass->tracks.empty() && (!frames || frames > impl_->written))
+      throw std::runtime_error("Missing PCM coverage at final cutoff");
     pass->frames = frames;
     auto prefix = std::to_wstring(++impl_->pass) + L"-";
-    for (size_t i = 0; i < impl_->tracks.size(); ++i)
-      pass->aac.push_back(impl_->files->dir / (prefix + std::to_wstring(i) + L".m4a"));
     if (!pass->tracks.empty()) {
+      // A positive activation shorter than a sample can still require an
+      // all-silent AAC track even though no source file was ever created.
+      impl_->files->ensure_directory(impl_->video);
+      for (size_t i = 0; i < pass->tracks.size(); ++i)
+        pass->aac.push_back(impl_->files->dir / (prefix + std::to_wstring(i) + L".m4a"));
       if (auto error = run_pass(pass, impl_->recoverable, impl_->workers, impl_->encoding_fault)) return error;
     }
-    assemble_mp4(impl_->video, destination, duration, frames, impl_->tracks, pass->aac, impl_->video_pts);
+    assemble_mp4(impl_->video, destination, duration, frames, pass->tracks, pass->aac, impl_->video_pts);
+    if (used) verify_mp4_layout(destination, duration, frames, pass->tracks);
     return {};
   } catch (const std::exception& ex) {
     if (!impl_->encoding_fault) impl_->encoding_fault = writer_fault(false);

@@ -15,19 +15,12 @@ class RecordingBackend final : public RecordingPort {
  public:
   void resolve(RecordingQuery query, ResolveCompletion completion) override {
     if (defer_queries) {
-      pending.emplace_back(query, std::move(completion));
+      (query.target == RecordingTarget::movie ? pending : cast_pending).emplace_back(query, std::move(completion));
       return;
     }
     const auto chroma = query.format.chroma_preference == RecordingChromaPreference::prefer_444
         ? RecordingChroma::yuv444 : RecordingChroma::yuv420;
-    const bool permission_needed = query.audio.microphone && !microphone_allowed;
-    QTimer::singleShot(0, qApp, [query, completion = std::move(completion), chroma, permission_needed] {
-      if (permission_needed) {
-        completion(query.id, Result<ResolvedRecording, Error>::failure(
-            {ErrorCode::permission_denied, "test", Retryability::after_user_action,
-             {{"reason", "microphone_permission_required"}}}));
-        return;
-      }
+    QTimer::singleShot(0, qApp, [query, completion = std::move(completion), chroma] {
       answer(query, completion, chroma);
     });
   }
@@ -36,7 +29,7 @@ class RecordingBackend final : public RecordingPort {
     auto aligned = query.selection;
     aligned.local_pixels.width &= ~1;
     aligned.local_pixels.height &= ~1;
-    completion(query.id, Result<ResolvedRecording, Error>::success({aligned, query.format, chroma, {}, query.audio}));
+    completion(query.id, Result<ResolvedRecording, Error>::success({aligned, query.format, chroma, {}, query.audio, query.target, query.cast_settings}));
   }
 
   void start(RecordingRequest next, EventHandler handler) override {
@@ -49,10 +42,32 @@ class RecordingBackend final : public RecordingPort {
     if (confirm_stops && stop.version) update(stop.attempt, RecordingStopCutoffInstalled{stop.version});
   }
   RecordingPortCapabilities capabilities() const override { return offered; }
-  bool request_audio_permission(RecordingAudioSource source, PermissionCompletion completion) override {
-    HDRSHOT_CHECK(source == RecordingAudioSource::microphone);
-    ++permission_requests;
-    permission = std::move(completion);
+  struct Source {
+    RecordingSourceCommand command;
+    SourceHandler handler;
+    std::uint64_t sequence{};
+    std::shared_ptr<RecordingSourceIdentity> identity{std::make_shared<RecordingSourceIdentity>()};
+  };
+  void publish(std::size_t index, RecordingSourcePhase phase, float peak = 0.f,
+               RecordingSourceError error = RecordingSourceError::none,
+               std::optional<SessionId> attempt = {}, RecordingClock::time_point at = RecordingClock::now()) {
+    auto& source = sources.at(index);
+    auto command = source.command;
+    auto callback = source.handler;
+    if (phase == RecordingSourcePhase::failed) source.identity->invalidate_retry();
+    callback({command.scope, command.source, command.generation,
+              attempt ? attempt : command.attempt, ++source.sequence, phase, at, peak, error, source.identity});
+  }
+  bool set_audio_source(RecordingSourceCommand command, SourceHandler handler) override {
+    if (!admit_sources) return false;
+    sources.push_back({command, std::move(handler)});
+    if (!defer_sources && command.enabled) publish(sources.size() - 1, RecordingSourcePhase::active);
+    return true;
+  }
+  bool close_audio_scope(RecordingAudioScope scope, SourceReleased done) override {
+    retired.push_back(scope);
+    if (defer_release) releases.push_back(std::move(done));
+    else done();
     return true;
   }
   bool set_paused(RecordingPauseCommand command) override {
@@ -62,14 +77,15 @@ class RecordingBackend final : public RecordingPort {
 
   RecordingPortCapabilities offered;
   bool confirm_stops{true};
-  bool microphone_allowed{true};
-  int permission_requests{};
-  PermissionCompletion permission;
+  bool defer_sources{}, defer_release{}, admit_sources{true};
+  std::vector<Source> sources;
+  std::vector<RecordingAudioScope> retired;
+  std::vector<SourceReleased> releases;
   std::vector<RecordingPauseCommand> pause_commands;
   std::function<void()> on_start;
 
   bool defer_queries{};
-  std::vector<std::pair<RecordingQuery, ResolveCompletion>> pending;
+  std::vector<std::pair<RecordingQuery, ResolveCompletion>> pending, cast_pending;
   std::optional<RecordingRequest> request;
   EventHandler update;
   std::optional<RecordingStop> stopped;
@@ -86,13 +102,6 @@ inline QWidget* top_level(const char* name) {
     if (widget->objectName() == QLatin1String(name)) return widget;
   }
   return nullptr;
-}
-
-inline void click_audio_row(QListView& list, int row) {
-  const auto point = list.visualRect(list.model()->index(row, 0)).center();
-  mouse(list.viewport(), QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
-  mouse(list.viewport(), QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
-  qApp->processEvents();
 }
 
 inline void drag(QWidget* surface, QPoint from, QPoint to) {

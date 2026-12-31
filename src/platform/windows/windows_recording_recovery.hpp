@@ -21,7 +21,6 @@ class RecordingInputs {
   using Timeline = recording_media::Timeline;
   struct Lane {
     std::optional<AudioInputEvent> pending;
-    Point notified{};
     Point fault_at{};
     Time last_end{};
     bool faulted{};
@@ -30,27 +29,24 @@ class RecordingInputs {
   static constexpr auto tolerance = std::chrono::milliseconds(500);
 
  public:
-  using Post = std::function<void(RecordingEvent)>;
+  using Post = std::function<void(RecordingDiagnostic)>;
   RecordingInputs(std::uint64_t attempt, Audio& audio, const Timeline& timeline, Post post)
       : attempt_(attempt), audio_(audio), timeline_(timeline), post_(std::move(post)) {}
 
   // A resume starts a new meter interval. Keep existing faults, but never
   // replay the last pre-pause peak while waiting for the first new sample.
   void begin_segment() {
-    std::array<bool, 2> reset{};
     for (auto source : sources) {
-      reset[index(source)] = audio_.level(source).state == State::available;
-      if (reset[index(source)])
+      if (audio_.level(source).state == State::available)
         audio_.set_state(attempt_, source, State::waiting);
     }
     audio_.refresh_levels(timeline_);
-    for (auto source : sources) report(source, reset[index(source)]);
   }
 
   bool pending() const { return lanes_[0].pending || lanes_[1].pending; }
 
   template <class Capture>
-  void pump(Capture& capture, Point now, Time closed, bool finishing) {
+  void pump(Capture& capture, Point now, Time closed, bool finishing, bool live = false) {
     using namespace recording_media;
     std::array<std::size_t, 2> left{};
     for (auto source : sources) {
@@ -96,7 +92,6 @@ class RecordingInputs {
               audio_.refresh_levels(timeline_);
               post_(RecordingDiagnostic{.kind = Kind::recovered, .source = external(source),
                                         .reason = "source_resumed", .at = event.at});
-              report(source);
             }
           } else if (status != PushResult::accepted && status != PushResult::discarded) {
             fault(source, State::interrupted, {.kind = Kind::fault, .source = external(source),
@@ -122,7 +117,11 @@ class RecordingInputs {
       auto& lane = lanes_[index(source)];
       const bool backlog = lane.pending || capture.buffered(source);
       if (backlog && !capacity) continue;
-      const auto expired = std::min(closed, (now - tolerance).time_since_epoch());
+      // Normal device scheduling and file recovery retain the full grace
+      // period. Once a live lane has actually failed, do not hold the
+      // healthy lane 500 ms behind the receiver's playout clock.
+      const auto grace = live && lane.faulted ? std::chrono::milliseconds(80) : tolerance;
+      const auto expired = std::min(closed, (now - grace).time_since_epoch());
       if (!finishing && !backlog)
         advance(source, closed, expired, Reason::expired, now);
       if (capacity) {
@@ -133,10 +132,6 @@ class RecordingInputs {
           continue;
         advance(source, closed, until, Reason::capacity, now);
       }
-    }
-    if (timeline_.recording() && now >= next_report_) {
-      next_report_ = now + std::chrono::milliseconds(100);
-      for (auto source : sources) report(source);
     }
   }
 
@@ -155,8 +150,9 @@ class RecordingInputs {
   void advance(Source source, Time closed, Time until, Reason reason, Point now) {
     if (!audio_.advance_gaps(attempt_, source, timeline_, closed, until, reason)) return;
     auto& lane = lanes_[index(source)];
-    // At a stop a missing final tap does not prove the device failed.
-    if (reason == Reason::final || lane.faulted || lane.last_end > until) return;
+    // Expiring a historical gap is not a new fault if a later real block
+    // already covers the end of the checked interval.
+    if (reason == Reason::final || lane.faulted || lane.last_end >= until) return;
     fault(source, State::interrupted, {.kind = Kind::fault, .source = external(source),
           .reason = reason == Reason::capacity ? "gap_capacity" :
                     "source_timeout", .at = now});
@@ -164,26 +160,10 @@ class RecordingInputs {
 
   void fault(Source source, State state, RecordingDiagnostic fact) {
     auto& lane = lanes_[index(source)];
-    const bool changed = !lane.faulted || audio_.level(source).state != state;
     lane.faulted = true;
     lane.fault_at = std::max(lane.fault_at, fact.at);
     audio_.set_state(attempt_, source, state);
     post_(std::move(fact));
-    if (changed) report(source);
-  }
-
-  void report(Source source, bool reset_peak = false) {
-    if (!timeline_.recording()) return;
-    const auto level = audio_.level(source);
-    if (level.state == State::unselected || (level.state == State::waiting && !reset_peak)) return;
-    auto& sent = lanes_[index(source)].notified;
-    sent = std::max(sent + RecordingClock::duration{1}, RecordingClock::now());
-    const auto status = level.state == State::available || level.state == State::waiting
-                            ? RecordingAudioStatus::available :
-                        level.state == State::unauthorized ? RecordingAudioStatus::permission_denied :
-                        RecordingAudioStatus::unavailable;
-    post_(RecordingAudioLevel{external(source), status,
-                             status == RecordingAudioStatus::available ? level.peak : 0.f, sent});
   }
 
   std::uint64_t attempt_;
@@ -191,7 +171,6 @@ class RecordingInputs {
   const Timeline& timeline_;
   Post post_;
   std::array<Lane, 2> lanes_{};
-  Point next_report_{};
 };
 
 }  // namespace hdrshot::windows_recording

@@ -50,6 +50,11 @@ enum class PqDiffuseWhite : std::uint16_t {
   nits_203 = 203,
 };
 
+[[nodiscard]] constexpr bool valid_hdr_reference_white(
+    const PqDiffuseWhite value) noexcept {
+  return value == PqDiffuseWhite::nits_203 || value == PqDiffuseWhite::nits_100;
+}
+
 [[nodiscard]] constexpr double pq_diffuse_white_nits(
     const PqDiffuseWhite value) noexcept {
   return static_cast<double>(value);
@@ -159,13 +164,24 @@ enum class RecordingQuality { low, medium, high };
 enum class RecordingSdrGamut { bt709, display_p3 };
 enum class RecordingRange { sdr, hdr };
 
+enum class CastPreference { smooth, quality };
+enum class CastFrameRate { fps_30 = 30, fps_60 = 60 };
+
+[[nodiscard]] constexpr bool valid_cast_preference(const CastPreference value) noexcept {
+  return value == CastPreference::smooth || value == CastPreference::quality;
+}
+
+[[nodiscard]] constexpr bool valid_cast_frame_rate(const CastFrameRate value) noexcept {
+  return value == CastFrameRate::fps_30 || value == CastFrameRate::fps_60;
+}
+
 struct SettingsSnapshot {
   std::uint32_t schema_version{5};
   std::uint64_t revision{};
   std::string global_capture_hotkey;
   std::string default_save_folder;
   SaveFormat save_format{SaveFormat::png_display_p3_dual_range};
-  PqDiffuseWhite pq_diffuse_white{PqDiffuseWhite::nits_203};
+  PqDiffuseWhite pq_diffuse_white{PqDiffuseWhite::nits_203};  // HDR PNG, recording and casting.
   HdrPqPrecision hdr_pq_precision{HdrPqPrecision::bits_10};
   UltraHdrJpegQuality ultra_hdr_jpeg_quality{UltraHdrJpegQuality::balanced};
   CompletionAction enter_completion_action{CompletionAction::copy_to_clipboard};
@@ -190,6 +206,9 @@ struct SettingsSnapshot {
   RecordingQuality recording_quality{RecordingQuality::medium};
   RecordingSdrGamut recording_sdr_gamut{RecordingSdrGamut::bt709};
   std::optional<RecordingRange> recording_range{};
+
+  CastPreference cast_preference{CastPreference::smooth};
+  CastFrameRate cast_frame_rate{CastFrameRate::fps_30};
 
   friend bool operator==(const SettingsSnapshot&, const SettingsSnapshot&) = default;
 };
@@ -218,6 +237,8 @@ struct SettingsPatch {
   std::optional<RecordingQuality> recording_quality;
   std::optional<RecordingSdrGamut> recording_sdr_gamut;
   std::optional<RecordingRange> recording_range;
+  std::optional<CastPreference> cast_preference;
+  std::optional<CastFrameRate> cast_frame_rate;
 };
 
 [[nodiscard]] inline bool valid_windows_scrgb_gain(const double gain) noexcept {

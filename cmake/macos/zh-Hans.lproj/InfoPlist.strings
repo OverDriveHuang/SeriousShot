@@ -1,1 +1,2 @@
-"NSMicrophoneUsageDescription" = "录屏时，SeriousShot 使用你选中的麦克风录音。";
+"NSMicrophoneUsageDescription" = "录屏或分享选区时，SeriousShot 使用你选中的麦克风录音。";
+"NSLocalNetworkUsageDescription" = "在局域网内分享选区或观看你加入的投屏。";

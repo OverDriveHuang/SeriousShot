@@ -681,7 +681,7 @@ void boundary_native_roundtrip() {
   auto *collapse=window->findChild<QToolButton *>("pinCollapse");
   collapse->click();QApplication::processEvents();
   HDRSHOT_CHECK(spin([&]{return CGRectEqualToRect(border.frame,root.layer.bounds);}));
-  HDRSHOT_CHECK(window->height()==60&&root.window.hasShadow);
+  HDRSHOT_CHECK(window->height()==52 && root.window.hasShadow);
   capture("collapsed",false);
   collapse->click();QApplication::processEvents();
   HDRSHOT_CHECK(spin([&]{return CGRectEqualToRect(border.frame,root.layer.bounds);}));

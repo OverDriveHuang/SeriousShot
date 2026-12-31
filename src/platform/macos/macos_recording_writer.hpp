@@ -1,6 +1,7 @@
 #pragma once
 
 #include "application/recording_media.hpp"
+#include "ports/recording_port.hpp"
 
 #include <array>
 
@@ -8,6 +9,8 @@
 #import <CoreMedia/CoreMedia.h>
 
 namespace hdrshot {
+
+class RecordingAudioStore;
 
 inline constexpr CMTimeScale track_scale = 600000;
 
@@ -24,6 +27,11 @@ class Writer {
   ~Writer();
 
   bool open(NSURL* url, NSError** error, std::span<const recording_media::Track> tracks = {});
+  // Retain 'first' on the host clock but write a zero-based HEVC-only source.
+  bool open_video_source(NSURL* url, NSError** error);
+  // Supply Timeline::elapsed(stop), not a host timestamp. The sealed source
+  // can be longer when earlier video samples have already been committed.
+  [[nodiscard]] std::optional<recording_media::Time> seal_video_source(recording_media::Time duration);
   void receive(CMSampleBufferRef sample);
   // Audio batches are already cut and mapped to the 48 kHz effective time grid.
   bool append_audio(const recording_media::Batch& batch);
@@ -32,6 +40,7 @@ class Writer {
   [[nodiscard]] std::optional<recording_media::TrackKind> blocked_audio_track() const;
   [[nodiscard]] bool video_ready() const;
   bool finish(CMTime end);
+  bool flush_final_video(CMTime end);
 
   struct AudioCutoff {
     CMTime effective_end;  // Exact cutoff relative to the first video frame, before host-clock rounding.
@@ -63,7 +72,37 @@ class Writer {
   std::array<bool, 3> audio_lanes_appended_{};
   CMTime latest_video_source_ = kCMTimeInvalid;
   bool skipped_video_reference_{};
+  bool zero_based_{};
+  bool video_finished_{};
   NSURL* url_ = nil;
 };
+
+struct RecordingMoviePlan {
+  recording_media::Time source_cutoff{};
+  recording_media::Time duration{};
+  recording_media::FrameIndex frames{};
+  RecordingAudioSelection used_audio{};
+  [[nodiscard]] bool needs_remux(recording_media::Time sealed_duration) const {
+    return frames != 0 || duration != sealed_duration;
+  }
+  friend bool operator==(const RecordingMoviePlan&, const RecordingMoviePlan&) = default;
+};
+
+// Recompute this key (and compare the stop version) before publishing. Pass
+// nullptr only for an explicitly reported video-only recovery or no audio.
+[[nodiscard]] std::optional<RecordingMoviePlan> recording_movie_plan(
+    const recording_media::Timeline&, const recording_media::Audio*, recording_media::Time source_cutoff,
+    std::optional<recording_media::FrameIndex> recoverable_frames = std::nullopt);
+
+struct RecordingRemuxResult {
+  std::optional<RecordingInterruption> failure;
+  // On PCM or AAC failure this is a conservative all-lane retry bound.
+  recording_media::FrameIndex committed_frames{};
+};
+
+[[nodiscard]] RecordingRemuxResult remux_recording_prefix(
+    NSURL* source, NSURL* target, const RecordingMoviePlan&, RecordingAudioStore& pcm);
+// Set mode.audio to plan.used_audio on a copy of the resolved mode.
+[[nodiscard]] recording_media::Time verified_recording_duration(NSURL* url, const ResolvedRecording& mode);
 
 }  // namespace hdrshot

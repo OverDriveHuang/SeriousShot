@@ -1,5 +1,6 @@
 #include "platform/qt/qt_application_restart.hpp"
 #include "platform/ui_language.hpp"
+#include "platform/qt/qt_recording_lifecycle.hpp"
 #include "ui/qt/ui_language_runtime.hpp"
 #include "platform/qt/update/qt_update_runtime.hpp"
 #include "platform/windows/windows_login_startup_port.hpp"
@@ -10,6 +11,7 @@
 #include "platform/windows/windows_recording_port.hpp"
 #include "platform/windows/windows_recording_window.hpp"
 #include "ui/qt/recording_overlay.hpp"
+#include "ui/qt/cast_join.hpp"
 #include "ui/qt/capture_error_message.hpp"
 #include "platform/qt/update/application_paths.hpp"
 #include "platform/windows/update/windows_update_native.hpp"
@@ -18,6 +20,7 @@
 #include "application/capture_session.hpp"
 #include "application/export_completion_coordinator.hpp"
 #include "application/multi_display_preview_presenter.hpp"
+#include "application/settings_workflow.hpp"
 #include "adapters/shared/libultrahdr_encoder.hpp"
 #include "platform/windows/windows_capture.hpp"
 #include "platform/windows/windows_d3d_export.hpp"
@@ -57,6 +60,7 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QSystemTrayIcon>
@@ -167,7 +171,11 @@ class WindowsApplicationShell {
   WindowsApplicationShell(QApplication& app,std::optional<QtApplicationRestartRequest>& restart_request,QString smoke_folder,bool smoke_copy=false,bool smoke_sequence=false,WindowsLaunchOrigin origin=WindowsLaunchOrigin::manual)
       :app_(app),restart_request_(restart_request),origin_(origin),smoke_folder_(std::move(smoke_folder)),smoke_copy_(smoke_copy),
        smoke_sequence_(smoke_sequence),
-       exit_([this]{return !analyzer_ || analyzer_->close_windows();},
+       exit_([this] {
+               const auto confirm = [this] { return !analyzer_ || analyzer_->close_windows(); };
+               return recording_lifecycle_
+                   ? recording_lifecycle_->confirm_exit(require_idle_exit_, confirm) : confirm();
+             },
              [this](int code){finalize_exit(code);}),
        clipboard_(smoke_folder_.isEmpty()?std::string{}:(smoke_folder_+QStringLiteral("/clipboard")).toStdString()),dialog_(&exit_),executor_(dispatch_context_){}
   ~WindowsApplicationShell() {
@@ -177,9 +185,10 @@ class WindowsApplicationShell {
     if(preparation_)preparation_->shutdown();
     if(capture_)capture_->shutdown();
     recording_events_.reset();
+    updater_.reset();
+    recording_lifecycle_.reset();
     recording_.reset();
     recording_port_.reset();
-    updater_.reset();
     delete settings_window_;
     if (tray_) tray_->setContextMenu(nullptr);
     delete tray_;
@@ -270,11 +279,10 @@ class WindowsApplicationShell {
         [this](auto command,auto snapshot,auto completed,QWidget *source) {
           return submit_export(command,std::move(snapshot),std::move(completed),source);
         },[this] {return settings_;},[this](std::string preferences) {
-          SettingsPatch patch;
-          patch.analyzer_preferences_json=std::move(preferences);
-          const auto saved=store_->save(patch);
-          if(saved) {const auto current=store_->load();if(current) settings_=current.value();}
-          else record_diagnostic_failure(diagnostics_.get(),"analysis.preferences",saved.error());
+          const auto saved = SettingsWorkflow::save_analyzer_preferences(
+              std::move(preferences), settings_, *store_);
+          if (!saved) record_diagnostic_failure(
+              diagnostics_.get(), "analysis.preferences", saved.error());
         },diagnostics_,displays_);
     pinned_=std::make_unique<QtPinnedScreenshotController>(dispatch_context_,
         [this](const ExportSnapshot &snapshot) {
@@ -344,8 +352,10 @@ class WindowsApplicationShell {
     if(smoke_folder_.isEmpty()){
       auto update_native=update::native_installer();auto identity=update::runtime_identity(update_native->install_identity());
       updater_=std::make_unique<update::Runtime>(std::move(identity),std::move(update_native),
-        [this]{return !exit_.accepting_work()||exit_.synchronous_call_active()||lifecycle_.active()||recording_->busy()||executor_.pending()||(analyzer_&&analyzer_->has_windows())||(pinned_&&pinned_->has_windows());},
-        [this]{return !recording_->busy() && exit_.shutdown_synchronously();});
+        [this]{return recording_lifecycle_->blocks_restart() || !exit_.accepting_work() ||
+            exit_.synchronous_call_active() || lifecycle_.active() || executor_.pending() ||
+            (analyzer_ && analyzer_->has_windows()) || (pinned_ && pinned_->has_windows());},
+        [this]{return shutdown_for_restart();});
       updater_->set_interactive_presentation_enabled(origin_==WindowsLaunchOrigin::manual);
       updater_->start();
       if(settings_window_)updater_->attach(*settings_window_);
@@ -355,9 +365,15 @@ class WindowsApplicationShell {
   }
   void shutdown(int code=0) { exit_.request_exit(code); }
  private:
+  bool shutdown_for_restart() {
+    if (recording_lifecycle_->blocks_restart()) return false;
+    const QScopedValueRollback guard(require_idle_exit_, true);
+    return exit_.shutdown_synchronously();
+  }
+
   UiRestartOutcome restart_application(UiLanguage language) {
-    if (restart_request_ || !exit_.accepting_work() || exit_.synchronous_call_active() ||
-        recording_->busy() || lifecycle_.active() || session_ || !overlays_.empty() ||
+    if (recording_lifecycle_->blocks_restart() || restart_request_ || !exit_.accepting_work() ||
+        exit_.synchronous_call_active() || lifecycle_.active() || session_ || !overlays_.empty() ||
         (capture_ && capture_->busy()) || (preparation_ && preparation_->busy()) ||
         executor_.pending() ||
         (analyzer_ && (analyzer_->has_windows() || analyzer_->has_pending_work())) ||
@@ -365,13 +381,20 @@ class WindowsApplicationShell {
         (updater_ && (updater_->barrier_active() || updater_->update_operation_active())))
       return UiRestartOutcome::busy;
     auto request = make_application_restart_request(language, language_runtime_);
-    if (!exit_.shutdown_synchronously()) return UiRestartOutcome::cancelled;
+    if (!shutdown_for_restart()) return UiRestartOutcome::cancelled;
     restart_request_ = std::move(request);
     return UiRestartOutcome::accepted;
   }
 
+  void apply_capture_options() {
+    const auto options = windows_capture_options_from_settings(settings_);
+    if (capture_) capture_->set_capture_options(options);
+    recording_port_->set_capture_options(options);
+  }
+
   void initialize_recording() {
     recording_port_ = std::make_unique<WindowsRecordingPort>(files_, &recording_windows_);
+    apply_capture_options();
     recording_port_->set_display_changed_handler([this] {
       QTimer::singleShot(0, &dispatch_context_, [weak = recording_displays_] {
         if (const auto watch = weak.lock()) watch->changed();
@@ -384,7 +407,8 @@ class WindowsApplicationShell {
           tray_->showMessage(QStringLiteral("SeriousShot"), recording_failure_message(failure),
                              QSystemTrayIcon::Warning);
         }, &activation_, RecordingHotkeyClockSample::now, &recording_windows_);
-    recording_->set_diagnostics(diagnostics_.get());
+    recording_lifecycle_ = std::make_unique<QtRecordingLifecycle>(*recording_);
+    recording_->set_diagnostics(diagnostics_);
     recording_->set_range_confirmed_handler([this](RecordingRange range) {
       SettingsPatch patch;
       patch.recording_range = range;
@@ -400,7 +424,7 @@ class WindowsApplicationShell {
       settings_.revision = saved.value().revision;
     });
     recording_events_ = std::make_unique<WindowsRecordingSystemEvents>(
-        [this](auto at) { recording_->interrupt(at, RecordingStopReason::interrupted); },
+        recording_lifecycle_->interruption_handler(),
         [this](auto at) {
           if (const auto watch = recording_displays_.lock(); watch && recording_->busy())
             recording_->update_displays(watch->current(), at);
@@ -524,7 +548,8 @@ class WindowsApplicationShell {
   void finalize_exit(int code) {
     const auto confirmed = RecordingClock::now();
     (void)recording_hotkey_.unregister_hotkey();
-    if (recording_) recording_->quit(confirmed, [this, code] { finish_exit(code); });
+    if (recording_lifecycle_) recording_lifecycle_->quit(
+        settings_window_ ? &settings_window_->cast_join() : nullptr, confirmed, [this, code] { finish_exit(code); });
     else finish_exit(code);
   }
 
@@ -570,6 +595,7 @@ class WindowsApplicationShell {
     if(updater_)updater_->allow_interactive_presentation();
     if(!settings_window_) {
       settings_window_=new SettingsWindow(*store_,hotkey_,folders_,input_,default_hotkey,diagnostics_folder_);
+      settings_window_->cast_join().set_diagnostics(diagnostics_);
       settings_window_->set_window_activation_port(&activation_);
       settings_window_->set_language_runtime(language_runtime_);
       if (smoke_folder_.isEmpty()) settings_window_->set_restart_requester(
@@ -586,10 +612,10 @@ class WindowsApplicationShell {
       settings_window_->set_applied([this](const SettingsSnapshot& settings){
         const bool enable_detail=!settings_.detailed_logging && settings.detailed_logging;
         settings_=settings;
+        apply_capture_options();
         recording_->apply_settings(settings_);
-        if(capture_) capture_->set_capture_options(windows_capture_options_from_settings(settings_));
         diagnostics_->set_detailed_logging(settings_.detailed_logging);
-        recording_->set_diagnostics(diagnostics_.get());
+        recording_->set_diagnostics(diagnostics_);
         if(enable_detail){capture_->diagnostic_snapshot();preparation_->diagnostic_snapshot();}
         update_capture_action_text();
       });
@@ -885,6 +911,7 @@ class WindowsApplicationShell {
   std::unique_ptr<update::Runtime> updater_;
   SettingsWindow* settings_window_{};
   bool settings_open_queued_{};
+  bool require_idle_exit_{};
   WindowsExitCoordinator exit_;
   WindowsQtWindowActivation activation_;
   WindowsQtInputPlatformAdapter input_;
@@ -934,6 +961,7 @@ class WindowsApplicationShell {
   std::weak_ptr<RecordingDisplayWatch> recording_displays_;
   std::unique_ptr<WindowsRecordingPort> recording_port_;
   std::unique_ptr<RecordingOverlay> recording_;
+  std::unique_ptr<QtRecordingLifecycle> recording_lifecycle_;
   std::unique_ptr<WindowsRecordingSystemEvents> recording_events_;
   QtCaptureRecordingExclusion exclusion_{
       [this](auto pressed) {
@@ -942,7 +970,24 @@ class WindowsApplicationShell {
       [this](auto pressed) { return recording_ && recording_->busy(pressed); }};
 };
 }
+int run_windows_cast_worker(int argc, char** argv);
+
 int main(int argc,char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--cast-worker") {
+    // Internal mode has a fixed entry point. Never forward a caller's script or search path.
+    std::wstring path(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size()) return 2;
+    path.resize(length);
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || !SetCurrentDirectoryW((path.substr(0, slash + 1) + L"cast").c_str()))
+      return 2;
+    char isolated[] = "-I", no_cache[] = "-B", unbuffered[] = "-u", command[] = "-c";
+    char worker[] = "import sys,runpy,os;sys.path[:0]=[os.getcwd(),os.path.abspath('packages')];"
+                    "runpy.run_path('worker.py',run_name='__main__')";
+    char* args[] = {argv[0], isolated, no_cache, unbuffered, command, worker, nullptr};
+    return run_windows_cast_worker(6, args);
+  }
   std::cout<<std::unitbuf;std::cerr<<std::unitbuf;
   std::vector<std::string_view> raw_arguments;
   for(int i=1;i<argc;++i)raw_arguments.emplace_back(argv[i]);

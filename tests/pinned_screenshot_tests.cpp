@@ -468,13 +468,13 @@ void narrow_pan() {
   g.native(Qt::PanNativeGesture,0.,{-1000,0});
   g.native(Qt::EndNativeGesture);
   g.scroll(Qt::NoScrollPhase,{0,-10000});
-  HDRSHOT_CHECK(source->image_rect().bottom()>56 && source->image_rect().bottom()<59);
+  HDRSHOT_CHECK(source->image_rect().bottom()>52 && source->image_rect().bottom()<55);
   wait(480);
-  HDRSHOT_CHECK(source->transform().pan==QPointF(-250,6));
+  HDRSHOT_CHECK(source->transform().pan==QPointF(-250,2));
   auto *toolbar=window.findChild<QWidget *>("pinnedToolbar");
-  HDRSHOT_CHECK(toolbar && toolbar->geometry().bottom()+1==56);
+  HDRSHOT_CHECK(toolbar && toolbar->geometry()==QRect(0,0,window.width(),52));
   toolbar->hide();toolbar->show();
-  HDRSHOT_CHECK(source->transform().pan==QPointF(-250,6));
+  HDRSHOT_CHECK(source->transform().pan==QPointF(-250,2));
 }
 
 void bounded_momentum() {
@@ -917,6 +917,27 @@ void layout_regression(int requested_width) {
   for(auto *b:window.findChildren<QToolButton *>())
     HDRSHOT_CHECK(toolbar->rect().contains(QRect(b->mapTo(toolbar,QPoint(0,0)),b->size())));
 }
+void toolbar_resize_edge() {
+  PinnedScreenshotWindow window(input(),{});
+  window.setGeometry(80,80,500,340);window.show();wait(20);
+  auto *bar=window.findChild<QWidget *>("pinnedToolbar");
+  HDRSHOT_CHECK(bar && bar->hasMouseTracking());
+  for(auto point:{QPoint(0,0),QPoint(250,3),QPoint(499,0)}) {
+    mouse(bar,QEvent::MouseMove,point,Qt::NoButton,Qt::NoButton);
+    const auto shape=point.x()==0 ? Qt::SizeFDiagCursor :
+                     point.x()==499 ? Qt::SizeBDiagCursor : Qt::SizeVerCursor;
+    HDRSHOT_CHECK(bar->cursor().shape()==shape);
+  }
+  mouse(bar,QEvent::MouseMove,{250,4},Qt::NoButton,Qt::NoButton);
+  HDRSHOT_CHECK(bar->cursor().shape()==Qt::ArrowCursor);
+  const auto before=window.geometry();
+  const QPoint start=bar->mapToGlobal(QPoint(250,2)),delta(0,12);
+  global_mouse(bar,QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+  global_mouse(&window,QEvent::MouseMove,start+delta,Qt::NoButton,Qt::LeftButton);
+  global_mouse(&window,QEvent::MouseButtonRelease,start+delta,Qt::LeftButton,Qt::NoButton);
+  HDRSHOT_CHECK(window.geometry()==before.adjusted(0,12,0,0));
+  HDRSHOT_CHECK(bar->geometry()==QRect(0,0,window.width(),52));
+}
 // Collapse is exercised through the shipped button, without adding a public
 // state/testing API. These cases must compile and fail on the previous shell.
 void collapse_layout(bool dark,int width) {
@@ -928,6 +949,33 @@ void collapse_layout(bool dark,int width) {
   auto *close=button(window,"pinClose");
   auto *toolbar=window.findChild<QWidget *>("pinnedToolbar");
   auto *row=qobject_cast<QHBoxLayout *>(toolbar->layout());
+  const auto check_frame=[&] {
+    HDRSHOT_CHECK(toolbar->geometry()==QRect(0,0,width,52));
+    const auto image=toolbar->grab().toImage();
+    const QColor border(dark ? "#44484F" : "#D5D8DD");
+    const int right=image.width()-1;
+    const double span=width*image.devicePixelRatio();
+    HDRSHOT_CHECK(image.width()==qRound(span));
+    for(int y:{0,image.height()-1}) {
+      HDRSHOT_CHECK(image.pixelColor(0,y)==border);
+      if (span>=image.width()) {
+        HDRSHOT_CHECK(image.pixelColor(right,y)==border);
+        continue;
+      }
+      // Qt includes a partially covered column, e.g. 450 DIP at 125%.
+      // The last complete column must still reach the edge. The partial
+      // corner must be opaque and at least as solid as the vertical border.
+      HDRSHOT_CHECK(image.pixelColor(right-1,y)==border);
+      const auto tip=image.pixelColor(right,y);
+      const auto edge=image.pixelColor(right,image.height()/2);
+      HDRSHOT_CHECK(tip.alpha()==255 && edge.alpha()==255);
+      for (auto channel:{&QColor::red,&QColor::green,&QColor::blue}) {
+        const auto range=std::minmax({(border.*channel)(),(edge.*channel)()});
+        HDRSHOT_CHECK((tip.*channel)()>=range.first && (tip.*channel)()<=range.second);
+      }
+    }
+  };
+  check_frame();
   HDRSHOT_CHECK(collapse->size()==QSize(38,38) && collapse->text().isEmpty());
   HDRSHOT_CHECK(row->indexOf(collapse)+1==row->indexOf(close));
   HDRSHOT_CHECK(close->x()-collapse->geometry().right()-1==5);
@@ -945,7 +993,8 @@ void collapse_layout(bool dark,int width) {
   HDRSHOT_CHECK(collapse->accessibleName()==QStringLiteral("展开贴图"));
   HDRSHOT_CHECK(collapse->property("toolbarSymbol").toString()=="panel-top-open");
   HDRSHOT_CHECK(collapse->grab().toImage()!=expanded);
-  HDRSHOT_CHECK(window.width()==width);
+  HDRSHOT_CHECK(window.width()==width && window.height()==52);
+  check_frame();
   HDRSHOT_CHECK(row->spacing()==5);
   for(auto *line:toolbar->findChildren<QFrame *>("pinSeparator"))
     HDRSHOT_CHECK(line->size()==QSize(1,26));
@@ -969,8 +1018,7 @@ void collapse_geometry_and_view(bool manual) {
   int topmost_changes=0;window.topmost_changed=[&](bool){++topmost_changes;};
   collapse->click();
   HDRSHOT_CHECK(window.pos()==original.topLeft() && window.width()==original.width());
-  HDRSHOT_CHECK(window.height()>=toolbar->geometry().bottom()+1);
-  HDRSHOT_CHECK(window.height()<=toolbar->height()+2*toolbar->y());
+  HDRSHOT_CHECK(window.height()==52 && toolbar->geometry()==window.rect());
   HDRSHOT_CHECK(source->geometry()==viewport && source->isHidden() && !surface->isVisible());
   HDRSHOT_CHECK(window.source_view()==source);
   same_transform(source->transform(),transform);
@@ -1678,7 +1726,7 @@ void thumbnail_child_input() {
   const QPoint outside=surface->mapFromGlobal(toggle->mapToGlobal(QPoint(-8,-8)));
   mouse(surface,QEvent::MouseMove,outside,Qt::NoButton,Qt::LeftButton);
   mouse(surface,QEvent::MouseButtonRelease,outside,Qt::LeftButton,Qt::NoButton);
-  HDRSHOT_CHECK(window.height()==60 && clicks==before && !toggle->isDown() && !thumbnail.dragging());
+  HDRSHOT_CHECK(window.height()==52 && clicks==before && !toggle->isDown() && !thumbnail.dragging());
 }
 
 void preview_geometry() {
@@ -1764,6 +1812,9 @@ int main(int argc,char **argv) {
     run("collapse hidden presentation and resume",[&]{collapse_presentation(manual);});
   }
   run("collapse hover restoration and small-window error",collapse_hover_and_small_error);
+  run("narrow image, toolbar and unphased pan",narrow_pan);
+  run("top edge resize through toolbar",toolbar_resize_edge);
+  if(app.arguments().contains("--toolbar-only"))return failures?1:0;
   run("collapse full actions, errors and lifetime",[&]{collapse_actions_and_lifetime(app);});
   run("combined errors remain readable after resize and collapse",combined_errors_stay_readable);
   run("separated grip default layout and minimum geometry",separated_grip_layout);
@@ -1775,7 +1826,6 @@ int main(int argc,char **argv) {
   run("interleaved windows and lost End",independent_gestures);
   run("unphased wheel and gesture toolbar",unphased_wheel);
   for(double scale:{.3,.5,1.}) run("bounded image pan",[&]{bounded_pan(scale);});
-  run("narrow image, toolbar and unphased pan",narrow_pan);
   run("independent momentum axes and stale phases",bounded_momentum);
   run("late end during pinch",[]{late_end(true);});
   run("late end during momentum",[]{late_end(false);});

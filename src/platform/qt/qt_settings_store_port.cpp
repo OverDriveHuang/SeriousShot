@@ -34,6 +34,8 @@ Result<bool, Error> check_status(const QSettings& settings, const std::string& p
 
 const auto ui_language_key = QStringLiteral("uiLanguage");
 const auto recording_range_key = QStringLiteral("recording/range");
+const auto cast_preference_key = QStringLiteral("cast/preference");
+const auto cast_frame_rate_key = QStringLiteral("cast/frameRate");
 const auto revision_key = QStringLiteral("revision");
 
 std::optional<UiLanguage> parse_ui_language(const QString& value) {
@@ -42,7 +44,7 @@ std::optional<UiLanguage> parse_ui_language(const QString& value) {
   return std::nullopt;
 }
 
-bool has_changes_except_language_and_range(const SettingsPatch& patch) {
+bool has_general_changes(const SettingsPatch& patch) {
   return patch.recording_hotkey ||
       patch.recording_chroma || patch.recording_frame_rate || patch.recording_quality ||
       patch.recording_sdr_gamut || patch.analysis_defaults || patch.pinned_screenshot_defaults ||
@@ -54,30 +56,43 @@ bool has_changes_except_language_and_range(const SettingsPatch& patch) {
       patch.windows_capture_gain_enabled || patch.windows_capture_bypass_sdr_white_enabled;
 }
 
-Result<SettingsReceipt, Error> save_single_preference(
-    QSettings& settings, const std::string& path, const QString& key, const QString& value,
+bool has_changes_except_language_and_range(const SettingsPatch& patch) {
+  return patch.cast_preference || patch.cast_frame_rate || has_general_changes(patch);
+}
+
+Result<SettingsReceipt, Error> save_preferences(
+    QSettings& settings, const std::string& path, QVariantMap changes,
     const std::uint64_t revision) {
-  const bool had_value = settings.contains(key);
-  const QVariant previous_value = settings.value(key);
-  const bool had_revision = settings.contains(revision_key);
-  const QVariant previous_revision = settings.value(revision_key);
+  changes.insert(revision_key, static_cast<qulonglong>(revision));
+  QVariantMap previous;
+  for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+    if (settings.contains(it.key())) previous.insert(it.key(), settings.value(it.key()));
+  }
   const auto read_status = check_status(settings, path);
   if (!read_status) return Result<SettingsReceipt, Error>::failure(read_status.error());
 
-  settings.setValue(key, value);
-  settings.setValue(revision_key, static_cast<qulonglong>(revision));
+  for (const auto& [key, value] : changes.asKeyValueRange()) {
+    if (value.isValid()) settings.setValue(key, value);
+    else settings.remove(key);  // Migrated legacy shortcuts.
+  }
   settings.sync();
   const auto write_status = check_status(settings, path);
   if (!write_status) {
-    // QSettings shares pending INI changes across instances. Restore both keys in
-    // this instance so a later, unrelated sync cannot persist a rejected choice.
-    if (had_value) settings.setValue(key, previous_value);
-    else settings.remove(key);
-    if (had_revision) settings.setValue(revision_key, previous_revision);
-    else settings.remove(revision_key);
+    // Pending INI edits are shared across QSettings instances. Undo every key of
+    // a mixed patch, including the revision, before a later sync can persist it.
+    for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+      if (previous.contains(it.key())) settings.setValue(it.key(), previous.value(it.key()));
+      else settings.remove(it.key());
+    }
     return Result<SettingsReceipt, Error>::failure(write_status.error());
   }
   return Result<SettingsReceipt, Error>::success({revision});
+}
+
+Result<SettingsReceipt, Error> save_single_preference(
+    QSettings& settings, const std::string& path, const QString& key, const QVariant& value,
+    const std::uint64_t revision) {
+  return save_preferences(settings, path, {{key, value}}, revision);
 }
 
 QString save_format_key(const SaveFormat value) {
@@ -252,8 +267,9 @@ Result<SettingsSnapshot, Error> QtSettingsStorePort::load() {
   if (!save_format) {
     return Result<SettingsSnapshot, Error>::failure(save_format.error());
   }
+  // Parse the INI text before narrowing so an oversized value cannot wrap to 100 or 203.
   const auto pq_diffuse_white = parse_pq_diffuse_white(
-      settings.value(QStringLiteral("pqDiffuseWhiteNits"), 203U).toUInt());
+      settings.value(QStringLiteral("pqDiffuseWhiteNits"), 203U).toString().toUInt());
   if (!pq_diffuse_white) {
     return Result<SettingsSnapshot, Error>::failure(pq_diffuse_white.error());
   }
@@ -387,12 +403,25 @@ Result<SettingsSnapshot, Error> QtSettingsStorePort::load() {
   const auto range = settings.value(recording_range_key).toString();
   if (range == "hdr") result.recording_range = RecordingRange::hdr;
   else if (range == "sdr") result.recording_range = RecordingRange::sdr;
+  if (settings.value(cast_preference_key).toString() == "quality")
+    result.cast_preference = CastPreference::quality;
+  if (settings.value(cast_frame_rate_key).toString() == "60")
+    result.cast_frame_rate = CastFrameRate::fps_60;
   const auto final_status = check_status(settings, exact_path_);
   if (!final_status) return Result<SettingsSnapshot, Error>::failure(final_status.error());
   return Result<SettingsSnapshot, Error>::success(std::move(result));
 }
 
 Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& patch) {
+  if (patch.cast_preference && !valid_cast_preference(*patch.cast_preference))
+    return Result<SettingsReceipt, Error>::failure(settings_error(
+        ErrorCode::invalid_input, Retryability::never, {{"field", "cast/preference"}}));
+  if (patch.cast_frame_rate && !valid_cast_frame_rate(*patch.cast_frame_rate))
+    return Result<SettingsReceipt, Error>::failure(settings_error(
+        ErrorCode::invalid_input, Retryability::never, {{"field", "cast/frameRate"}}));
+  if (patch.pq_diffuse_white && !valid_hdr_reference_white(*patch.pq_diffuse_white))
+    return Result<SettingsReceipt, Error>::failure(settings_error(
+        ErrorCode::invalid_input, Retryability::never, {{"field", "pqDiffuseWhiteNits"}}));
   if (patch.ui_language && (!valid_ui_language(*patch.ui_language) || patch.recording_range ||
                             has_changes_except_language_and_range(patch))) {
     return Result<SettingsReceipt, Error>::failure(settings_error(
@@ -437,87 +466,85 @@ Result<SettingsReceipt, Error> QtSettingsStorePort::save(const SettingsPatch& pa
         *patch.ui_language == UiLanguage::simplified_chinese ? QStringLiteral("zh-CN") : QStringLiteral("en"),
         current.value().revision + 1U);
   }
-  if (patch.recording_range) {
-    const auto range = *patch.recording_range == RecordingRange::hdr ? QStringLiteral("hdr") : QStringLiteral("sdr");
-    if (!has_changes_except_language_and_range(patch))
-      return save_single_preference(settings, exact_path_, recording_range_key, range, current.value().revision + 1U);
-    settings.setValue(recording_range_key, range);
+  const auto revision = current.value().revision + 1U;
+  QVariantMap changes;
+  if (patch.recording_range)
+    changes.insert(recording_range_key, *patch.recording_range == RecordingRange::hdr ? "hdr" : "sdr");
+  if (patch.cast_preference)
+    changes.insert(cast_preference_key, *patch.cast_preference == CastPreference::quality ? "quality" : "smooth");
+  if (patch.cast_frame_rate)
+    changes.insert(cast_frame_rate_key, static_cast<int>(*patch.cast_frame_rate));
+  if (!changes.empty() && !has_general_changes(patch)) {
+    if (changes.size() == 1)
+      return save_single_preference(settings, exact_path_, changes.firstKey(), changes.first(), revision);
+    return save_preferences(settings, exact_path_, std::move(changes), revision);
   }
-  settings.setValue(QStringLiteral("schemaVersion"), 5);
-  settings.setValue(
-      QStringLiteral("revision"),
-      static_cast<qulonglong>(current.value().revision + 1U));
-  settings.setValue(
+  changes.insert(QStringLiteral("schemaVersion"), 5);
+  changes.insert(
       QStringLiteral("globalCaptureHotkey"),
       QString::fromStdString(patch.global_capture_hotkey.value_or(
           current.value().global_capture_hotkey)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("defaultSaveFolder"),
       QString::fromStdString(patch.default_save_folder.value_or(
           current.value().default_save_folder)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("saveFormat"),
       save_format_key(patch.save_format.value_or(current.value().save_format)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("pqDiffuseWhiteNits"),
       static_cast<unsigned int>(patch.pq_diffuse_white.value_or(
           current.value().pq_diffuse_white)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("hdrPqPrecisionBits"),
       static_cast<unsigned int>(patch.hdr_pq_precision.value_or(
           current.value().hdr_pq_precision)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("ultraHdrJpegQuality"),
       static_cast<unsigned int>(patch.ultra_hdr_jpeg_quality.value_or(
           current.value().ultra_hdr_jpeg_quality)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("enterCompletionAction"),
       completion_action_key(patch.enter_completion_action.value_or(
           current.value().enter_completion_action)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("doubleClickCompletionAction"),
       completion_action_key(patch.double_click_completion_action.value_or(
           current.value().double_click_completion_action)));
-  settings.setValue(
+  changes.insert(
       QStringLiteral("initialSettingsPresented"),
       patch.initial_settings_presented.value_or(
           current.value().initial_settings_presented));
-  settings.setValue(QStringLiteral("detailedLogging"),
+  changes.insert(QStringLiteral("detailedLogging"),
       patch.detailed_logging.value_or(current.value().detailed_logging));
-  settings.setValue("analysisDefaults", analysis_defaults_json(patch.analysis_defaults.value_or(current.value().analysis_defaults)));
+  changes.insert("analysisDefaults", analysis_defaults_json(patch.analysis_defaults.value_or(current.value().analysis_defaults)));
   const auto pinned = patch.pinned_screenshot_defaults.value_or(
       current.value().pinned_screenshot_defaults);
-  settings.setValue(QStringLiteral("pinnedScreenshotAlwaysOnTop"), pinned.always_on_top);
-  settings.setValue(QStringLiteral("pinnedScreenshotShortEdge"), pinned.short_edge);
-  settings.setValue(QStringLiteral("analyzerPreferences"), QString::fromStdString(
+  changes.insert(QStringLiteral("pinnedScreenshotAlwaysOnTop"), pinned.always_on_top);
+  changes.insert(QStringLiteral("pinnedScreenshotShortEdge"), pinned.short_edge);
+  changes.insert(QStringLiteral("analyzerPreferences"), QString::fromStdString(
       patch.analyzer_preferences_json.value_or(current.value().analyzer_preferences_json)));
 #ifdef Q_OS_WIN
-  settings.setValue(QStringLiteral("windowsCaptureCompatibilityVersion"), 1);
-  settings.setValue(QStringLiteral("windowsCaptureGainEnabled"),
+  changes.insert(QStringLiteral("windowsCaptureCompatibilityVersion"), 1);
+  changes.insert(QStringLiteral("windowsCaptureGainEnabled"),
       patch.windows_capture_gain_enabled.value_or(
           current.value().windows_capture_gain_enabled));
-  settings.setValue(QStringLiteral("windowsCaptureBypassSdrWhiteEnabled"),
+  changes.insert(QStringLiteral("windowsCaptureBypassSdrWhiteEnabled"),
       patch.windows_capture_bypass_sdr_white_enabled.value_or(
           current.value().windows_capture_bypass_sdr_white_enabled));
-  settings.setValue(QStringLiteral("windowsScRgbGain"),
+  changes.insert(QStringLiteral("windowsScRgbGain"),
       patch.windows_scrgb_gain.value_or(current.value().windows_scrgb_gain));
 #endif
   if (patch.recording_hotkey) {
-    settings.setValue("recording/hotkey", QString::fromStdString(*patch.recording_hotkey));
-    settings.remove("recording/panelHotkey");
-    settings.remove("recording/toggleHotkey");
+    changes.insert("recording/hotkey", QString::fromStdString(*patch.recording_hotkey));
+    changes.insert("recording/panelHotkey", QVariant{});
+    changes.insert("recording/toggleHotkey", QVariant{});
   }
-  if (patch.recording_chroma) settings.setValue("recording/chroma", *patch.recording_chroma == RecordingChromaPreference::prefer_444 ? "prefer_444" : "fixed_420");
-  if (patch.recording_frame_rate) settings.setValue("recording/frameRate", static_cast<int>(*patch.recording_frame_rate));
-  if (patch.recording_quality) settings.setValue("recording/quality", *patch.recording_quality == RecordingQuality::low ? "low" : *patch.recording_quality == RecordingQuality::high ? "high" : "medium");
-  if (patch.recording_sdr_gamut) settings.setValue("recording/sdrGamut", *patch.recording_sdr_gamut == RecordingSdrGamut::display_p3 ? "display_p3" : "bt709");
-  settings.sync();
-  const auto checked = check_status(settings, exact_path_);
-  if (!checked) {
-    return Result<SettingsReceipt, Error>::failure(checked.error());
-  }
-  return Result<SettingsReceipt, Error>::success(
-      SettingsReceipt{current.value().revision + 1U});
+  if (patch.recording_chroma) changes.insert("recording/chroma", *patch.recording_chroma == RecordingChromaPreference::prefer_444 ? "prefer_444" : "fixed_420");
+  if (patch.recording_frame_rate) changes.insert("recording/frameRate", static_cast<int>(*patch.recording_frame_rate));
+  if (patch.recording_quality) changes.insert("recording/quality", *patch.recording_quality == RecordingQuality::low ? "low" : *patch.recording_quality == RecordingQuality::high ? "high" : "medium");
+  if (patch.recording_sdr_gamut) changes.insert("recording/sdrGamut", *patch.recording_sdr_gamut == RecordingSdrGamut::display_p3 ? "display_p3" : "bt709");
+  return save_preferences(settings, exact_path_, std::move(changes), revision);
 }
 
 }  // namespace hdrshot

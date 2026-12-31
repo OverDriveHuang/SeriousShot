@@ -12,7 +12,8 @@ inline constexpr int separator_height = 26;
 // Shared by capture and pinned-image toolbars, including checked hover states.
 inline QString sheet(bool dark) {
   return QString(
-    "QFrame#editorToolbar, QFrame#propertyBar, QFrame#pinnedToolbar { background:%1; border:1px solid %3; border-radius:10px; }"
+    "QFrame#editorToolbar, QFrame#propertyBar { background:%1; border:1px solid %3; border-radius:10px; }"
+    "QFrame#pinnedToolbar { background:%1; border:1px solid %3; border-radius:0; }"
     "QToolButton { color:%2; background:transparent; border:1px solid transparent; border-radius:7px; padding:0; font-weight:600; }"
     "QToolButton:hover { background:%4; }"
     "QToolButton:pressed { background:%8; }"

@@ -13,6 +13,8 @@ class WindowsExitCoordinator;
 class WindowsQtWindowActivation final : public QtWindowActivationPort {
  public:
   void activate(QWidget& window) override;
+  void prepare_recording_audio(QWidget& window) override;
+  void prepare_cast_window(QWidget& window) override;
 };
 class WindowsQtInputPlatformAdapter final : public QtInputPlatformAdapter {
  public:

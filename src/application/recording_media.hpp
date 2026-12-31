@@ -64,6 +64,29 @@ enum class TrackKind { mix, system, microphone };
 struct Selection {
   bool system{};
   bool microphone{};
+  friend bool operator==(const Selection&, const Selection&) = default;
+};
+
+// One ordered generation history per source. Boundaries are on the same host
+// clock as Timeline, intervals are half-open, and active silence counts as use.
+class SourceIntervals {
+ public:
+  bool activate(std::uint64_t generation, Time at);
+  bool close(std::uint64_t generation, Time at);
+  [[nodiscard]] std::uint64_t current() const;
+  [[nodiscard]] std::uint64_t generation_at(Time) const;
+  [[nodiscard]] bool used_through(const Timeline&, Time through) const;
+
+ private:
+  friend class Audio;
+  struct Span { Time end; std::uint64_t generation; };
+  [[nodiscard]] std::optional<Interval> window(std::uint64_t generation) const;
+  [[nodiscard]] Time next_boundary(Time) const;
+  void discard_consumed(const std::vector<Interval>& valid, Time through);
+  std::map<Time, Span> spans_;
+  std::uint64_t last_generation_{};
+  std::optional<Time> last_boundary_, first_used_;
+  bool active_{};
 };
 
 struct Level {
@@ -78,6 +101,9 @@ struct Track {
   bool is_default;
   bool in_alternate_group;
 };
+
+[[nodiscard]] std::vector<Track> tracks_for(Selection);
+[[nodiscard]] std::optional<float> peak_for(std::span<const float> samples);
 
 struct QueueLimits {
   std::size_t sample_frames_per_source;
@@ -97,6 +123,10 @@ struct PcmBlock {
   // Interleaved stereo for system audio and one lane for mono microphone.
   std::vector<float> interleaved;
   std::optional<DevicePacketTiming> device_timing{};
+  std::uint64_t generation{};  // Required in dynamic mode, from the input callback.
+  // Earliest provable original packet time on the source clock, before
+  // correction, trimming or resampling. Unknown input is never castable.
+  std::optional<Time> capture_floor{};
 };
 
 enum class PushResult { accepted, discarded, not_selected, obsolete, invalid, overlap, full };
@@ -136,7 +166,18 @@ struct Batch {
   // Only the zero-filled output range in this batch. Report after successful
   // submission and clip to the final playable frame count on a revised stop.
   std::vector<Gap> gaps{};
+  // Constant over this batch. Generation 0 means inactive in dynamic mode.
+  // The sender allocates its own monotonic wire revision under its submit lock.
+  std::uint8_t active_mask{};  // System=1, Microphone=2
+  std::array<std::uint64_t, 2> source_generation{};
+  // Earliest original time across all contributing native packets, including
+  // real zero samples. A wholly synthetic batch uses its first grid point.
+  std::optional<Time> capture_floor{};
 };
+
+// Cast uses a 48 kHz grid. No value means the entire batch must be withheld
+// from cast output. Movie samples, meters and track selection are unaffected.
+[[nodiscard]] std::optional<std::int64_t> cast_capture_floor_us(const Timeline&, const Batch&);
 
 // Owned by one serial media thread for one attempt. Capture callbacks transfer
 // or retain PCM in the platform's bounded ingress and retire before sealing.
@@ -144,11 +185,25 @@ struct Batch {
 class Audio {
  public:
   Audio(std::uint64_t attempt, Selection, unsigned sample_rate, QueueLimits);
+  // Dynamic input. tracks() is the fixed in-memory layout [Mix, System,
+  // Microphone], never the final MP4 layout. Both inputs start closed.
+  Audio(std::uint64_t attempt, unsigned sample_rate, QueueLimits);
+  bool activate(std::uint64_t attempt, Source, std::uint64_t generation, Time at);
+  // Pass the OPEN generation being closed, not the next command number.
+  bool close(std::uint64_t attempt, Source, std::uint64_t generation, Time at);
+  [[nodiscard]] Selection used_through(const Timeline&, Time through) const;
+  [[nodiscard]] std::uint64_t generation_at(Source, Time) const;
+  // Skip only a proved all-off prefix. Returns the new absolute PCM cursor.
+  FrameIndex advance_silent_through(const Timeline&, Time closed_through);
+  [[nodiscard]] FrameIndex next_frame() const { return next_frame_; }
   Audio(const Audio&) = delete;
   Audio& operator=(const Audio&) = delete;
 
   [[nodiscard]] std::span<const Track> tracks() const { return tracks_; }
   [[nodiscard]] Level level(Source) const;
+  // Dynamic meters accumulate the peak between UI ticks. Reading it once
+  // resets only that source's peak, not its device/availability state.
+  [[nodiscard]] Level take_level(Source);
   // Recheck queued PCM after T0 or a confirmed resume. Accepted blocks also
   // update their own meter, independent of PCM pulls and other sources.
   void refresh_levels(const Timeline&);
@@ -161,7 +216,7 @@ class Audio {
   // An accepted clock window can contain alignment padding alone. Only
   // eligible native taps (including actual silence) allow a meter to recover.
   PushResult push_recovering(std::uint64_t attempt, Source, const Timeline&, PcmBlock&&,
-                             bool* has_native_sample = nullptr);
+                             bool* has_native_sample = nullptr, bool admitted_before_close = false);
   // Count packets discarded wholly or partly by the recovery path.
   [[nodiscard]] std::size_t clipped_packets(Source) const;
   // Earliest boundary that would free the requested space. No boundary if
@@ -170,17 +225,18 @@ class Audio {
                                                     std::size_t reserve_blocks = 1) const;
   // Submit proven silence separately from a missing block or clock/endpoint
   // interruption. Status changes never manufacture coverage.
-  PushResult prove_silence(std::uint64_t attempt, Source, const Timeline&, Interval, Time observed_through);
+  PushResult prove_silence(std::uint64_t attempt, Source, const Timeline&, Interval, Time observed_through,
+                           std::uint64_t generation = 0);
   // The source guarantees it has delivered all coverage available before this
   // watermark. Submit overlapping boundary packets in full before settling;
   // observing a later PCM block cannot settle a source.
-  bool settle(std::uint64_t attempt, Source, Time through);
+  bool settle(std::uint64_t attempt, Source, Time through, std::uint64_t generation = 0);
   // Instead of settle: consume contiguous input up to closed_through and
   // commit missing ranges only up to expired_through. True iff a gap was
   // newly committed, which does not imply that the source is still down.
   bool advance_gaps(std::uint64_t attempt, Source, const Timeline&, Time closed_through,
                     Time expired_through, GapReason);
-  bool set_state(std::uint64_t attempt, Source, SourceState);
+  bool set_state(std::uint64_t attempt, Source, SourceState, std::uint64_t generation = 0);
   bool seal(std::uint64_t attempt);
 
   // video_through must be a proven, protected source-time prefix. A known audio
@@ -224,6 +280,7 @@ class Audio {
     std::optional<Interval> metered;  // active-segment origin and latest observed packet end
     std::optional<Time> settled_through;
     std::optional<Time> covered_through;
+    SourceIntervals intervals;
   };
 
   using Stereo = std::array<float, 2>;
@@ -231,10 +288,12 @@ class Audio {
   struct Sample {
     Stereo lanes{};
     bool alignment_padding{};
+    const PcmBlock* native{};  // Borrowed until this pull retires consumed windows.
   };
 
   [[nodiscard]] bool current(std::uint64_t attempt) const { return attempt == attempt_ && !sealed_; }
-  PushResult push_packet(std::uint64_t attempt, Source, const Timeline&, PcmBlock&&, bool* has_native_sample);
+  PushResult push_packet(std::uint64_t attempt, Source, const Timeline&, PcmBlock&&, bool* has_native_sample,
+                         bool admitted_before_close = false);
   PushResult enqueue(Source, const Timeline&, PcmBlock&&, std::size_t frames, bool* has_native_sample);
   Time coverage(Input&, const std::vector<Interval>&, Expiry* = nullptr);
   [[nodiscard]] Progress progress(const std::vector<Interval>&);
@@ -255,6 +314,7 @@ class Audio {
   std::optional<MissingSample> missing_sample_;
   FrameIndex next_frame_{};
   bool sealed_{};
+  bool dynamic_{};
 };
 
 }  // namespace hdrshot::recording_media

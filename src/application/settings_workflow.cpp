@@ -37,6 +37,18 @@ Result<SettingsUpdateReceipt, Error> SettingsWorkflow::change_detailed_logging(
   return Result<SettingsUpdateReceipt, Error>::success({saved.value().revision});
 }
 
+Result<SettingsUpdateReceipt, Error> SettingsWorkflow::save_analyzer_preferences(
+    std::string preferences_json, SettingsSnapshot& applied, SettingsStorePort& settings_store) {
+  SettingsPatch patch;
+  patch.analyzer_preferences_json = std::move(preferences_json);
+  const auto saved = settings_store.save(patch);
+  if (!saved) return Result<SettingsUpdateReceipt, Error>::failure(saved.error());
+  // Other saved settings may still be awaiting a full reload in the settings window.
+  applied.analyzer_preferences_json = std::move(*patch.analyzer_preferences_json);
+  applied.revision = saved.value().revision;
+  return Result<SettingsUpdateReceipt, Error>::success({applied.revision});
+}
+
 Result<SettingsUpdateReceipt, Error> SettingsWorkflow::change_pinned_screenshot_defaults(
     const PinnedScreenshotDefaults defaults, SettingsStorePort& settings_store) {
   if (!valid_pinned_screenshot_defaults(defaults)) {
@@ -121,19 +133,15 @@ Result<SettingsUpdateReceipt, Error> SettingsWorkflow::change_pq_diffuse_white(
 
 Result<SettingsUpdateReceipt, Error> SettingsWorkflow::change_windows_scrgb_gain(
     const double gain, SettingsStorePort& settings_store) {
-  if (!valid_windows_scrgb_gain(gain))
-    return Result<SettingsUpdateReceipt, Error>::failure(invalid_field("windows_scrgb_gain"));
-  SettingsPatch patch;
-  patch.windows_scrgb_gain = gain;
-  const auto saved = settings_store.save(patch);
-  if (!saved) return Result<SettingsUpdateReceipt, Error>::failure(saved.error());
-  return Result<SettingsUpdateReceipt, Error>::success({saved.value().revision});
+  return change_windows_capture_compatibility(std::nullopt, std::nullopt, gain, settings_store);
 }
 
 Result<SettingsUpdateReceipt, Error> SettingsWorkflow::change_windows_capture_compatibility(
-    const bool gain_enabled, const bool bypass_sdr_white_enabled,
-    const double gain, SettingsStorePort& settings_store) {
-  if (!valid_windows_scrgb_gain(gain))
+    const std::optional<bool> gain_enabled, const std::optional<bool> bypass_sdr_white_enabled,
+    const std::optional<double> gain, SettingsStorePort& settings_store) {
+  if (!gain_enabled.has_value() && !bypass_sdr_white_enabled.has_value() && !gain.has_value())
+    return Result<SettingsUpdateReceipt, Error>::failure(invalid_field("windows_capture_compatibility"));
+  if (gain && !valid_windows_scrgb_gain(*gain))
     return Result<SettingsUpdateReceipt, Error>::failure(invalid_field("windows_scrgb_gain"));
   SettingsPatch patch;
   patch.windows_capture_gain_enabled = gain_enabled;

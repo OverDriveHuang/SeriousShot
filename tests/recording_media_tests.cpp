@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -931,7 +932,7 @@ void two_missing_tails_and_tighter_stop() {
   require_gap(end->gaps[0], mic, GapReason::final, {83'333ns, 83'334ns}, 4, 5);
 }
 
-void sustained_gap_pressure() {
+void sustained_gap_pressure(bool dynamic) {
   constexpr auto system = Source::system;
   constexpr auto mic = Source::microphone;
   constexpr auto left = [](FrameIndex frame) { return static_cast<float>(frame % 7 + 1) / 64.0F; };
@@ -946,7 +947,15 @@ void sustained_gap_pressure() {
       const auto gap_end = gap_begin + static_cast<FrameIndex>(outage_ms) * 48;
       Timeline timeline;
       require(timeline.start(0s), "begin one-minute pressure case");
-      Audio audio(attempt, {true, true}, rate, {3 * 384'000, 512});
+      const QueueLimits limits{3 * 384'000, 512};
+      std::optional<Audio> storage;
+      if (dynamic) storage.emplace(attempt, rate, limits);
+      else storage.emplace(attempt, Selection{true, true}, rate, limits);
+      auto& audio = *storage;
+      if (dynamic) {
+        require(audio.activate(attempt, system, 1, 0s) && audio.activate(attempt, mic, 3, 0s),
+                "T99: both logical lanes open before the one-minute stress sequence");
+      }
       FrameIndex delivered{};
       FrameIndex reported{};
       std::size_t peak{};
@@ -955,6 +964,13 @@ void sustained_gap_pressure() {
         while (const auto batch = audio.pull(timeline, through, 1024)) {
           require(batch->first_frame == delivered && !batch->alignment_padding[0] && !batch->alignment_padding[1],
                   "no cumulative drift or alignment padding on coincident 48 kHz inputs");
+          if (dynamic) {
+            require(batch->active_mask == 3 && batch->source_generation == std::array<std::uint64_t, 2>{1, 3},
+                    "T99: missing packets do not silently close either enabled lane");
+            const auto packet_start = batch->first_frame / frames * frames;
+            require(cast_capture_floor_us(timeline, *batch) == static_cast<std::int64_t>(packet_start / 48 * 1000),
+                    "T99: each pressured batch retains the earliest healthy packet across the other lane's gap");
+          }
           for (const auto& gap : batch->gaps) {
             require(gap.source == failed && gap.first_frame == gap_begin + reported &&
                         gap.first_frame >= batch->first_frame && gap.end_frame <= batch->first_frame + batch->frame_count &&
@@ -981,6 +997,10 @@ void sustained_gap_pressure() {
           for (auto source : {system, mic}) {
             if (source == failed && ms >= 5000 && ms < 5000 + outage_ms) continue;
             auto block = constant(span, frames, 0, source == system ? 2 : 1);
+            if (dynamic) {
+              block.generation = source == system ? 1 : 3;
+              block.capture_floor = span.begin;
+            }
             for (std::size_t i = 0; i < frames; ++i) {
               const auto frame = static_cast<FrameIndex>(ms) * 48 + i;
               if (source == system) {
@@ -1023,10 +1043,498 @@ void sustained_gap_pressure() {
   }
 }
 
+PcmBlock tagged(Interval interval, std::size_t frames, float value, std::uint64_t generation, std::size_t channels = 1) {
+  auto block = constant(interval, frames, value, channels);
+  block.generation = generation;
+  return block;
+}
+
+void cast_floor_clock_boundaries() {
+  constexpr auto t0 = 9s + 789ns;
+  Timeline timeline;
+  Batch batch{480, 480, {}, {}};
+  const auto floor = [&](std::optional<Time> stamp) {
+    batch.capture_floor = stamp;
+    return cast_capture_floor_us(timeline, batch);
+  };
+  require(!floor(t0) && timeline.start(t0) && !floor({}) && !floor(t0 - 1ns) && floor(t0) == 0,
+          "cast floor: no origin, unknown and even one ns before T0 fail, exact T0 passes");
+  require(floor(t0 + 1'999ns) == 1 && floor(t0 + 12ms) == 10'000,
+          "cast floor: floor fractional microseconds and cap at the first 48 kHz grid point");
+  require(timeline.pause(t0 + 2ms, t0) && timeline.resume(t0 + 7ms, t0 + 7ms) &&
+              !floor(t0 + 2ms) && !floor(t0 + 7ms - 1ns) && floor(t0 + 7ms + 999ns) == 2'000 &&
+              timeline.stop(t0 + 20ms) && !floor(t0 + 20ms),
+          "cast floor: half-open pause and cutoff reject source times, resume maps onto effective time");
+  batch.first_frame = 1;
+  require(floor(t0 + 7ms) == 20, "cast floor: a fractional grid point rounds down");
+  batch.first_frame = std::numeric_limits<FrameIndex>::max();
+  require(!floor(t0), "cast floor: a wrapped grid stamp must not pass");
+  batch.first_frame = 0;
+  batch.frame_count = 0;
+  require(!floor(t0), "cast floor: empty batch has no first sample");
+  batch.frame_count = 1;
+  Timeline extreme;
+  batch.capture_floor = Time::max();
+  require(extreme.start(Time::min()) && !cast_capture_floor_us(extreme, batch),
+          "cast floor: source minus origin overflow cannot turn into an early valid timestamp");
+  Timeline end_of_clock;
+  batch.first_frame = 1;
+  require(end_of_clock.start(Time::max()) && !cast_capture_floor_us(end_of_clock, batch),
+          "cast floor: the absolute grid point cannot exceed the source clock");
+}
+
+void cast_floor_held_tap_and_switch() {
+  constexpr auto t0 = 10s + 999ns;
+  constexpr auto mic = Source::microphone;
+  Timeline timeline;
+  Audio audio(attempt, rate, {8, 8});
+  require(timeline.start(t0) && audio.activate(attempt, mic, 1, t0), "cast hold: start microphone");
+  // One 8 kHz input tap spans six 48 kHz output frames. The device clock
+  // supplies the mapped window, independently of the original packet stamp.
+  const DeviceSpan span{100, 102, {t0, t0 + 250us}};
+  for (FrameIndex i = 0; i < 2; ++i) {
+    auto block = tagged({t0 + 120us, t0 + 240us}, 1, i ? .25f : .5f, 1);
+    block.device_timing = DevicePacketTiming{span, 100 + i};
+    // The first report is incorrectly later than the device's first tap.
+    block.capture_floor = i ? t0 + 124'999ns : t0 + 120us;
+    require(audio.push(attempt, mic, timeline, std::move(block)) == PushResult::accepted,
+            "cast hold: split device packet");
+  }
+  require(audio.close(attempt, mic, 1, t0 + 250us) && audio.activate(attempt, mic, 3, t0 + 250us),
+          "cast hold: close and reopen at one grid boundary");
+  auto fresh = tagged({t0 + 250us, t0 + 375us}, 1, 0.f, 3);
+  fresh.capture_floor = t0 + 250us;
+  require(audio.push(attempt, mic, timeline, std::move(fresh)) == PushResult::accepted &&
+              !audio.advance_gaps(attempt, mic, timeline, t0 + 375us, t0 + 375us, GapReason::final),
+          "cast hold: no gaps on the new microphone generation");
+  require_batch(audio.pull(timeline, t0 + 375us, 5), 0, 5);
+  const auto mixed = audio.pull(timeline, t0 + 375us, 6);
+  require_batch(mixed, 5, 6);
+  require(mixed->interleaved[2].front() == .5f && mixed->interleaved[2][1] == .25f &&
+              mixed->capture_floor == t0 && cast_capture_floor_us(timeline, *mixed) == 0,
+          "cast hold: at PTS 104 us a single old tap still precedes admission at 100 us");
+  const auto tail = audio.pull(timeline, t0 + 375us, 480);
+  const auto next = audio.pull(timeline, t0 + 375us, 480);
+  require_batch(tail, 11, 1);
+  require_batch(next, 12, 6);
+  require(tail->capture_floor == t0 + 124'999ns && cast_capture_floor_us(timeline, *tail) == 124 &&
+              next->source_generation[1] == 3 && cast_capture_floor_us(timeline, *next) == 250,
+          "cast hold: no tap from a prior batch or prior generation may contaminate a fresh packet");
+}
+
+void cast_floor_recovered_window() {
+  constexpr auto mic = Source::microphone;
+  constexpr auto t0 = 8s;
+  Timeline timeline;
+  Audio audio(attempt, rate, {8, 4});
+  require(timeline.start(t0) && audio.activate(attempt, mic, 1, t0 + 110us) &&
+              audio.advance_silent_through(timeline, t0 + 110us) == 6, "cast clip: begin inside a packet");
+  auto block = tagged({t0 + 200us, t0 + 700us}, 4, .25f, 1);
+  block.device_timing = DevicePacketTiming{{100, 104, {t0, t0 + 500us}}, 100};
+  block.capture_floor = t0 + 200us;
+  bool native = false;
+  require(audio.push_recovering(attempt, mic, timeline, std::move(block), &native) == PushResult::accepted &&
+              native && audio.clipped_packets(mic) == 1 && audio.settle(attempt, mic, t0 + 500us, 1),
+          "cast clip: real taps survive trimming the device window");
+  const auto first = audio.pull(timeline, t0 + 500us, 1);
+  const auto held = audio.pull(timeline, t0 + 500us, 5);
+  require_batch(first, 6, 1);
+  require_batch(held, 7, 5);
+  require(first->capture_floor == t0 && held->capture_floor == t0 && cast_capture_floor_us(timeline, *held) == 0,
+          "cast clip: use the device packet's original start, never the later report, window or reused tap");
+}
+
+void cast_floor_all_contributors() {
+  constexpr auto t0 = 2s;
+  constexpr auto begin = t0 + 10ms;
+  constexpr auto mid = t0 + 15ms;
+  constexpr auto end = t0 + 20ms;
+  constexpr auto mic = Source::microphone;
+  constexpr auto system = Source::system;
+  // A late native packet can carry an earlier uncorrected anchor. A real
+  // zero sample must constrain admission just like a non-zero contribution.
+  enum class Case { system_first, mic_first, unknown_system, unknown_first_half, unknown_last_half, pre_origin };
+  for (const auto scenario : {Case::system_first, Case::mic_first, Case::unknown_system,
+                              Case::unknown_first_half, Case::unknown_last_half, Case::pre_origin}) {
+    Timeline timeline;
+    Audio audio(attempt, rate, {960, 8});
+    require(timeline.start(t0) && audio.activate(attempt, system, 1, begin) &&
+                audio.activate(attempt, mic, 3, begin) && audio.advance_silent_through(timeline, begin) == 480,
+            "cast mix: two active lanes with a silent prefix");
+    auto left = tagged({begin, end}, 480, .25f, 1, 2);
+    auto first = tagged({begin, mid}, 240, .125f, 3);
+    auto last = tagged({mid, end}, 240, 0.f, 3);
+    if (scenario != Case::unknown_system)
+      left.capture_floor = scenario == Case::system_first ? t0 + 4'000us : begin;
+    if (scenario != Case::unknown_first_half) first.capture_floor = t0 + 9ms;
+    if (scenario != Case::unknown_last_half)
+      last.capture_floor = scenario == Case::pre_origin ? t0 - 1ns : t0 + 5'000'999ns;
+    require(audio.push(attempt, system, timeline, std::move(left)) == PushResult::accepted &&
+                audio.push(attempt, mic, timeline, std::move(last)) == PushResult::accepted &&
+                audio.push(attempt, mic, timeline, std::move(first)) == PushResult::accepted &&
+                audio.settle(attempt, system, end, 1) && audio.settle(attempt, mic, end, 3),
+            "cast mix: accept both lanes and reversed microphone packets");
+    const auto batch = audio.pull(timeline, end, 480);
+    require_batch(batch, 480, 480);
+    const auto stamp = cast_capture_floor_us(timeline, *batch);
+    if (scenario == Case::system_first || scenario == Case::mic_first) {
+      const bool older_system = scenario == Case::system_first;
+      require(batch->capture_floor == (older_system ? t0 + 4'000us : t0 + 5'000'999ns) &&
+                  stamp == (older_system ? 4'000 : 5'000),
+              "cast mix: use the earliest actual packet across both lanes and both halves");
+    } else {
+      require(!stamp && !batch->capture_floor,
+              "cast mix: any unproved packet invalidates this batch even when its samples are zero");
+    }
+    require(batch->interleaved[0][0] == .375f && batch->interleaved[0].back() == .25f &&
+                audio.take_level(system).peak == .25f && audio.target_frames(timeline, end) == 960 &&
+                tracks_for(audio.used_through(timeline, end)).size() == 3,
+            "cast mix: missing cast evidence must not affect audio, the meter or movie tracks");
+  }
+}
+
+void cast_floor_padding_and_real_silence() {
+  constexpr auto mic = Source::microphone;
+  constexpr auto t0 = 3s;
+  Timeline timeline;
+  Audio audio(attempt, rate, {64, 8});
+  require(timeline.start(t0) && audio.activate(attempt, mic, 1, t0 + 1ns) &&
+              audio.advance_silent_through(timeline, t0 + 1ns) == 1,
+          "cast padding: open just after a native sample");
+  bool has_native = true;
+  require(audio.push_recovering(attempt, mic, timeline, tagged({t0, t0 + 125us}, 1, .9f, 1), &has_native)
+              == PushResult::accepted && !has_native &&
+              audio.prove_silence(attempt, mic, timeline, {t0 + 125us, t0 + 250us}, t0 + 250us, 1)
+              == PushResult::accepted &&
+              audio.push(attempt, mic, timeline, tagged({t0 + 375us, t0 + 500us}, 1, 0.f, 1))
+              == PushResult::accepted &&
+              audio.advance_gaps(attempt, mic, timeline, t0 + 500us, t0 + 500us, GapReason::expired),
+          "cast padding: alignment, proved silence, gap and real zero are four distinct cases");
+  const auto aligned = audio.pull(timeline, t0 + 500us, 5);
+  const auto silence = audio.pull(timeline, t0 + 500us, 6);
+  const auto gap = audio.pull(timeline, t0 + 500us, 6);
+  const auto real = audio.pull(timeline, t0 + 500us, 6);
+  require_batch(aligned, 1, 5);
+  require_batch(silence, 6, 6);
+  require_batch(gap, 12, 6);
+  require_batch(real, 18, 6);
+  require(aligned->alignment_padding[1] == 5 && aligned->capture_floor == t0 + 20'833ns &&
+              cast_capture_floor_us(timeline, *aligned) == 20 && silence->gaps.empty() &&
+              cast_capture_floor_us(timeline, *silence) == 125 && gap->gaps.size() == 1 &&
+              cast_capture_floor_us(timeline, *gap) == 250 && !cast_capture_floor_us(timeline, *real),
+          "cast padding: only batches entirely free of native taps may fall back to their grid time");
+}
+
+void cast_floor_pause_on_either_lane() {
+  constexpr auto mic = Source::microphone;
+  constexpr auto system = Source::system;
+  Timeline timeline;
+  Audio audio(attempt, rate, {64, 8});
+  require(timeline.start(0s) && timeline.pause(1s, 1s) && timeline.resume(3s, 3s) &&
+              audio.activate(attempt, mic, 1, 3s) && audio.activate(attempt, system, 1, 3s) &&
+              audio.advance_silent_through(timeline, 3s) == rate, "cast pause: prepare resumed inputs");
+  for (const auto source : {system, mic}) {
+    auto block = tagged({3s, 3s + 1ms}, 48, .25f, 1, source == system ? 2 : 1);
+    block.capture_floor = source == system ? 999ms : 2s;
+    require(audio.push(attempt, source, timeline, std::move(block)) == PushResult::accepted &&
+                audio.settle(attempt, source, 3s + 1ms, 1), "cast pause: accept corrected movie samples");
+  }
+  const auto mixed = audio.pull(timeline, 3s + 1ms, 48);
+  require_batch(mixed, rate, 48);
+  require(mixed->interleaved[0].front() == .5f && !cast_capture_floor_us(timeline, *mixed),
+          "cast pause: a valid earlier packet cannot conceal a second packet captured inside a pause");
+}
+
+void dynamic_movie_tracks_follow_the_final_cutoff() {
+  constexpr auto system = Source::system;
+  constexpr auto mic = Source::microphone;
+  constexpr auto t0 = 2s;
+  constexpr auto segment = 10 * rate;
+  Timeline timeline;
+  require(timeline.start(t0), "T99: origin follows discarded preview");
+  Audio audio(attempt, rate, {segment, 2});
+  require(audio.tracks().size() == 3 && tracks_for(audio.used_through(timeline, t0)).empty(),
+          "T99: logical inputs allocate no initial file track");
+  require(audio.advance_silent_through(timeline, t0 + 10s) == segment &&
+              audio.target_frames(timeline, t0 + 10s) == 0,
+          "T99: skip initial silence without encoding a placeholder track");
+  const auto tone = [](unsigned hz, unsigned frame) {
+    const auto phase = 2.0 * std::numbers::pi * hz * (frame % rate) / rate;
+    return static_cast<float>(.25 * std::sin(phase));
+  };
+  auto speaker = tagged({t0 + 10s, t0 + 20s}, segment, 0, 1, 2);
+  auto microphone = tagged({t0 + 20s, t0 + 30s}, segment, 0, 5);
+  for (unsigned frame = 0; frame < segment; ++frame) {
+    speaker.interleaved[2 * frame] = tone(400, frame);
+    speaker.interleaved[2 * frame + 1] = -.5f * tone(400, frame);
+    microphone.interleaved[frame] = tone(900, frame);
+  }
+  require(audio.activate(attempt, system, 1, t0 + 10s) &&
+              audio.push(attempt, system, timeline, std::move(speaker)) == PushResult::accepted &&
+              audio.close(attempt, system, 1, t0 + 20s) &&
+              audio.activate(attempt, mic, 5, t0 + 20s) &&
+              audio.push(attempt, mic, timeline, std::move(microphone)) == PushResult::accepted &&
+              audio.close(attempt, mic, 5, t0 + 30s), "T99: non-overlapping successful sources");
+  require(timeline.stop(t0 + 40s), "T99: freeze at 40 seconds");
+  for (auto source : {system, mic})
+    require(!audio.advance_gaps(attempt, source, timeline, t0 + 40s, t0 + 40s, GapReason::final),
+            "T99: disabled periods are proved silence, not device gaps");
+  FrameIndex cursor = segment;
+  while (cursor < 3 * segment) {
+    const auto batch = audio.pull(timeline, t0 + 40s, 9'601);
+    const bool first = cursor < 2 * segment;
+    const auto end = first ? 2 * segment : 3 * segment;
+    require(batch && batch->first_frame == cursor && batch->frame_count == std::min<FrameIndex>(9'601, end - cursor) &&
+                batch->active_mask == (first ? 1 : 2) && batch->gaps.empty() &&
+                batch->source_generation[0] == (first ? 1 : 0) && batch->source_generation[1] == (first ? 0 : 5),
+            "T99: one batch never crosses the 20 second source boundary");
+    for (unsigned frame = 0; frame < batch->frame_count; ++frame) {
+      const auto index = static_cast<unsigned>((cursor + frame) % segment);
+      const auto left = first ? tone(400, index) : 0.f;
+      const auto right = -.5f * left;
+      const auto mono = first ? 0.f : tone(900, index);
+      const auto& pcm = batch->interleaved;
+      require(equal(pcm[0][2 * frame], left + mono) && equal(pcm[0][2 * frame + 1], right + mono) &&
+                  equal(pcm[1][2 * frame], left) && equal(pcm[1][2 * frame + 1], right) && equal(pcm[2][frame], mono),
+              "T99: 400 Hz is present only in System, 900 Hz only in Microphone, Mix follows both");
+    }
+    cursor += batch->frame_count;
+  }
+  require(audio.advance_silent_through(timeline, t0 + 40s) == 1'920'000 &&
+              audio.target_frames(timeline, t0 + 40s) == 1'920'000 && !audio.pull(timeline, t0 + 40s, 1) &&
+              audio.queued_frames(system) == 0 && audio.queued_frames(mic) == 0,
+          "T99: the last ten seconds are silent, both audio queues released");
+  const auto three = tracks_for(audio.used_through(timeline, t0 + 40s));
+  require(three.size() == 3 && three[0].name == "Mix" && three[0].is_default &&
+              three[1].name == "System" && !three[1].is_default &&
+              three[2].name == "Microphone" && !three[2].is_default,
+          "T99: two sources, even when never simultaneous, retain the three-track layout");
+  require(timeline.stop(t0 + 20s) && audio.used_through(timeline, t0 + 40s) == Selection{true, false},
+          "T99: activating exactly at the revised cutoff does not count");
+  require(timeline.stop(t0 + 15s) && audio.target_frames(timeline, t0 + 40s) == 720'000 &&
+              audio.used_through(timeline, t0 + 40s) == Selection{true, false},
+          "T99: earlier 15 second stop keeps only System after consuming both source histories");
+  const auto one = tracks_for(audio.used_through(timeline, t0 + 40s));
+  require(one.size() == 1 && one[0].name == "System" && one[0].channels == 2 && one[0].is_default,
+          "T99: single-source layout is recomputed from the retained prefix");
+  require(timeline.stop(t0 + 5s) && audio.target_frames(timeline, t0 + 40s) == 0 &&
+              tracks_for(audio.used_through(timeline, t0 + 40s)).empty(),
+          "T99: earlier five second stop removes all audio after consumption");
+}
+
+void dynamic_silence_pause_and_no_packets() {
+  constexpr auto system = Source::system;
+  constexpr auto mic = Source::microphone;
+  Audio audio(attempt, rate, {4'800, 8});
+  Timeline timeline;
+  require(audio.activate(attempt, mic, 1, 0s) && audio.close(attempt, mic, 1, 1s) &&
+              timeline.start(1s) && timeline.pause(3s, 3s) &&
+              audio.activate(attempt, mic, 3, 3s) && audio.close(attempt, mic, 3, 4s) &&
+              audio.activate(attempt, system, 1, 4s),
+          "T99: pre-T0 mic and paused mic are separate from paused system intent");
+  require(audio.target_frames(timeline, 5s) == 0 && audio.advance_silent_through(timeline, 5s) == 2 * rate,
+          "T99: stopping in pause would have no audio");
+  require(!timeline.resume(5s, 5s - 1ns) && timeline.resume(5s, 5s) &&
+              audio.used_through(timeline, 5s) == Selection{} &&
+              audio.used_through(timeline, 5s + 1ns) == Selection{true, false},
+          "T99: actual protected resume, even for less than a sample, determines track use");
+  require(audio.close(attempt, system, 1, 5100ms) &&
+              audio.advance_silent_through(timeline, 6s) == 2 * rate &&
+              audio.progress(timeline, 6s).common_through == 5s,
+          "T99: active but missing samples cannot be skipped as a disabled lane");
+  require(!audio.advance_gaps(attempt, mic, timeline, 6s, 6s, GapReason::final) &&
+              audio.advance_gaps(attempt, system, timeline, 6s, 6s, GapReason::final),
+          "T99: a successful source with no packets keeps one track, only its own missing range is diagnosed");
+  const auto batch = audio.pull(timeline, 6s, 8'000);
+  require_batch(batch, 2 * rate, 4'800);
+  require(batch->active_mask == 1 && batch->gaps.size() == 1 &&
+              std::ranges::all_of(batch->interleaved[0], [](float x) { return x == 0.f; }),
+          "T99: no packet still yields a track of actual timeline length");
+  require_gap(batch->gaps.front(), system, GapReason::final, {5s, 5100ms}, 2 * rate, 2 * rate + 4'800);
+  require(audio.advance_silent_through(timeline, 6s) == 3 * rate &&
+              audio.target_frames(timeline, 6s) == 3 * rate &&
+              audio.used_through(timeline, 6s) == Selection{true, false},
+          "T99: trailing silence remains part of the single enabled track");
+  require(timeline.stop(4500ms) && audio.target_frames(timeline, 6s) == 0,
+          "T99: queued resume lost to a stop during the confirmed pause");
+
+  Timeline long_movie;
+  Audio late(attempt, rate, {4'800, 8});
+  require(long_movie.start(0s) && late.advance_silent_through(long_movie, 3h) == 518'400'000 &&
+              late.queued_blocks(mic) == 0 && late.target_frames(long_movie, 3h) == 0,
+          "T99: three hours muted require no PCM or catch-up packets");
+  require(late.activate(attempt, mic, 9, 3h) &&
+              late.prove_silence(attempt, mic, long_movie, {3h, 3h + 100ms}, 3h + 100ms, 9) == PushResult::accepted &&
+              late.settle(attempt, mic, 3h + 100ms, 9), "T99: active silent microphone is not a missing device");
+  const auto silent = late.pull(long_movie, 3h + 100ms, 4'800);
+  require_batch(silent, 518'400'000, 4'800);
+  const auto single = tracks_for(late.used_through(long_movie, 3h + 100ms));
+  require(silent->gaps.empty() && silent->active_mask == 2 && single.size() == 1 && single.front().is_default &&
+              single.front().channels == 1 && single.front().name == "Microphone" &&
+              late.target_frames(long_movie, 3h + 100ms) == 518'404'800,
+          "T99: late silent mono microphone preserves the complete duration");
+}
+
+void dynamic_device_clock_edges() {
+  constexpr auto mic = Source::microphone;
+  constexpr auto system = Source::system;
+  constexpr auto first = 10'001ns;
+  constexpr auto reopen = 3'000'007ns;
+  constexpr auto close = 7'493'123ns;
+  constexpr auto pause = 4'000'011ns;
+  constexpr auto resume = 6'000'123ns;
+  constexpr auto length = 10ms;
+  constexpr unsigned taps = 441;
+  // Independent floor-inverse for the 44.1 kHz native grid over ten ms.
+  const auto index_at = [](Time t) {
+    return static_cast<unsigned>(((t.count() + 1) * taps - 1) / 10'000'000);
+  };
+  const auto tap_at = [](unsigned index) {
+    return Time{static_cast<Time::rep>(index) * 10'000'000 / taps};
+  };
+  for (const auto packet_size : {1u, 37u, 441u}) {
+    Timeline timeline;
+    Audio audio(attempt, rate, {3 * taps, 3 * taps});
+    require(timeline.start(0ns) && timeline.pause(pause, 0ns) && timeline.resume(pause + 1ms, resume),
+            "T99: fractional video interval boundaries");
+    const auto push_packets = [&](Source source, unsigned generation) {
+      const auto channels = source == system ? 2u : 1u;
+      const DeviceSpan clock{0, taps, {0ns, length}};
+      for (unsigned start = 0; start < taps; start += packet_size) {
+        const auto count = std::min(packet_size, taps - start);
+        auto block = tagged({}, count, 0.f, generation, channels);
+        block.device_timing = DevicePacketTiming{clock, start};
+        for (unsigned index = 0; index < count; ++index) {
+          const auto sample = static_cast<float>(start + index + 1) / 1024;
+          if (source == system) {
+            block.interleaved[2 * index] = generation == 1 ? sample : .75f;
+            block.interleaved[2 * index + 1] = generation == 1 ? -sample : -.25f;
+          } else {
+            block.interleaved[index] = .75f;
+          }
+        }
+        const auto result = audio.push_recovering(attempt, source, timeline, std::move(block));
+        require(result == PushResult::accepted || result == PushResult::discarded,
+                "T99: receive original clock windows independent of packet size");
+      }
+    };
+    require(audio.activate(attempt, system, 1, first), "T99: fractional start");
+    push_packets(system, 1);
+    require(audio.close(attempt, system, 1, reopen) && audio.activate(attempt, system, 3, reopen),
+            "T99: atomically clip old packet windows and reopen at the same host nanosecond");
+    push_packets(system, 3);
+    require(audio.close(attempt, system, 3, close) && audio.activate(attempt, mic, 1, pause + 1ns),
+            "T99: enable microphone while paused");
+    push_packets(mic, 1);
+    require(timeline.stop(length) && !audio.advance_gaps(attempt, system, timeline, length, length, GapReason::final) &&
+                !audio.advance_gaps(attempt, mic, timeline, length, length, GapReason::final),
+            "T99: no invented gaps on generation, silence or pause boundaries");
+    FrameIndex frame{};
+    unsigned pad{};
+    while (const auto batch = audio.pull(timeline, length, packet_size + 3)) {
+      require(batch->first_frame == frame && batch->gaps.empty(), "T99: continuous 48 kHz grid");
+      for (unsigned local = 0; local < batch->frame_count; ++local, ++frame) {
+        const auto pts = Time{static_cast<Time::rep>(frame) * 1'000'000'000 / rate};
+        const auto host = pts < pause ? pts : pts + (resume - pause);
+        const auto index = index_at(host);
+        const auto tap = tap_at(index);
+        const auto system_generation = host < first || host >= close ? 0u : host < reopen ? 1u : 3u;
+        const auto mic_generation = host < resume ? 0u : 1u;
+        require(batch->source_generation[0] == system_generation && batch->source_generation[1] == mic_generation &&
+                    batch->active_mask == (system_generation ? 1 : 0) + (mic_generation ? 2 : 0),
+                "T99: batches split exactly on effective sample boundaries, even for same-mask reopen");
+        float left{}, right{}, mono{};
+        if (system_generation) {
+          const auto lower = host >= resume ? resume : system_generation == 1 ? first : reopen;
+          if (tap < lower) ++pad;
+          else if (system_generation == 1) {
+            left = static_cast<float>(index + 1) / 1024;
+            right = -left;
+          } else {
+            left = .75f;
+            right = -.25f;
+          }
+        }
+        if (mic_generation && tap >= resume) mono = .75f;
+        const auto& pcm = batch->interleaved;
+        const auto scale = std::max({1.f, std::abs(left + mono), std::abs(right + mono)});
+        require(equal(pcm[0][2 * local], (left + mono) / scale) &&
+                    equal(pcm[0][2 * local + 1], (right + mono) / scale) &&
+                    equal(pcm[1][2 * local], left) && equal(pcm[1][2 * local + 1], right) &&
+                    equal(pcm[2][local], mono),
+                "T99: no zero-order hold across native activation, reopening or pause; only Mix is limited");
+      }
+    }
+    require(frame == 384 && pad > 0 && audio.target_frames(timeline, length) == frame &&
+                audio.used_through(timeline, length) == Selection{true, true},
+            "T99: round cumulative duration once, with actual sub-sample padding as a positive control");
+  }
+}
+
+void dynamic_generation_boundaries_and_meters() {
+  Timeline timeline;
+  Audio audio(attempt, 4, {32, 8});
+  constexpr auto mic = Source::microphone;
+  constexpr auto system = Source::system;
+  constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
+  require(!peak_for({}) && !peak_for(std::array{0.f, nan}) && peak_for(std::array{0.f, 0.f}) == 0.f &&
+              peak_for(std::array{-.4f, 1.4f}) == 1.f, "T99: finite peak and real zero are distinct from bad input");
+  require(timeline.start(0s) && !audio.activate(attempt + 1, mic, 1, 0s) &&
+              !audio.activate(attempt, mic, 0, 0s) &&
+              audio.push(attempt, mic, timeline, tagged({0s, 1s}, 4, 1.f, 1)) == PushResult::obsolete &&
+              audio.activate(attempt, mic, 1, 0s) && !audio.activate(attempt, mic, 2, 1s) &&
+              !audio.close(attempt, mic, 2, 2s),
+          "T99: reject unrequested and out-of-order generations");
+  require(audio.push(attempt, mic, timeline, tagged({0s, 1s}, 4, nan, 1)) == PushResult::invalid &&
+              audio.push(attempt, mic, timeline, tagged({0s, 1s}, 4, -.8f, 1)) == PushResult::accepted &&
+              audio.push(attempt, mic, timeline, tagged({1s, 2s}, 4, .2f, 1)) == PushResult::accepted &&
+              audio.take_level(mic).peak == .8f && audio.take_level(mic).peak == 0.f &&
+              audio.level(system).state == SourceState::unselected,
+          "T99: one meter accumulates real peaks per tick and falls back to zero");
+  require(audio.close(attempt, mic, 1, 3s) && !audio.activate(attempt, mic, 1, 3s) &&
+              !audio.activate(attempt, mic, 3, 2s) && audio.activate(attempt, mic, 3, 4s),
+          "T99: reopen only on a new ordered generation");
+  require(audio.push(attempt, mic, timeline, tagged({2s, 5s}, 12, 1.f, 1)) == PushResult::obsolete &&
+              !audio.set_state(attempt, mic, SourceState::disconnected, 1) &&
+              audio.prove_silence(attempt, mic, timeline, {4s, 5s}, 5s, 1) == PushResult::obsolete,
+          "T99: late old data, state and silence cannot pass through the new generation");
+  bool native = true;
+  require(audio.push_recovering(attempt, mic, timeline, tagged({2s, 5s}, 12, .9f, 1), &native, true)
+              == PushResult::accepted && !native && audio.level(mic).peak == 0.f &&
+              audio.push_recovering(attempt, mic, timeline, tagged({2s, 5s}, 12, .9f, 1), nullptr, true)
+              == PushResult::discarded, "T99: admitted old prefix survives exactly once without reviving the meter");
+  require(audio.push(attempt, mic, timeline, tagged({4s, 5s}, 4, 0.f, 3)) == PushResult::accepted &&
+              !audio.advance_gaps(attempt, mic, timeline, 5s, 5s, GapReason::final),
+          "T99: new real-zero input is separate from a source-off range");
+  const auto old = audio.pull(timeline, 5s, 100);
+  require_batch(old, 0, 12);
+  require(old->source_generation[1] == 1 && old->interleaved[2][8] == .9f && old->gaps.empty(),
+          "T99: pre-close accepted data retains its original location");
+  require(audio.advance_silent_through(timeline, 5s) == 16, "T99: skip the one-second disabled region only");
+  const auto current = audio.pull(timeline, 5s, 100);
+  require_batch(current, 16, 4);
+  require(current->active_mask == 2 && current->source_generation[1] == 3 &&
+              std::ranges::all_of(current->interleaved[0], [](float x) { return x == 0.f; }),
+          "T99: old tone cannot leak into a re-enabled silent microphone");
+  require(!audio.activate(attempt, system, 1, 4s) && !audio.close(attempt, mic, 3, 4s) &&
+              audio.close(attempt, mic, 3, 5s) && audio.seal(attempt) &&
+              !audio.activate(attempt, system, 1, 6s), "T99: no retroactive lane edits or new input after seal");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const std::pair<std::string_view, void (*)()> tests[] = {
+      {"T99-cast-floor-clock", cast_floor_clock_boundaries},
+      {"T99-cast-floor-hold", cast_floor_held_tap_and_switch},
+      {"T99-cast-floor-clip", cast_floor_recovered_window},
+      {"T99-cast-floor-mix", cast_floor_all_contributors},
+      {"T99-cast-floor-padding", cast_floor_padding_and_real_silence},
+      {"T99-cast-floor-pause", cast_floor_pause_on_either_lane},
+      {"T99-dynamic-tracks", dynamic_movie_tracks_follow_the_final_cutoff},
+      {"T99-dynamic-silence", dynamic_silence_pause_and_no_packets},
+      {"T99-dynamic-clock", dynamic_device_clock_edges},
+      {"T99-dynamic-generations", dynamic_generation_boundaries_and_meters},
       {"S06-routing", track_routing_and_signal},
       {"S07-cuts", half_open_intervals_and_sample_cuts},
       {"S08-tail", late_tail_and_earlier_stop},
@@ -1043,7 +1551,8 @@ int main(int argc, char** argv) {
       {"RC1-windows", clipped_recovery_windows},
       {"RC1-pause", paused_recovery_and_pending_resume},
       {"RC1-tails", two_missing_tails_and_tighter_stop},
-      {"RC1-pressure", sustained_gap_pressure},
+      {"RC1-pressure", [] { sustained_gap_pressure(false); }},
+      {"T99-dynamic-pressure", [] { sustained_gap_pressure(true); }},
   };
   bool ran = false;
   for (const auto& [name, test] : tests) {

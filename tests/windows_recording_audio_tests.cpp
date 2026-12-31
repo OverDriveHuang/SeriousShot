@@ -482,6 +482,10 @@ class Script final : public IAudioCaptureClient {
     *flags = active.flags;
     *position = active.position;
     *stamp = active.stamp;
+    if (ahead && !active.position) {
+      *stamp = stamp_now() + 600'000;
+      first_stamp = *stamp;
+    }
     return S_OK;
   }
 
@@ -495,6 +499,8 @@ class Script final : public IAudioCaptureClient {
   std::atomic<ULONG> references{1};
   std::atomic<unsigned> entered{}, released{};
   std::atomic<bool> incorrect_thread{};
+  bool ahead{};
+  std::atomic<UINT64> first_stamp{};
 
  private:
   std::mutex mutex;
@@ -611,6 +617,7 @@ void packet_clock() {
     auto recovered = pop(capture).block;
     require(d && d->reason == reason && recovered && recovered->device_timing &&
             recovered->device_timing->first_device_frame == d->position &&
+            recovered->capture_floor && *recovered->capture_floor <= recovered->source_time.begin &&
             recovered->source_time.end - recovered->source_time.begin == 10ms,
             "missing source fault, stale anchor, or stretched audio");
     if (d->reason == "wasapi")
@@ -619,6 +626,91 @@ void packet_clock() {
     else
       require(!d->hresult, "synthetic HRESULT for a clock error");
   }
+}
+
+void packet_first_observation() {
+  Script script;
+  script.ahead = true;
+  script.add({0, 0, 480, AUDCLNT_BUFFERFLAGS_SILENT});
+  AudioCapture capture(19, {true, false}, [&](Source) { return script.open(); });
+  capture.open();  // Waits through the first device timestamp.
+  require(!capture.failure() && script.first_stamp.load(), "future anchor failed");
+  const auto stamp = script.first_stamp.load();
+  const Time first{static_cast<Time::rep>(stamp * 100)};
+  script.add({480, stamp + 100'000});
+  wait_until([&] { return capture.buffered(Source::system) != 0; }, "missing delayed anchor");
+  auto block = pop(capture).block;
+  capture.close();
+  require(block && block->source_time.begin == first && block->capture_floor &&
+          *block->capture_floor >= first - 60ms && *block->capture_floor < first,
+          "future QPC or next GetBuffer replaced the first observation");
+}
+
+void packet_retry_observation() {
+  Script script;
+  script.add({0, stamp_now(), 7200});
+  AudioCapture capture(20, {true, false}, [&](Source) { return script.open(); });
+  capture.open();
+  require(!capture.failure(), "retry warmup");
+  const auto stamp = stamp_now() + 1'200'000;
+  const Time qpc{static_cast<Time::rep>(stamp * 100)};
+  script.add({7200, stamp, 480, 0, .875f, S_OK, AUDCLNT_E_BUFFER_ERROR});
+  wait_until([&] { return capture.buffered(Source::system) != 0; }, "missing initial release failure");
+  const auto failed = pop(capture);
+  require(failed.diagnostic && failed.diagnostic->api == "capture_release_buffer" && !failed.block,
+          "failed release committed an anchor");
+  // Admit a new viewer and issue its IDR after the first observation, but
+  // before the future QPC. Both the second failure and the successful retry
+  // arrive after that QPC. Neither may make these samples new to the viewer.
+  const auto approval = failed.at.time_since_epoch() + 1ms;
+  const auto idr = approval + 1ms;
+  require(idr < qpc, "retry did not straddle approval and IDR");
+  std::this_thread::sleep_until(RecordingClock::time_point{qpc});
+  script.add({7200, stamp, 480, 0, .625f, S_OK, AUDCLNT_E_BUFFER_ERROR});
+  script.add({7200, stamp, 480, 0, .125f});
+  script.add({7680, stamp + 100'000});
+  script.add({8160, stamp + 200'000});
+  wait_until([&] { return capture.buffered(Source::system) >= 3; }, "missing repeated release and retry");
+  capture.close();
+  const auto repeated = pop(capture);
+  const auto retry = pop(capture).block;
+  const auto next = pop(capture).block;
+  require(repeated.diagnostic && repeated.diagnostic->api == "capture_release_buffer" && !repeated.block &&
+          repeated.at.time_since_epoch() >= qpc && retry && retry->source_time.begin == qpc &&
+          retry->capture_floor && *retry->capture_floor < approval &&
+          retry->interleaved == std::vector<float>(960, .125f),
+          "repeat failure advanced the original floor or exposed unconfirmed PCM");
+  require(next && next->capture_floor && *next->capture_floor > idr && !capture.buffered(Source::system),
+          "release failure poisoned disjoint PCM");
+}
+
+void packet_retry_overlap() {
+  Script script;
+  const auto start = stamp_now() - 500'000;
+  script.add({0, start});
+  AudioCapture capture(21, {true, false}, [&](Source) { return script.open(); });
+  capture.open();
+  require(!capture.failure(), "overlap warmup");
+  script.add({480, start + 100'000, 480, 0, .875f, S_OK, AUDCLNT_E_BUFFER_ERROR});
+  // Both halves intersect the failed packet. A successful release of the
+  // first half must not retire the evidence covering the second half.
+  script.add({480, start + 100'000, 240, 0, .25f});
+  script.add({720, start + 150'000, 240, 0, .5f});
+  script.add({960, start + 200'000});
+  script.add({1440, start + 300'000});
+  wait_until([&] { return capture.buffered(Source::system) >= 4; }, "missing split retry");
+  capture.close();
+  const auto failed = pop(capture);
+  require(failed.diagnostic && failed.diagnostic->api == "capture_release_buffer" && !failed.block,
+          "split retry lost the original failure");
+  for (float value : {.25f, .5f}) {
+    const auto block = pop(capture).block;
+    require(block && !block->capture_floor && block->interleaved == std::vector<float>(480, value),
+            "ambiguous retry entered the cast or lost its recording PCM");
+  }
+  const auto next = pop(capture).block;
+  require(next && next->capture_floor == next->source_time.begin && !capture.buffered(Source::system),
+          "non-overlapping packet failed to recover");
 }
 
 void endpoint_startup() {
@@ -860,6 +952,9 @@ int main(int argc, char** argv) {
     endpoint_startup();
     endpoint_faults();
     packet_clock();
+    packet_first_observation();
+    packet_retry_observation();
+    packet_retry_overlap();
     denied_while_releasing_bad_packet();
     blocked_endpoint();
     ingress_limits(false);

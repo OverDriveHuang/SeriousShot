@@ -27,10 +27,11 @@ struct WindowsSyntheticFailure { Error error; };
 struct WindowsD3DDevice {
   winrt::com_ptr<ID3D11Device> device;
   winrt::com_ptr<ID3D11DeviceContext> context;
-  WindowsD3DDevice() {
+  WindowsD3DDevice() : WindowsD3DDevice(D3D11_CREATE_DEVICE_BGRA_SUPPORT) {}
+  explicit WindowsD3DDevice(UINT flags) {
     constexpr D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};
     winrt::check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,levels,2,D3D11_SDK_VERSION,device.put(),nullptr,context.put()));
+        flags,levels,2,D3D11_SDK_VERSION,device.put(),nullptr,context.put()));
   }
   WindowsShaderCode compile(const char* source,const char* entry,const char* target) {
     return windows_shader_cache().compile({source, entry, target});

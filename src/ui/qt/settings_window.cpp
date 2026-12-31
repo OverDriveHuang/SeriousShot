@@ -1,3 +1,4 @@
+#include "ui/qt/cast_join.hpp"
 #include <QTimer>
 #include "ui/qt/analysis_readings.hpp"
 #include "ui/qt/settings_window.hpp"
@@ -49,6 +50,44 @@ QLabel* shortcut_value(const QString& value, QWidget* parent) {
   label->setTextInteractionFlags(Qt::TextSelectableByMouse);
   return label;
 }
+
+QFormLayout* settings_form(QGroupBox* box) {
+  auto* form = new QFormLayout(box);
+  form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+  form->setRowWrapPolicy(QFormLayout::DontWrapRows);
+  form->setHorizontalSpacing(18);
+  form->setVerticalSpacing(14);
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  return form;
+}
+
+class SettingsHint final : public QLabel {
+ public:
+  SettingsHint(const QString& text, QWidget* parent) : QLabel(text, parent) {
+    // A local WindowText override can hide changes to that role on the label.
+    // Watch the parent instead, so setting our own palette cannot recurse.
+    parent->installEventFilter(this);
+    update_ink();
+  }
+
+ private:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (watched == parentWidget() && event->type() == QEvent::PaletteChange) update_ink();
+    return QLabel::eventFilter(watched, event);
+  }
+
+  void update_ink() {
+    const auto base = parentWidget()->palette();
+    QPalette colors;
+    colors.setResolveMask(0);
+    for (const auto group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
+      auto ink = base.color(group, QPalette::WindowText);
+      ink.setAlphaF(0.68f);
+      colors.setColor(group, QPalette::WindowText, ink);
+    }
+    setPalette(colors);
+  }
+};
 
 QString login_startup_text(const LoginStartupText& text, const std::string& fallback) {
   if (!text.id) return QString::fromStdString(fallback);
@@ -211,6 +250,17 @@ SettingsWindow::SettingsWindow(
   loading_controls_ = true;
   build_recording_tab(recording_page);
   loading_controls_ = false;
+  cast_join_ = new CastJoin(*tabs, recording_page->layout()->contentsMargins());
+  //% "Cast"
+  tabs->addTab(cast_join_, qtTrId("settings.tab.cast"));
+  cast_join_->restore_settings = [this, tabs] {
+    tabs->setCurrentWidget(cast_join_);
+    reload_and_show();
+  };
+  cast_join_->save_sharing = [this](const SettingsPatch& patch) {
+    persist_sharing_preference(patch);
+  };
+  bind_cast_join(*cast_join_);
   auto* analysis_page=new QWidget(tabs);
   //% "Analysis"
   tabs->addTab(analysis_page,qtTrId("settings.tab.analysis"));
@@ -231,12 +281,8 @@ SettingsWindow::SettingsWindow(
   general_section->addWidget(general_label);
   auto* general = new QGroupBox(this);
   general->setObjectName(QStringLiteral("generalSettingsContainer"));
-  general_form_ = new QFormLayout(general);
+  general_form_ = settings_form(general);
   general_form_->setSizeConstraint(QLayout::SetMinimumSize);
-  general_form_->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-  general_form_->setRowWrapPolicy(QFormLayout::DontWrapRows);
-  general_form_->setHorizontalSpacing(18);
-  general_form_->setVerticalSpacing(14);
   login_startup_check_ = new QCheckBox(general);
   login_startup_check_->setObjectName(QStringLiteral("loginStartupCheckBox"));
   //% "Launch at login"
@@ -358,19 +404,6 @@ SettingsWindow::SettingsWindow(
       static_cast<int>(SaveFormat::ultra_hdr_jpeg));
   //% "Format"
   general_form_->addRow(qtTrId("settings.format.label"), save_format_combo_);
-  pq_diffuse_white_combo_ = new QComboBox(general);
-  pq_diffuse_white_combo_->setObjectName(QStringLiteral("pqDiffuseWhiteCombo"));
-  pq_diffuse_white_combo_->setMinimumWidth(390);
-  pq_diffuse_white_combo_->addItem(
-      QStringLiteral("100 nit"), static_cast<int>(PqDiffuseWhite::nits_100));
-  pq_diffuse_white_combo_->addItem(
-      QStringLiteral("203 nit"), static_cast<int>(PqDiffuseWhite::nits_203));
-  pq_diffuse_white_combo_->setToolTip(
-      //% "Applies to HDR Display P3 PQ output only."
-      qtTrId("settings.diffuse_white.hint"));
-  general_form_->addRow(
-      //% "PQ Diffuse White"
-      qtTrId("settings.diffuse_white.label"), pq_diffuse_white_combo_);
   hdr_pq_precision_combo_ = new QComboBox(general);
   hdr_pq_precision_combo_->setObjectName(QStringLiteral("hdrPqPrecisionCombo"));
   hdr_pq_precision_combo_->setMinimumWidth(390);
@@ -413,8 +446,51 @@ SettingsWindow::SettingsWindow(
   general_form_->addRow(
       //% "JPEG quality"
       qtTrId("settings.jpeg_quality.label"), ultra_hdr_jpeg_quality_combo_);
+  general_section->addWidget(general);
+
+  auto* capture_section = new QVBoxLayout();
+  capture_section->setContentsMargins(0, 0, 0, 0);
+  capture_section->setSpacing(6);
+  //% "Capture and output"
+  auto* capture_title = new QLabel(qtTrId("settings.section.capture_output"), this);
+  capture_title->setObjectName(QStringLiteral("captureOutputSectionLabel"));
+  capture_title->setFont(font());
+  capture_section->addWidget(capture_title);
+  auto* capture_output = new QGroupBox(this);
+  capture_output->setObjectName(QStringLiteral("captureOutputSettingsContainer"));
+  capture_output->setAccessibleName(capture_title->text());
+  capture_output_form_ = settings_form(capture_output);
+  capture_output_form_->setSizeConstraint(QLayout::SetMinimumSize);
+
+  auto* white_field = new QVBoxLayout();
+  white_field->setContentsMargins(0, 0, 0, 0);
+  white_field->setSpacing(5);
+  pq_diffuse_white_combo_ = new QComboBox(capture_output);
+  pq_diffuse_white_combo_->setObjectName(QStringLiteral("pqDiffuseWhiteCombo"));
+  pq_diffuse_white_combo_->setMinimumWidth(390);
+  pq_diffuse_white_combo_->setFocusPolicy(Qt::StrongFocus);
+  pq_diffuse_white_combo_->addItem(
+      //% "203 nit (default)"
+      qtTrId("settings.hdr_reference_white.default"), static_cast<int>(PqDiffuseWhite::nits_203));
+  pq_diffuse_white_combo_->addItem(
+      QStringLiteral("100 nit"), static_cast<int>(PqDiffuseWhite::nits_100));
+  //% "PQ HDR reference white"
+  auto* white_label = new QLabel(qtTrId("settings.hdr_reference_white"), capture_output);
+  white_label->setObjectName(QStringLiteral("pqDiffuseWhiteLabel"));
+  white_label->setBuddy(pq_diffuse_white_combo_);
+  pq_diffuse_white_combo_->setAccessibleName(white_label->text());
+  //% "Applies to HDR PNGs, HDR recordings and HDR screen sharing."
+  auto* white_hint = new SettingsHint(qtTrId("settings.hdr_reference_white.hint"), capture_output);
+  white_hint->setObjectName(QStringLiteral("pqDiffuseWhiteHint"));
+  white_hint->setWordWrap(true);
+  pq_diffuse_white_combo_->setToolTip(white_hint->text());
+  pq_diffuse_white_combo_->setAccessibleDescription(white_hint->text());
+  white_field->addWidget(pq_diffuse_white_combo_);
+  white_field->addWidget(white_hint);
+  capture_output_form_->addRow(white_label, white_field);
+  capture_output_form_->setAlignment(white_label, Qt::AlignTop | Qt::AlignRight);
 #ifdef Q_OS_WIN
-  auto* compatibility_row = new QWidget(general);
+  auto* compatibility_row = new QWidget(capture_output);
   auto* compatibility_layout = new QHBoxLayout(compatibility_row);
   compatibility_layout->setContentsMargins(0, 0, 0, 0);
   windows_capture_compatibility_check_ = new QCheckBox(
@@ -425,22 +501,18 @@ SettingsWindow::SettingsWindow(
   windows_capture_compatibility_check_->setAccessibleName(qtTrId("settings.windows_compatibility.accessible"));
   windows_capture_compatibility_check_->setTristate(true);
   compatibility_layout->addWidget(windows_capture_compatibility_check_);
-  auto* compatibility_help = new QLabel(
+  auto* compatibility_help = new SettingsHint(
       //% "Enable if brightness is incorrect"
       qtTrId("settings.windows_compatibility.hint"),
       compatibility_row);
   compatibility_help->setObjectName(QStringLiteral("windowsCaptureCompatibilityHelp"));
-  auto help_palette = compatibility_help->palette();
-  auto help_color = help_palette.color(QPalette::WindowText);
-  help_color.setAlphaF(0.68f);
-  help_palette.setColor(QPalette::WindowText, help_color);
-  compatibility_help->setPalette(help_palette);
+  windows_capture_compatibility_check_->setAccessibleDescription(compatibility_help->text());
   compatibility_layout->addWidget(compatibility_help);
   compatibility_layout->addStretch(1);
   //% "Win 10 brightness fix"
-  general_form_->addRow(qtTrId("settings.windows_compatibility.label"), compatibility_row);
+  capture_output_form_->addRow(qtTrId("settings.windows_compatibility.label"), compatibility_row);
 
-  auto* compatibility_options = new QWidget(general);
+  auto* compatibility_options = new QWidget(capture_output);
   auto* options_layout = new QHBoxLayout(compatibility_options);
   options_layout->setContentsMargins(24, 0, 0, 0);
   windows_capture_gain_check_ = new QCheckBox(
@@ -454,8 +526,10 @@ SettingsWindow::SettingsWindow(
   gain_validator->setLocale(QLocale::c());
   gain_validator->setNotation(QDoubleValidator::StandardNotation);
   windows_scrgb_gain_edit_->setValidator(gain_validator);
-  //% "scRGB RGB gain for Windows capture (0–3). Default: 0.5."
+  //% "scRGB gain (0–3, default 0.5) applies only when checked. It affects screenshots, new recordings and new screen shares you start on this PC."
   windows_scrgb_gain_edit_->setToolTip(qtTrId("settings.windows_compatibility.gain_hint"));
+  windows_scrgb_gain_edit_->setAccessibleName(QStringLiteral("scRGB gain"));
+  windows_scrgb_gain_edit_->setAccessibleDescription(windows_scrgb_gain_edit_->toolTip());
   windows_scrgb_gain_edit_->installEventFilter(this);
   options_layout->addWidget(windows_scrgb_gain_edit_);
   options_layout->addSpacing(18);
@@ -466,11 +540,10 @@ SettingsWindow::SettingsWindow(
       QStringLiteral("windowsCaptureBypassSdrWhiteCheckBox"));
   options_layout->addWidget(windows_capture_bypass_sdr_white_check_);
   options_layout->addStretch(1);
-  general_form_->addRow(compatibility_options);
+  capture_output_form_->addRow(compatibility_options);
 #endif
-  general_form_->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  update_general_label_width();
-  general_section->addWidget(general);
+  capture_section->addWidget(capture_output);
+
   auto* shortcuts_section = new QVBoxLayout();
   shortcuts_section->setContentsMargins(0, 0, 0, 0);
   shortcuts_section->setSpacing(6);
@@ -528,6 +601,7 @@ SettingsWindow::SettingsWindow(
   content_layout->setSpacing(18);
   content_layout->setSizeConstraint(QLayout::SetMinimumSize);
   content_layout->addLayout(general_section);
+  content_layout->addLayout(capture_section);
   auto* screenshot_root = new QVBoxLayout(screenshot_page);
   screenshot_root->setContentsMargins(analysis_margins);
   auto* screenshot_content = new QWidget(screenshot_page);
@@ -539,12 +613,7 @@ SettingsWindow::SettingsWindow(
   screenshot_label->setObjectName("screenshotSectionLabel");
   auto* screenshot_box = new QGroupBox(screenshot_content);
   screenshot_box->setObjectName("screenshotSettingsContainer");
-  screenshot_form_ = new QFormLayout(screenshot_box);
-  screenshot_form_->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-  screenshot_form_->setRowWrapPolicy(QFormLayout::DontWrapRows);
-  screenshot_form_->setHorizontalSpacing(18);
-  screenshot_form_->setVerticalSpacing(14);
-  screenshot_form_->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  screenshot_form_ = settings_form(screenshot_box);
   const auto move_row = [this](QWidget* field) {
     auto row = general_form_->takeRow(field);
     if (row.labelItem && row.fieldItem) {
@@ -559,13 +628,9 @@ SettingsWindow::SettingsWindow(
   move_row(enter_completion_combo_);
   move_row(double_click_completion_combo_);
   move_row(save_format_combo_);
-  move_row(pq_diffuse_white_combo_);
   move_row(hdr_pq_precision_combo_);
   move_row(ultra_hdr_jpeg_quality_combo_);
-#ifdef Q_OS_WIN
-  move_row(compatibility_row);
-  move_row(compatibility_options);
-#endif
+  update_general_label_width();
   auto* screenshot_section = new QVBoxLayout();
   screenshot_section->setContentsMargins(0, 0, 0, 0);
   screenshot_section->setSpacing(6);
@@ -596,6 +661,13 @@ SettingsWindow::SettingsWindow(
   general_scroll->setAutoFillBackground(false);
   general_scroll->viewport()->setAutoFillBackground(false);
   general_root->addWidget(general_scroll);
+  setTabOrder(open, pq_diffuse_white_combo_);
+#ifdef Q_OS_WIN
+  setTabOrder(pq_diffuse_white_combo_, windows_capture_compatibility_check_);
+  setTabOrder(windows_capture_compatibility_check_, windows_capture_gain_check_);
+  setTabOrder(windows_capture_gain_check_, windows_scrgb_gain_edit_);
+  setTabOrder(windows_scrgb_gain_edit_, windows_capture_bypass_sdr_white_check_);
+#endif
 
   status_label_ = new QLabel(this);
   status_label_->setObjectName(QStringLiteral("settingsStatusLabel"));
@@ -667,6 +739,9 @@ SettingsWindow::SettingsWindow(
   auto* close = new QPushButton(qtTrId("settings.close"), this);
   close->setObjectName(QStringLiteral("closeSettingsButton"));
   close->setDefault(true);
+  connect(tabs, &QTabWidget::currentChanged, this, [this, tabs, close] {
+    close->setDefault(tabs->currentWidget() != cast_join_);
+  });
   connect(close, &QPushButton::clicked, this, &QWidget::hide);
   actions->addWidget(open_logs);
   actions->addWidget(close);
@@ -687,13 +762,11 @@ SettingsWindow::SettingsWindow(
       });
   connect(windows_capture_gain_check_, &QCheckBox::clicked, this,
       [this](bool checked) {
-        persist_windows_capture_compatibility(
-            checked, snapshot_.windows_capture_bypass_sdr_white_enabled);
+        persist_windows_capture_compatibility(checked, std::nullopt);
       });
   connect(windows_capture_bypass_sdr_white_check_, &QCheckBox::clicked, this,
       [this](bool checked) {
-        persist_windows_capture_compatibility(
-            snapshot_.windows_capture_gain_enabled, checked);
+        persist_windows_capture_compatibility(std::nullopt, checked);
       });
 #endif
   connect(hdr_pq_precision_combo_, &QComboBox::currentIndexChanged, this,
@@ -814,10 +887,12 @@ void SettingsWindow::build_recording_tab(QWidget* page) {
   options->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   options->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
   options->setHorizontalSpacing(18); options->setVerticalSpacing(14);
-  for (int i = 0; i < 4; ++i) {
+  for (std::size_t i = 0; i < recording_combos_.size(); ++i) {
     auto* combo = new QComboBox(options_box); combo->setMinimumWidth(390);
     recording_combos_[i] = combo;
-    connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i](int) { if (!loading_controls_) persist_recording_preference(i); });
+    connect(combo, &QComboBox::currentIndexChanged, this, [this, i](int index) {
+      if (!loading_controls_ && index >= 0) persist_recording_preference(i);
+    });
   }
   recording_combos_[0]->setObjectName("recordingChromaCombo");
   recording_combos_[0]->addItem("4:2:0", int(RecordingChromaPreference::fixed_420));
@@ -934,7 +1009,7 @@ void SettingsWindow::persist_recording_hotkey(const std::string& canonical) {
   finish_saved_change(qtTrId("settings.recording.shortcut_saved"));
 }
 
-void SettingsWindow::persist_recording_preference(int field) {
+void SettingsWindow::persist_recording_preference(std::size_t field) {
   SettingsPatch patch; const int value = recording_combos_[field]->currentData().toInt();
   if (field == 0) patch.recording_chroma = static_cast<RecordingChromaPreference>(value);
   if (field == 1) patch.recording_frame_rate = static_cast<RecordingFrameRate>(value);
@@ -948,6 +1023,23 @@ void SettingsWindow::persist_recording_preference(int field) {
   }
   //% "Recording preference saved."
   finish_saved_change(qtTrId("settings.recording.saved"));
+}
+
+void SettingsWindow::persist_sharing_preference(const SettingsPatch& patch) {
+  const auto saved = settings_store_.save(patch);
+  if (!saved) {
+    const auto loaded = settings_store_.load();
+    if (loaded) accept_loaded_settings(loaded.value());
+    else restore_controls_from_snapshot();
+    const auto message = loaded
+        ? /*% "Could not save sharing settings (%1)." */ qtTrId("settings.cast.save_failed")
+        : /*% "Could not save or verify sharing settings (%1). Showing the last known values." */
+            qtTrId("settings.cast.unverified");
+    show_status(message.arg(QString::fromStdString(to_string(saved.error().code))), true);
+    return;
+  }
+  //% "Sharing settings saved."
+  finish_saved_change(qtTrId("settings.cast.saved"));
 }
 
 void SettingsWindow::set_language_runtime(QtUiLanguageRuntime& runtime) {
@@ -1187,15 +1279,15 @@ void SettingsWindow::reload_and_show() {
             .arg(QString::fromStdString(to_string(loaded.error().code))),
         true);
   } else {
-    snapshot_ = loaded.value();
-    restore_controls_from_snapshot();
     status_label_->hide();
+    accept_loaded_settings(loaded.value());
   }
   QtDefaultWindowActivation fallback;
   auto& activation = activation_ != nullptr ? *activation_ :
       static_cast<QtWindowActivationPort&>(fallback);
   activation.activate(*this);
-  setFocus(Qt::OtherFocusReason);
+  if (cast_join_->isVisible()) cast_join_->focus_entry();
+  else setFocus(Qt::OtherFocusReason);
 }
 
 void SettingsWindow::restore_controls_from_snapshot() {
@@ -1208,8 +1300,11 @@ void SettingsWindow::restore_controls_from_snapshot() {
   analyzer_readings_->set_selected(d.analyzer.selected);
 
   loading_controls_ = true;
-  const int recording_values[] = {int(snapshot_.recording_chroma), int(snapshot_.recording_frame_rate), int(snapshot_.recording_quality), int(snapshot_.recording_sdr_gamut)};
-  for (int i = 0; i < 4; ++i) {
+  cast_join_->set_sharing_settings(snapshot_.cast_preference, snapshot_.cast_frame_rate);
+  const std::array recording_values{int(snapshot_.recording_chroma), int(snapshot_.recording_frame_rate),
+                                    int(snapshot_.recording_quality), int(snapshot_.recording_sdr_gamut)};
+  static_assert(recording_values.size() == std::tuple_size_v<decltype(recording_combos_)>);
+  for (std::size_t i = 0; i < recording_combos_.size(); ++i) {
     QSignalBlocker blocker(recording_combos_[i]);
     recording_combos_[i]->setCurrentIndex(std::max(0, recording_combos_[i]->findData(recording_values[i])));
   }
@@ -1289,19 +1384,27 @@ void SettingsWindow::restore_controls_from_snapshot() {
   loading_controls_ = false;
 }
 
+void SettingsWindow::accept_loaded_settings(const SettingsSnapshot& loaded) {
+  snapshot_ = loaded;
+  restore_controls_from_snapshot();
+  if (std::exchange(pending_settings_application_, false) && applied_) {
+    applied_(snapshot_);
+  }
+}
+
 void SettingsWindow::finish_saved_change(const QString& success_message) {
+  // A successful write may outlive a failed readback. Only apply a complete
+  // snapshot, once, even if the next successful read comes from another edit.
+  pending_settings_application_ = true;
   const auto loaded = settings_store_.load();
   if (!loaded) {
+    restore_controls_from_snapshot();
     //% "Settings were saved, but could not be reloaded."
     show_status(qtTrId("settings.reload_failed"), true);
     return;
   }
-  snapshot_ = loaded.value();
-  restore_controls_from_snapshot();
   show_status(success_message, false);
-  if (applied_) {
-    applied_(snapshot_);
-  }
+  accept_loaded_settings(loaded.value());
 }
 
 void SettingsWindow::set_hidden_handler(std::function<void()> callback) {
@@ -1324,6 +1427,9 @@ bool SettingsWindow::event(QEvent* event) {
     finish_recording_editor(false);
   }
   const auto handled = QWidget::event(event);
+  if (cast_join_ && ((event->type() == QEvent::Hide && !isMinimized()) ||
+                     (event->type() == QEvent::Close && event->isAccepted())))
+    cast_join_->settings_hidden();
   if (event->type() == QEvent::Hide && hidden_handler_) hidden_handler_();
   if (event->type() == QEvent::FontChange ||
       event->type() == QEvent::ApplicationFontChange ||
@@ -1334,25 +1440,32 @@ bool SettingsWindow::event(QEvent* event) {
 }
 
 void SettingsWindow::update_general_label_width() {
-  if (general_form_ == nullptr) return;
-  int width = 0;
-  // Include hidden format-specific labels, so changing format never moves
-  // the common controls. Recompute from the actual font, not a fixed px value.
-  for (int row = 0; row < general_form_->rowCount(); ++row) {
-    auto* item = general_form_->itemAt(row, QFormLayout::LabelRole);
-    if (item == nullptr || item->widget() == nullptr) continue;
-    item->widget()->setMinimumWidth(0);
-    width = std::max(width, item->widget()->sizeHint().width());
-  }
-  for (int row = 0; row < general_form_->rowCount(); ++row) {
-    auto* item = general_form_->itemAt(row, QFormLayout::LabelRole);
-    if (item != nullptr && item->widget() != nullptr) {
-      item->widget()->setMinimumWidth(width);
-      if (auto* label = qobject_cast<QLabel*>(item->widget())) {
-        label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  // Align both General groups together. On Screenshot include the hidden
+  // format-specific rows so switching formats keeps the fields in place.
+  const auto align_labels = [this](std::initializer_list<QFormLayout*> forms, int minimum_width = 0) {
+    std::vector<QLabel*> labels;
+    int width = minimum_width;
+    for (auto* form : forms) {
+      if (!form) continue;
+      for (int row = 0; row < form->rowCount(); ++row) {
+        auto* item = form->itemAt(row, QFormLayout::LabelRole);
+        auto* label = item ? qobject_cast<QLabel*>(item->widget()) : nullptr;
+        if (!label) continue;
+        if (pq_diffuse_white_combo_ && label->buddy() == pq_diffuse_white_combo_) {
+          label->setFixedHeight(pq_diffuse_white_combo_->sizeHint().height());
+        }
+        label->setMinimumWidth(0);
+        width = std::max(width, label->sizeHint().width());
+        labels.push_back(label);
       }
     }
-  }
+    for (auto* label : labels) {
+      label->setMinimumWidth(width);
+      label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    }
+  };
+  align_labels({general_form_, capture_output_form_}, 170);
+  align_labels({screenshot_form_});
 }
 
 bool SettingsWindow::eventFilter(QObject* watched, QEvent* event) {
@@ -1667,11 +1780,10 @@ void SettingsWindow::persist_save_format() {
 }
 
 void SettingsWindow::update_format_specific_controls() {
-  if (general_form_ == nullptr) return;
+  if (screenshot_form_ == nullptr) return;
   const auto selected = static_cast<SaveFormat>(
       save_format_combo_->currentData().toInt());
   const bool is_png = selected == SaveFormat::png_display_p3_dual_range;
-  screenshot_form_->setRowVisible(pq_diffuse_white_combo_, is_png);
   screenshot_form_->setRowVisible(hdr_pq_precision_combo_, is_png);
   screenshot_form_->setRowVisible(ultra_hdr_jpeg_quality_combo_, !is_png);
 }
@@ -1685,45 +1797,42 @@ void SettingsWindow::persist_pq_diffuse_white() {
       requested, settings_store_);
   if (!changed) {
     restore_controls_from_snapshot();
-    //% "Could not update PQ Diffuse White."
-    show_status(qtTrId("settings.diffuse_white.save_failed"), true);
+    //% "Could not update HDR reference white."
+    show_status(qtTrId("settings.hdr_reference_white.save_failed"), true);
     return;
   }
-  //% "PQ Diffuse White updated."
-  finish_saved_change(qtTrId("settings.diffuse_white.saved"));
+  //% "HDR reference white updated."
+  finish_saved_change(qtTrId("settings.hdr_reference_white.saved"));
 }
 
 void SettingsWindow::persist_windows_scrgb_gain() {
 #ifdef Q_OS_WIN
   if (loading_controls_ || suppress_gain_editing_finished_) return;
-  persist_windows_capture_compatibility(
-      snapshot_.windows_capture_gain_enabled,
-      snapshot_.windows_capture_bypass_sdr_white_enabled);
+  persist_windows_capture_compatibility(std::nullopt, std::nullopt);
 #endif
 }
 
 void SettingsWindow::persist_windows_capture_compatibility(
-    bool gain_enabled, bool bypass_sdr_white_enabled) {
+    std::optional<bool> gain_enabled, std::optional<bool> bypass_sdr_white_enabled) {
 #ifdef Q_OS_WIN
   if (loading_controls_) return;
   bool parsed = false;
-  const auto editor_text = windows_scrgb_gain_edit_->text();
-  double requested = QLocale::c().toDouble(editor_text, &parsed);
-  if (editor_text == windows_gain_text(snapshot_.windows_scrgb_gain)) {
-    requested = snapshot_.windows_scrgb_gain;
-    parsed = true;
-  }
+  const double requested = QLocale::c().toDouble(windows_scrgb_gain_edit_->text(), &parsed);
   if (!parsed || !valid_windows_scrgb_gain(requested)) {
     restore_controls_from_snapshot();
     //% "Win 10 brightness fix: scRGB gain must be a finite number from 0 to 3."
     show_status(qtTrId("settings.windows_compatibility.gain_invalid"), true);
     return;
   }
-  if (gain_enabled == snapshot_.windows_capture_gain_enabled &&
-      bypass_sdr_white_enabled == snapshot_.windows_capture_bypass_sdr_white_enabled &&
-      requested == snapshot_.windows_scrgb_gain) return;
+  // The display can be rounded or stale after a failed readback. Leave
+  // untouched fields to the store, which merges against the latest values.
+  std::optional<double> gain;
+  const double previous = snapshot_.windows_scrgb_gain;
+  if (requested != previous && requested != QLocale::c().toDouble(windows_gain_text(previous)))
+    gain = requested;
+  if (!gain_enabled.has_value() && !bypass_sdr_white_enabled.has_value() && !gain.has_value()) return;
   const auto changed = SettingsWorkflow::change_windows_capture_compatibility(
-      gain_enabled, bypass_sdr_white_enabled, requested, settings_store_);
+      gain_enabled, bypass_sdr_white_enabled, gain, settings_store_);
   if (!changed) {
     restore_controls_from_snapshot();
     //% "Could not update Win 10 capture compatibility."

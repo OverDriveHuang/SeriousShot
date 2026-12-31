@@ -30,7 +30,11 @@ src/ui/qt/pinned_screenshot_preview.cpp
 src/ui/qt/pinned_screenshot_window.cpp
 src/ui/qt/qt_overlay_host.hpp
 src/ui/qt/reading_selector.hpp
+src/ui/qt/cast_host.cpp
+src/ui/qt/cast_join.cpp
+src/ui/qt/cast_viewer.cpp
 src/ui/qt/recording_overlay.cpp
+src/ui/qt/recording_toolbar_grip.hpp
 src/ui/qt/save_success_feedback.cpp
 src/ui/qt/settings_window.cpp
 src/ui/qt/ui_language_runtime.cpp

@@ -551,8 +551,9 @@ void decoration_and_preview() {
   }
   HDRSHOT_CHECK(window.property("windowsBorderReady").toBool());
   auto *collapse=window.findChild<QToolButton *>("pinCollapse");HDRSHOT_CHECK(collapse);
+  const int expanded_height=window.height();
   collapse->click();wait(150);
-  HDRSHOT_CHECK(window.height()==60);
+  HDRSHOT_CHECK(window.height()==52);
   HDRSHOT_CHECK(!IsWindowVisible(reinterpret_cast<HWND>(window.source_view()->presentation_surface()->winId())));
   HDRSHOT_CHECK(spin([&]{return windows_analysis_presentation_status(*data.auxiliary[0].presenter).completed>0;}));
   const auto hidden=windows_analysis_presentation_status(*data.presenter).requested;
@@ -595,7 +596,7 @@ void decoration_and_preview() {
     HDRSHOT_CHECK(transition[i].save(qEnvironmentVariable("HDRSHOT_PIN_NATIVE_CAPTURE")+
         QString("/transition-%1-%2ms.png").arg(i,2,10,QChar('0')).arg(frame_times[i])));
   }
-  HDRSHOT_CHECK(window.height()>60 && IsWindowVisible(reinterpret_cast<HWND>(window.source_view()->presentation_surface()->winId())));
+  HDRSHOT_CHECK(window.height()==expanded_height && IsWindowVisible(reinterpret_cast<HWND>(window.source_view()->presentation_surface()->winId())));
   HDRSHOT_CHECK(!card.isVisible());
   const auto stopped=windows_analysis_presentation_status(*data.auxiliary[1].presenter).requested;
   wait(400);HDRSHOT_CHECK(windows_analysis_presentation_status(*data.auxiliary[1].presenter).requested==stopped);
@@ -603,7 +604,7 @@ void decoration_and_preview() {
   // HWND boundary. Waiting and already-visible preview paths both participate.
   const std::array<QPoint,4> points{{QPoint(15,15),QPoint(4,18),QPoint(1,1),QPoint(31,31)}};
   for(std::size_t i=0;i<points.size();++i) {
-    collapse->click();wait(80);HDRSHOT_CHECK(window.height()==60);
+    collapse->click();wait(80);HDRSHOT_CHECK(window.height()==52);
     QApplication::sendEvent(collapse,&enter);wait(i%2?400:50);
     QWidget *receiver=i<2?surface:(i==3?window.findChild<QWidget *>("pinExpandBadge"):collapse);
     HDRSHOT_CHECK(receiver);
@@ -613,13 +614,13 @@ void decoration_and_preview() {
     SendMessageW(target,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(local.x(),local.y()));wait(15);
     HDRSHOT_CHECK(!IsWindowVisible(card_hwnd));
     SendMessageW(target,WM_LBUTTONUP,0,MAKELPARAM(local.x(),local.y()));wait(100);
-    HDRSHOT_CHECK(window.height()>60);
+    HDRSHOT_CHECK(window.height()==expanded_height);
   }
   collapse->click();wait(80);
   SendMessageW(thumb,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(point.x(),point.y()));wait(15);
   SendMessageW(thumb,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(-100,-100));wait(15);
   SendMessageW(thumb,WM_LBUTTONUP,0,MAKELPARAM(-100,-100));wait(400);
-  HDRSHOT_CHECK(window.height()==60 && !card.isVisible());
+  HDRSHOT_CHECK(window.height()==52 && !card.isVisible());
   collapse->click();wait(100);
   // Rebinding actual attached monitors must preserve native presentation and
   // the collapsed window extent. This does not simulate changing system DPI.

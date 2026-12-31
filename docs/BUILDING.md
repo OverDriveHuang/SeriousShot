@@ -1,6 +1,6 @@
 # 从源码构建 SeriousShot
 
-最后更新：2026-12-26 13:25:04 CST
+最后更新：2026-12-31 17:49:27 CST
 
 [返回产品介绍](../README.md)
 
@@ -13,8 +13,11 @@
 ```sh
 ./scripts/bootstrap_macos_dependencies.sh
 python3 scripts/build_update_dependencies.py
+bash scripts/build_macos_cast_runtime.sh
 python3 scripts/build-macos.py
 ```
+
+Apple Silicon 版投屏使用独立的 CPython 3.14、TLS 和 QUIC 运行环境。准备脚本按校验值下载依赖，在当前项目的 `.build-tools/` 内组装并验证。CMake 默认将 `.build-tools/cast-runtime` 复制到应用资源目录，使用已有运行环境时可在配置阶段指定 `-DHDRSHOT_CAST_RUNTIME=/path/to/cast-runtime`。变更依赖后请重新配置并构建，缺少投屏运行环境的应用无法通过打包检查。
 
 Mac 图形构建还会从 [Sparkle 官方发布页](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1) 获取 2.11.1，校验 SHA-256 后嵌入应用。离线配置可向 CMake 传入 `-DHDRSHOT_SPARKLE_ARCHIVE=/path/to/Sparkle-2.11.1.tar.xz`。下载器和 Qt 提示沿用原有签名目录，安装、替换和重启由 Sparkle 负责。开发构建默认没有发行公钥，无法自行安装正式更新。Windows 构建不需要 Sparkle。
 
@@ -38,9 +41,45 @@ python scripts/install-windows-qt.py
 ./scripts/build-windows.ps1
 ```
 
+Windows 投屏试用包另需运行 `scripts/package_windows_cast_preview.ps1`，仅编译可执行文件不会部署传输组件。参数包括构建目录 `-BuildDir`、含 Qt 和 CPython 3.12.10 x64 的 `-ToolsRoot`（解释器位于 `python/runtime/tools`）、libultrahdr 源码目录 `-UltraHdrRoot`、按 `scripts/package_windows_cast.py` 中 WHEELS 版本安装的 `-Packages` 目录和全新的 `-Destination`。运行时使用该目录下的 `SeriousShot.exe` 和 `cast/`。测试期间保持启动路径不变。首次主持可能触发 Windows 防火墙提示，由用户决定是否允许。
+
 图形构建需要 SDK 中的 `lupdate.exe`、`lrelease.exe` 及 `translations/qtbase_{en,zh_CN}.qm`。安装脚本会从 Qt 官方同版 MSVC x64 SDK 安装 Qt Declarative 构建工具依赖，运行两个工具的 `-version` 并检查标准文案目录。使用自备 SDK 时，工具、DLL 和翻译目录也需来自同一 Qt 版本。
 
-Windows 已接入原生分析器、命令行截图，以及 Legacy／ACM／HDR 颜色处理。Windows 10 21H2 在同时启用 scRGB gain=0.5 与“HDR 捕获不使用 SDRWhiteLevel 归一化”的已测条件下，HDR 和 Legacy 广色域截图均未发现问题；完整条件见首页实测矩阵。Windows 更新器已验证 89 个原生事务场景，包括真实进程退出、原目录替换、文件占用、回滚和中断恢复；本机 66 个 CTest 用例通过。隔离 testing 构建可显式开启原生自动覆盖，最终用户安装试用仍需按测试包操作验证。部分 Windows 10 环境截图偏亮或发浅时，可尝试开启设置中的“Windows 10 截图亮度兼容”。总开关默认关闭，全选时启用 scRGB gain 和“HDR 捕获不使用 SDRWhiteLevel 归一化”两个独立子项，只启用其一时显示半选；scRGB gain 可编辑，预设 0.5，仅启用该子项后生效。应按实际截图结果判断是否开启，不能推断所有 Windows 10 都需要调整。已测试的 Windows 11 环境未见上述现象。
+Windows 已接入原生分析器、命令行截图，以及 Legacy／ACM／HDR 颜色处理。Windows 10 21H2 在同时启用 scRGB gain=0.5 与“HDR 捕获不使用 SDRWhiteLevel 归一化”的已测条件下，HDR 和 Legacy 广色域截图均未发现问题；完整条件见首页实测矩阵。Windows 更新器已验证 89 个原生事务场景，包括真实进程退出、原目录替换、文件占用、回滚和中断恢复；本机 66 个 CTest 用例通过。隔离 testing 构建可显式开启原生自动覆盖，最终用户安装试用仍需按测试包操作验证。部分 Windows 10 环境截图偏亮或发浅时，可尝试开启“通用 → 采集与输出”中的“Win 10 采集亮度兼容”。总开关默认关闭，全选时启用 scRGB gain 和“HDR 捕获不使用 SDRWhiteLevel 归一化”两个独立子项，只启用其一时显示半选；scRGB gain 可编辑，预设 0.5，仅启用该子项后生效。应按实际截图结果判断是否开启，不能推断所有 Windows 10 都需要调整。已测试的 Windows 11 环境未见上述现象。
+
+## 构建 0.3.0 的投屏组件
+
+两端正式包都启用 HEVC 和 Opus 投屏。对应的[依赖源码、补丁和构建说明](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-cast-sources.tar.xz)随安装包一起提供。应用源码和投屏桥接代码位于 [v0.3.0](https://github.com/OverDriveHuang/SeriousShot/tree/v0.3.0)。运行时还要按上文准备各平台的 Python 环境。
+
+使用 Git 依赖树时，在独立目录检出以下固定版本。CMake 会检查这三个检出的版本和本地改动。构建目录中应用的 HEVC 补丁不会改写上游工作区。
+
+```sh
+git clone https://github.com/moonlight-stream/moonlight-common-c.git
+git -C moonlight-common-c checkout --detach b9260364ceec3cdf41cd617aab11a7a0bdbdbc6c
+git -C moonlight-common-c submodule update --init --recursive
+```
+
+按平台准备 Opus 1.6.1 静态库与 FFmpeg 动态库。macOS 的发布构建在准备全新 Python 环境时为 micromamba create 传入 `--relocate-prefix /usr/local/seriousshot-cast`，以免在运行库中保留临时目录。实际安装位置仍在单独的构建目录。macOS 使用 FFmpeg 9.1 的 libavcodec 和 libavutil，Windows 使用 moonlight-qt-deps v19 的 Windows x64 SDK，包含 dav1d 及上游 HEVC 补丁。在常规配置命令上追加下列参数，把示例路径换成本机绝对路径。
+
+```text
+-DHDRSHOT_CAST_MOONLIGHT=ON
+-DHDRSHOT_CAST_MOON_ROOT=/path/to/moonlight-common-c
+-DHDRSHOT_CAST_OPUS_ROOT=/path/to/static-opus-sdk
+-DHDRSHOT_CAST_FFMPEG_ROOT=/path/to/ffmpeg-sdk
+```
+
+自行开发只需上述投屏参数。制作带投屏的正式稳定版时，还要使用完整、未修改的导出快照和正式更新公钥，开启 `HDRSHOT_RELEASE_BUILD=ON`、`HDRSHOT_PUBLIC_CAST_RELEASE=ON`，将 `HDRSHOT_PRIVATE_CAST_CANDIDATE` 和 `HDRSHOT_UPDATE_TESTING` 设为 `OFF`。公开与私用的打包选项互斥。签发更新和 Apple 公证只用于发行，普通构建不需要任何发行私钥。
+
+Windows 正式打包使用独立输出文件，依赖目录包括已核验的 Qt、Python、投屏运行时和对应许可证。具体目录要求见脚本的 `--help` 及校验逻辑。
+
+```powershell
+python -I -B scripts/package_windows_release.py --build DIR --tools DIR --packages DIR --licenses DIR --output FILE.zip
+python -I -B tests/windows_release_package_tests.py --build DIR --licenses DIR FILE.zip
+```
+
+替换 Qt 时，可从[本版 Qt 源码附件](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-qt-sources.tar.xz)构建兼容的动态库，使用新的构建目录及对应的 `Qt6_DIR` 和 `CMAKE_PREFIX_PATH`，重新编译程序并部署同一套运行库与插件。macOS 在测试副本上用本地签名重新签署。
+
+再次分发时请阅读[投屏组件的许可和源码说明](../THIRD_PARTY_NOTICES.md#casting-with-moonlight-opus-and-ffmpeg)。保留 GPLv3、LGPL、MIT、BSD 等相应的许可证、版权和对应源码。
 
 ## 代码与分发
 
@@ -54,7 +93,7 @@ Windows 已接入原生分析器、命令行截图，以及 Legacy／ACM／HDR �
 
 仓库包含 CMake 引用的合成输入探针，不包含用户截图。公开快照的逐文件校验记录在 `.seriousshot-export.json`。
 
-正式分发前还需要框架部署、签名和许可审查。项目采用 [MIT 许可证](../LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+正式分发前还需要框架部署、签名和许可审查。项目自有源码采用 [MIT 许可证](../LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
 
 更新器构建选项：正式渠道使用 `HDRSHOT_UPDATE_CHANNEL=stable` 与正式 `HDRSHOT_UPDATE_PUBLIC_KEY`、`HDRSHOT_UPDATE_KEY_ID`；测试渠道须显式启用 `HDRSHOT_UPDATE_TESTING` 并配置独立测试公钥。私钥不得编入客户端。`HDRSHOT_WINDOWS_UPDATE_NATIVE_VALIDATED` 默认关闭，只有完成 Windows 原生更新事务验收后才启用自动覆盖；macOS 当前使用 DMG 安装路径。Windows 构建脚本已调用更新依赖准备脚本。
 

@@ -116,16 +116,17 @@ if(HDRSHOT_ENABLE_QT_HOST)
       src/platform/windows/windows_recording_video.cpp
       src/platform/windows/windows_recording_qsv.cpp
       src/platform/windows/windows_recording_audio.cpp
+      src/platform/windows/windows_recording_sources.cpp
       src/platform/windows/windows_recording_mp4.cpp
       src/platform/qt/qt_recording_file.cpp)
   target_link_libraries(hdrshot_windows_recording
       PUBLIC hdrshot_recording_session hdrshot_recording_media Qt6::Widgets
-      PRIVATE hdrshot_windows_capture hdrshot_windows_icc VPL d3d11 dxgi d3dcompiler
+      PRIVATE hdrshot_windows_capture hdrshot_windows_icc hdrshot_cast_transport VPL d3d11 dxgi d3dcompiler
               windowsapp mfplat mfreadwrite mfuuid ole32 uuid)
   target_compile_definitions(hdrshot_windows_recording PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   hdrshot_enable_warnings(hdrshot_windows_recording)
   if(BUILD_TESTING)
-    foreach(component IN ITEMS port window video audio qsv)
+    foreach(component IN ITEMS port window video audio qsv spool sources)
       set(test_name "hdrshot_windows_recording_${component}_tests")
       add_executable(${test_name} tests/windows_recording_${component}_tests.cpp)
       target_link_libraries(${test_name} PRIVATE hdrshot_windows_recording hdrshot_windows_qt_ports)
@@ -135,6 +136,8 @@ if(HDRSHOT_ENABLE_QT_HOST)
       set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows" TIMEOUT 30)
     endforeach()
     target_link_libraries(hdrshot_windows_recording_audio_tests PRIVATE mfplat mfuuid ole32)
+    target_link_libraries(hdrshot_windows_recording_spool_tests PRIVATE mfplat mfuuid ole32)
+    target_link_libraries(hdrshot_windows_recording_sources_tests PRIVATE mfplat mfuuid ole32)
     target_link_libraries(hdrshot_windows_recording_qsv_tests PRIVATE VPL d3d11 dxgi)
   endif()
   add_executable(hdrshot_windows_app WIN32 tools/windows_app.cpp
