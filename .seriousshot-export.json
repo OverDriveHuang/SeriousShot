@@ -19,11 +19,11 @@
       "mode": 420
     },
     "README.en.md": {
-      "sha256": "8e444337fe24897f0dc5406b804c06b32abe7e1e4643e1e33713d00c4bd18541",
+      "sha256": "6c948ae2cb53a4c0081595e0a9ae94800daeee4e4d77ff6c9e61554f8bf9c1ca",
       "mode": 420
     },
     "README.md": {
-      "sha256": "8e7f4ed80fad0112ed621ac5acb689a10ab30c9a81e721488241458542511451",
+      "sha256": "add84e50d9da657d9b8e21d8a616b223c84a9ecd02a06de2dcbd9519fcca5fba",
       "mode": 420
     },
     "THIRD_PARTY_NOTICES.md": {
@@ -244,6 +244,14 @@
     },
     "docs/images/annotation-toolbar-20261231-173835.png": {
       "sha256": "42a3e381363fe39af0763c3b56aee9d82de4100187a66a63d669b74ecef9ee23",
+      "mode": 420
+    },
+    "docs/images/cast-viewer-en-20270101-211901.png": {
+      "sha256": "dd7468c8ef63a5ccf2d7a54ca4d05b8e7987547a208d7a64357fd0c9817cedb6",
+      "mode": 420
+    },
+    "docs/images/cast-viewer-zh-CN-20270101-211859.png": {
+      "sha256": "6e9174e0b92d43da732da2e20e729e3ed3fc74b5453b851916424fcf8daad3c5",
       "mode": 420
     },
     "docs/images/magnifier-en-20261223-195946.png": {

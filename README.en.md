@@ -1,6 +1,6 @@
 # SeriousShot
 
-最后更新：2027-01-01 16:31:47 CST
+最后更新：2027-01-01 21:21:21 CST
 
 [简体中文](README.md) · English
 
@@ -35,7 +35,13 @@ Still images usually use less bandwidth. The 60 fps option uses the same bandwid
 3. The viewer list opens when someone requests access and closes shortly after you handle the last request. Click the viewer count to reopen the list or remove someone. Viewers can mute playback. Their choice persists when the host turns audio back on.
 4. Use **Rejoin** to request access again while the same session is active. The app keeps the last successful invitation in memory. Each new connection needs approval.
 
-Use the mouse wheel or pinch to zoom. Drag a zoomed image to pan. The toolbar lets you switch between Fit and 1:1. The controls on the right collapse the viewer, toggle full screen, and close the window.
+Use the mouse wheel or pinch to zoom. Drag a zoomed image to pan. Choose **Fit** to see the entire image or **1:1** to view it at its original pixel size.
+
+In full screen, move the pointer to the top edge of the picture and pause briefly to reveal the toolbar. It stays open while you use it and hides when you move away. On a Mac, you can also pause just below the menu bar. Press `Esc` to return to the window or click × to leave the session.
+
+<img src="docs/images/cast-viewer-en-20270101-211901.png" alt="Full-screen viewer controls from left to right: Fit, 1:1, drag handle, HDR to SDR, mute, pin, collapse, exit full screen and leave the session" width="860">
+
+This example shows an HDR stream with audio. The tone mapping and speaker controls appear when available.
 
 System audio includes sounds from apps outside the shared region. Turning on the microphone selects the system default input. Once approved, new viewers may first see the most recent frame from that same region. Their audio starts after approval.
 
@@ -58,6 +64,8 @@ Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colo
 With Rectangle, Ellipse, Line or Arrow active, drag an existing annotation to move it. Click once to select it or click empty space to clear the selection. The drawing tool stays active. To start a new shape on top of an existing one, hold `⌥ Option` on Mac or `Alt` on Windows before dragging.
 
 With Text active, click empty space to add text or drag to size the text box. Drag existing text to move it, or click once to select it and again to edit. While editing, drag to select characters. If you use an input method, finish choosing the characters before pressing `Enter` to confirm the text.
+
+Press `Esc` to cancel the current action, such as composing text with an input method, editing a text box, or dragging an annotation. If a blue outline remains, press `Esc` again to clear it. When nothing is active or selected, `Esc` exits capture even if the Text tool is still selected.
 
 <img src="docs/images/annotation-toolbar-20261231-173835.png" alt="Brush selected with a seven-color palette and stroke width above the annotation, undo, redo, analysis, save, copy and pin controls" width="700">
 
