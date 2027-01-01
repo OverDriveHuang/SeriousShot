@@ -108,21 +108,21 @@ struct CastTransportTestAccess {
     const auto worker = selected.readAll();
     if (worker != expected.readAll() ||
         QCryptographicHash::hash(worker, QCryptographicHash::Sha256).toHex() !=
-            "b47f953aeb64462dc06086fa60873b1d35e93d613959aacc59b2156eb0fc5fa8") return false;
+            "a84fc2e9c7fa90b9a0fc3a6450b68a8b628637b268c88d04fdde75c19c8808b7") return false;
     const QString setupCode = "import sys,runpy,os;sys.path[:0]=[os.getcwd(),os.path.abspath('packages')];";
     args = QStringList{"-I", "-B", "-u", "-c"};
     if (!opts.trace_recovery.isEmpty() || !opts.trace_output.isEmpty()) {
       QFile trace(opts.trace_recovery);
       if (!opts.valid_trace() || !trace.open(QIODevice::ReadOnly) ||
           QCryptographicHash::hash(trace.readAll(), QCryptographicHash::Sha256).toHex() !=
-              "2402072596144f1181841f787529ea411b806da53d2aa4c33068017e667d1a5a") return false;
+              "196457c8b466b8a5f52fbce16e1ea8c31b0adf6a75e5411e1bd1be525767f659") return false;
       args << setupCode + "import worker;sys.modules['network_worker']=worker;"
                           "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
            << opts.trace_recovery << opts.trace_output;
     } else if (opts.timeout || opts.hold) {
       QFile adapter(opts.adapter);
       const auto digest = opts.timeout ? "ef69e369ac97a5dd113557e23fd60d9da2d8b4cc89bee88066da94a91ddf1932"
-                                      : "ee4542ecb02c7934b5ef0220b052818f6a04dd16b722e28768096f05ee0524fd";
+                                      : "1638803ef7f6470eeb20768935bfc84cc22bd88b72225d6dc7fa00dfa3c663a7";
       if (opts.role != "join" || !QDir::isAbsolutePath(opts.adapter) || !adapter.open(QIODevice::ReadOnly) ||
           QCryptographicHash::hash(adapter.readAll(), QCryptographicHash::Sha256).toHex() != digest) return false;
       args << setupCode + "import worker;sys.modules['network_worker']=worker;"

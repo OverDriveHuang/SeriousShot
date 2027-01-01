@@ -14,6 +14,7 @@ class QWidget;
 
 namespace hdrshot {
 class QtOverlayHost;
+class OverlayEditorWidget;
 class DiagnosticsPort;
 struct AnnotationRenderPlan;
 
@@ -29,7 +30,9 @@ class DesktopOverlaySession final : public QObject {
   void present_without_clean_content(QtOverlayHost&);
   void ungrab(QtOverlayHost&,QWidget* target);
   bool filter_left_button(QtOverlayHost&,QWidget*,const QMouseEvent&);
+  void refresh_hover_cursor(const QKeyEvent& key);
   bool selecting() const {return pressed_!=nullptr;}
+  OverlayEditorWidget* owner_editor() const;
   void interrupt();
   bool navigate(QtOverlayHost&,bool back);
   bool virtual_canvas() const { return virtual_; }
@@ -53,8 +56,11 @@ class DesktopOverlaySession final : public QObject {
   std::shared_ptr<const AnnotationRenderPlan> preview_input_;
   PixelRect required_{};
   QPointer<QtOverlayHost> owner_,pressed_,left_button_host_;
+  QPointer<QtOverlayHost> hover_host_;
+  QPointF hover_point_;
   QPointer<QAbstractButton> pressed_button_;
   bool cancelled_button_{};
+  bool consume_double_click_{};
   DesktopPoint anchor_{};
   std::optional<PixelRect> candidate_;
   std::optional<SelectionAdjustment> adjustment_;

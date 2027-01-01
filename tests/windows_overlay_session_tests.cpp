@@ -15,7 +15,9 @@
 #include <QElapsedTimer>
 #include <QFrame>
 #include <QImage>
+#include <QInputMethodEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPointer>
 #include <QScreen>
 #include <QToolButton>
@@ -1319,8 +1321,172 @@ void check_replay_window(QtOverlayHost &host, const ReplayWindow &window) {
   }
 }
 
+enum class TextReplay { none, commit_before_release, commit_after_release, cancel };
+
+// Keep the real document/preview transaction without requiring a font bundle
+// for the native focus test. Glyph shape is covered by the FreeType tests.
+struct ReplayTextRasterizer final : TextRasterizerPort {
+  Result<TextMetrics, Error> measure(const TextMeasureRequest &) override {
+    return Result<TextMetrics, Error>::success({{24, 24}, "fixture"});
+  }
+  Result<TextCoverageMask, Error> rasterize(const TextRasterRequest &r) override {
+    const auto count = std::size_t(r.mask_size_px.width) * r.mask_size_px.height;
+    return Result<TextCoverageMask, Error>::success(
+        {r.object_id, r.mask_size_px, std::vector<std::uint8_t>(count, 128), "fixture"});
+  }
+};
+
+void altgr_preserves_annotation_tool_and_text() {
+  WindowsQtInputPlatformAdapter input;
+  ReplayTextRasterizer rasterizer;
+  OverlayEditorWidget editor({1000, 600}, 1., &rasterizer, "", input, {1, {0, 0, 1000, 600}});
+  editor.resize(1000, 600);
+  editor.show();
+  QApplication::processEvents();
+  std::vector<UiCommand> actions;
+  editor.set_action_requested([&](UiCommand command) { actions.push_back(command); });
+  const auto tool = [&](Qt::Key key) {
+    QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier);
+    QApplication::sendEvent(&editor, &event);
+  };
+  const auto pointer = [&](QEvent::Type type, QPointF p, Qt::KeyboardModifiers mods = {}) {
+    const auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+    QMouseEvent event(type, p, p, editor.mapToGlobal(p), button,
+                      type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, mods);
+    QApplication::sendEvent(&editor, &event);
+  };
+  tool(Qt::Key_1);
+  pointer(QEvent::MouseButtonPress, {100, 100});
+  pointer(QEvent::MouseButtonRelease, {300, 300});
+  HDRSHOT_CHECK(editor.annotations().objects.size() == 1);
+  const auto original = editor.annotations().objects.front();
+  tool(Qt::Key_4);
+  int offset{};
+  for (const auto mods : {Qt::ControlModifier | Qt::AltModifier, Qt::GroupSwitchModifier | Qt::AltModifier}) {
+    const QPointF p(200 + offset, 200);
+    pointer(QEvent::MouseMove, p, mods);
+    HDRSHOT_CHECK(editor.cursor().shape() == Qt::SizeAllCursor);
+    pointer(QEvent::MouseButtonPress, p, mods);
+    pointer(QEvent::MouseButtonRelease, p + QPointF(10, 0), Qt::AltModifier);
+    offset += 10;
+    HDRSHOT_CHECK(editor.annotations().objects.size() == 1);
+    const auto& moved = editor.annotations().objects.front();
+    HDRSHOT_CHECK(moved.id == original.id && moved.bounds.x == original.bounds.x + offset);
+  }
+  pointer(QEvent::MouseButtonPress, {220, 200}, Qt::AltModifier);
+  pointer(QEvent::MouseButtonRelease, {260, 200});
+  HDRSHOT_CHECK(editor.annotations().objects.size() == 2 && editor.annotations().objects.back().arrow_geometry);
+  tool(Qt::Key_5);
+  pointer(QEvent::MouseButtonPress, {400, 100});
+  pointer(QEvent::MouseButtonRelease, {530, 160});
+  auto* field = editor.findChild<QLineEdit*>("annotationTextEditor");
+  HDRSHOT_CHECK(field && field->hasFocus());
+  QKeyEvent altgr(QEvent::KeyPress, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier, QStringLiteral("ś"));
+  QApplication::sendEvent(field, &altgr);
+  HDRSHOT_CHECK(field->text() == QStringLiteral("ś") && actions.empty());
+}
+
+void replay_sibling_text_clicks(QtOverlayHost &owner, QtOverlayHost &sibling, TextReplay scenario) {
+  const auto owner_hwnd = reinterpret_cast<HWND>(owner.winId());
+  const auto sibling_hwnd = reinterpret_cast<HWND>(sibling.winId());
+  const auto owner_surface = static_cast<HWND>(owner.native_surface());
+  const auto sibling_surface = static_cast<HWND>(sibling.native_surface());
+  for (auto hwnd : {owner_hwnd, owner_surface, sibling_hwnd, sibling_surface})
+    HDRSHOT_CHECK(GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
+  auto *editor = dynamic_cast<OverlayEditorWidget *>(owner.findChild<QWidget *>("overlayEditor"));
+  auto *other = dynamic_cast<OverlayEditorWidget *>(sibling.findChild<QWidget *>("overlayEditor"));
+  HDRSHOT_CHECK(editor && other);
+  const auto activate = [](HWND hwnd) {
+    return SendMessageW(hwnd, WM_MOUSEACTIVATE, reinterpret_cast<WPARAM>(hwnd),
+                        MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
+  };
+  const auto send = [](HWND surface, UINT message, double scale) {
+    SendMessageW(surface, message, message == WM_LBUTTONDOWN ? MK_LBUTTON : 0,
+                 MAKELPARAM(qRound(36 * scale), qRound(24 * scale)));
+    HDRSHOT_CHECK(GetCapture() == (message == WM_LBUTTONDOWN ? surface : nullptr));
+  };
+  const auto press = [&] { send(sibling_surface, WM_LBUTTONDOWN, sibling.devicePixelRatioF()); };
+  const auto release = [&] { send(sibling_surface, WM_LBUTTONUP, sibling.devicePixelRatioF()); };
+
+  send(owner_surface, WM_LBUTTONDOWN, owner.devicePixelRatioF());
+  send(owner_surface, WM_LBUTTONUP, owner.devicePixelRatioF());
+  QApplication::processEvents();
+  QPointer<QLineEdit> edit = owner.findChild<QLineEdit *>("annotationTextEditor");
+  HDRSHOT_CHECK(edit && edit->isVisible() && edit->hasFocus() && editor->editing_text());
+  HDRSHOT_CHECK(GetActiveWindow() == owner_hwnd && GetFocus() == owner_hwnd);
+  struct FocusTrace final : QObject {
+    int losses{};
+    bool eventFilter(QObject *, QEvent *event) override {
+      if (event->type() == QEvent::FocusOut) ++losses;
+      return false;
+    }
+  } focus;
+  edit->installEventFilter(&focus);
+  NativeMessageTrace trace;
+  const auto check_draft = [&] {
+    HDRSHOT_CHECK(GetActiveWindow() == owner_hwnd && GetFocus() == owner_hwnd);
+    HDRSHOT_CHECK(edit && QApplication::focusWidget() == edit.data() && !focus.losses);
+    HDRSHOT_CHECK(std::none_of(trace.events.begin(), trace.events.end(), [&](const auto &e) {
+      return e.hwnd == owner_hwnd && e.message == WM_KILLFOCUS;
+    }));
+    HDRSHOT_CHECK(editor->editing_text() && !other->editing_text());
+    HDRSHOT_CHECK(editor->annotations().objects.empty() && other->annotations().objects.empty());
+  };
+  QInputMethodEvent preedit(QStringLiteral("zhong"), {});
+  QApplication::sendEvent(edit.data(), &preedit);
+  check_draft();
+  HDRSHOT_CHECK(edit->text().isEmpty());
+  // The layered window and its transparent area have separate native paths.
+  const auto activation = activate(sibling_hwnd);
+  HDRSHOT_CHECK(activate(sibling_surface) == MA_NOACTIVATE);
+  press();
+  QApplication::processEvents();
+  std::cerr << "preedit sibling WM_MOUSEACTIVATE=" << activation
+            << " owner=" << owner_hwnd << " active=" << GetActiveWindow()
+            << " focus=" << GetFocus() << " Qt FocusOut=" << focus.losses << '\n';
+  check_draft();
+  HDRSHOT_CHECK(activation == MA_NOACTIVATE);
+  const bool commit = scenario != TextReplay::cancel;
+  if (scenario == TextReplay::commit_after_release) {
+    release();
+    QApplication::processEvents();
+    check_draft();
+  }
+  QInputMethodEvent resolve;
+  if (commit) resolve.setCommitString(QStringLiteral("中"));
+  QApplication::sendEvent(QApplication::focusWidget(), &resolve);
+  if (scenario != TextReplay::commit_after_release) release();
+  QApplication::processEvents();
+  check_draft();
+  HDRSHOT_CHECK(edit->text() == (commit ? QStringLiteral("中") : QString{}));
+
+  // The first outside click with no preedit only closes the original draft.
+  HDRSHOT_CHECK(activate(sibling_hwnd) == MA_NOACTIVATE);
+  press();
+  release();
+  QApplication::processEvents();
+  HDRSHOT_CHECK(GetActiveWindow() == owner_hwnd && GetFocus() == owner_hwnd);
+  HDRSHOT_CHECK(!editor->editing_text() && !other->editing_text() && other->annotations().objects.empty());
+  const auto &objects = editor->annotations().objects;
+  HDRSHOT_CHECK(objects.size() == (commit ? 1u : 0u));
+  if (!objects.empty()) HDRSHOT_CHECK(objects.front().text == "中");
+
+  // With no draft left, the same click must transfer both focus and editing.
+  HDRSHOT_CHECK(activate(sibling_hwnd) == MA_ACTIVATE);
+  HDRSHOT_CHECK(activate(sibling_surface) == MA_NOACTIVATE);
+  press();
+  release();
+  QApplication::processEvents();
+  HDRSHOT_CHECK(GetActiveWindow() == sibling_hwnd && GetFocus() == sibling_hwnd);
+  auto *next = sibling.findChild<QLineEdit *>("annotationTextEditor");
+  HDRSHOT_CHECK(next && next->hasFocus() && next->text().isEmpty() && other->editing_text());
+  HDRSHOT_CHECK(!editor->editing_text() && editor->annotations().objects.empty());
+  HDRSHOT_CHECK(other->annotations().objects.size() == (commit ? 1u : 0u));
+}
+
 // All pointer messages go to the grabbing underlay, even across physical seams.
-void desktop_input_replay(bool reverse, const DesktopReplay &replay = single_monitor_replay()) {
+void desktop_input_replay(bool reverse, const DesktopReplay &replay = single_monitor_replay(),
+                          TextReplay text = TextReplay::none) {
   struct InputPreview final : PreviewPresenterPort {
     PixelRect last{};
     DisplayId target{};
@@ -1340,6 +1506,7 @@ void desktop_input_replay(bool reverse, const DesktopReplay &replay = single_mon
     }
   };
   CursorRestore restore(false, false);
+  if (text != TextReplay::none) restore.foreground = nullptr;
   const bool physical = replay.windows[0].monitor != nullptr;
   if (physical) {
     restore.foreground = nullptr; // Never activate another application's HWND.
@@ -1393,6 +1560,7 @@ void desktop_input_replay(bool reverse, const DesktopReplay &replay = single_mon
         std::make_unique<WindowsQtOverlayWindow>(display), ids[i],
         SelectionSnapshot{1, {}}, input, recovery);
     auto &host = *hosts[i];
+    if (text != TextReplay::none) host.set_text_rasterizer(std::make_shared<ReplayTextRasterizer>(), {});
     host.setGeometry(window.logical);
     HDRSHOT_CHECK(host.prepare_hidden_native_surface().has_value());
     if (physical) host.windowHandle()->setScreen(window.screen);
@@ -1463,6 +1631,19 @@ void desktop_input_replay(bool reverse, const DesktopReplay &replay = single_mon
     QKeyEvent press(QEvent::KeyPress, code, modifiers);
     QApplication::sendEvent(focused, &press);
   };
+
+  if (text != TextReplay::none) {
+    HDRSHOT_CHECK(!physical && !reverse && !stacked);
+    mouse(WM_LBUTTONDOWN, first.topLeft() + QPoint(8, 8));
+    mouse(WM_MOUSEMOVE, second.center());
+    mouse(WM_LBUTTONUP, second.bottomRight() - QPoint(8, 8));
+    const auto selected = source.current_desktop_plan();
+    HDRSHOT_CHECK(selected && selected->pieces.size() == 2 && !GetCapture());
+    key(Qt::Key_5);
+    replay_sibling_text_clicks(*hosts[end], source, text);
+    HDRSHOT_CHECK(exports.empty() && !recovery->pending() && !recovery->swallowing());
+    return;
+  }
 
   if (!physical) {
     // The exclusive client edge must not get clamped into the editor.
@@ -1601,8 +1782,9 @@ int main(int argc, char **argv) {
   HDRSHOT_CHECK(initialization && initialization.value().active_language == language &&
                 !initialization.value().catalog_error);
   const bool desktop_replay = argc > 1 && std::string(argv[1]) == "--desktop-input-replay";
+  const bool text_replay = argc > 1 && std::string(argv[1]) == "--desktop-text-replay";
   const bool message_replay =
-      physical_replay || desktop_replay || (argc > 1 && std::string(argv[1]) == "--message-replay");
+      physical_replay || desktop_replay || text_replay || (argc > 1 && std::string(argv[1]) == "--message-replay");
   const bool native_control =
       argc > 1 && (std::string(argv[1]) == "--visual-readings-native-control" ||
                    std::string(argv[1]) == "--visual-gamut-readings-native-control");
@@ -1676,12 +1858,23 @@ int main(int argc, char **argv) {
                        [=] { actual_screen_magnifier_readings(native_control, true); });
     return hdrshot::test::run(cases);
   }
-  const std::vector<hdrshot::test::TestCase> desktop_cases{
+  const std::vector<hdrshot::test::TestCase> text_cases{
+      {"Windows Alt draws, AltGr moves and types", altgr_preserves_annotation_tool_and_text},
+      {"desktop HWND: sibling press preserves preedit, commit once after release",
+       [] { desktop_input_replay(false, single_monitor_replay(), TextReplay::commit_after_release); }},
+      {"desktop HWND: commit preedit before sibling release without replaying the click",
+       [] { desktop_input_replay(false, single_monitor_replay(), TextReplay::commit_before_release); }},
+      {"desktop HWND: cancel preedit before sibling release, then resume normal clicks",
+       [] { desktop_input_replay(false, single_monitor_replay(), TextReplay::cancel); }},
+  };
+  if (text_replay) return hdrshot::test::run(text_cases);
+  std::vector<hdrshot::test::TestCase> desktop_cases{
       {"desktop HWND: last pixel, captured drag, history and keys",
        [] { desktop_input_replay(false); }},
       {"desktop HWND: negative captured coordinates and keys",
        [] { desktop_input_replay(true); }},
   };
+  desktop_cases.insert(desktop_cases.end(), text_cases.begin(), text_cases.end());
   if (desktop_replay) return hdrshot::test::run(desktop_cases);
   std::vector<hdrshot::test::TestCase> cases{
       {"native capture: self ownership, transfer, release and cancellation",

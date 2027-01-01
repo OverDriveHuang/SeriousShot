@@ -1857,9 +1857,16 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
 
         async def write_all():
             start = worker.NOW()
+            last_idr = None
             for kind, pts, au in samples:
                 await asyncio.sleep(max(0., start + (pts-first) / 1e6 - worker.NOW()))
                 await self.publish(kind, pts, au)
+                if kind == b'I':
+                    now = worker.NOW()
+                    if last_idr is not None:
+                        self.assertLess(now - last_idr, worker.MAX_AGE,
+                                        'test publisher stalled long enough to trigger ACK expiry')
+                    last_idr = now
             async with asyncio.timeout(2):
                 await a_finished.wait()
                 await c_finished.wait()
@@ -1874,12 +1881,21 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 if event['op'] == 'end':
                     return
 
-        async with asyncio.timeout(18):
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(write_all())
-                tasks.create_task(host_events())
-                for n, client in enumerate(clients):
-                    tasks.create_task(sample_viewer(n, client))
+        # Debug stack capture for every pipe read can slow the 60 Hz test
+        # publisher past the IDR receipt deadline. Keep the real workers and
+        # their timers untouched, and check the actual cadence above.
+        loop = asyncio.get_running_loop()
+        debug = loop.get_debug()
+        loop.set_debug(False)
+        try:
+            async with asyncio.timeout(18):
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(write_all())
+                    tasks.create_task(host_events())
+                    for n, client in enumerate(clients):
+                        tasks.create_task(sample_viewer(n, client))
+        finally:
+            loop.set_debug(debug)
 
         a, b, c = received
         self.assertEqual(a, [(kind, pts, 1) for kind, pts, _ in samples])

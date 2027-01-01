@@ -14,8 +14,8 @@ import shutil
 import subprocess
 import sys
 
-WORKER_SHA = 'b47f953aeb64462dc06086fa60873b1d35e93d613959aacc59b2156eb0fc5fa8'
-HOLD_SHA = 'ee4542ecb02c7934b5ef0220b052818f6a04dd16b722e28768096f05ee0524fd'
+WORKER_SHA = 'a84fc2e9c7fa90b9a0fc3a6450b68a8b628637b268c88d04fdde75c19c8808b7'
+HOLD_SHA = '1638803ef7f6470eeb20768935bfc84cc22bd88b72225d6dc7fa00dfa3c663a7'
 
 
 def check(ok):

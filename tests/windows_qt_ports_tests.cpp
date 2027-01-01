@@ -111,6 +111,11 @@ void key_contract() {
   HDRSHOT_CHECK(keys.fixed_overlay_command(save,FocusContext::overlay)==UiCommand::save_default);
   QKeyEvent save_as(QEvent::KeyPress,Qt::Key_S,Qt::ControlModifier|Qt::AltModifier);
   HDRSHOT_CHECK(keys.fixed_overlay_command(save_as,FocusContext::overlay)==UiCommand::save_as);
+  QKeyEvent letter(QEvent::KeyPress,Qt::Key_S,Qt::ControlModifier|Qt::AltModifier,QStringLiteral("ś"));
+  HDRSHOT_CHECK(!keys.fixed_overlay_command(letter,FocusContext::overlay));
+  HDRSHOT_CHECK(keys.draw_on_top(Qt::AltModifier));
+  HDRSHOT_CHECK(!keys.draw_on_top(Qt::ControlModifier | Qt::AltModifier));
+  HDRSHOT_CHECK(!keys.draw_on_top(Qt::GroupSwitchModifier | Qt::AltModifier));
 }
 void text_shortcuts_reach_the_overlay() {
   struct Hotkeys final : GlobalHotkeyPort {

@@ -11,6 +11,7 @@
 #include "ports/text_rasterizer_port.hpp"
 #include "ui/qt/qt_input_platform_adapter.hpp"
 
+#include <QDeadlineTimer>
 #include <QImage>
 #include <QPointer>
 #include <QWidget>
@@ -74,6 +75,13 @@ class OverlayEditorWidget final : public QWidget {
 
   void set_preview_changed(PreviewChanged callback);
   void set_action_requested(ActionRequested callback);
+  void set_text_input_requested(std::function<void()> callback);
+  void prepare_text_input();
+  bool guard_text_composition();
+  bool filter_annotation_pointer(QWidget* target, const QMouseEvent& mouse);
+  bool filter_annotation_key(QWidget* target, QKeyEvent& key);
+  [[nodiscard]] bool dismiss_annotation_layer();
+  [[nodiscard]] bool editing_text() const { return text_editor_ != nullptr; }
   void set_history_requested(HistoryRequested callback);
   void set_analysis_available(bool available);
   void set_pin_available(bool available);
@@ -85,6 +93,7 @@ class OverlayEditorWidget final : public QWidget {
   void refresh_window_candidate(QPointF position);
   void clear_window_candidate();
   void interrupt_pointer_gesture();
+  [[nodiscard]] bool annotation_gesture_active() const { return annotation_gesture_.has_value(); }
   void restore_interaction_focus(QPointF position);
   [[nodiscard]] PreviewHighlight initial_highlight() const;
   void show_status(const QString& message, bool is_error);
@@ -99,6 +108,7 @@ class OverlayEditorWidget final : public QWidget {
 
  protected:
   bool event(QEvent* event) override;
+  bool eventFilter(QObject* watched, QEvent* event) override;
   void paintEvent(QPaintEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
   void showEvent(QShowEvent* event) override;
@@ -161,18 +171,68 @@ class OverlayEditorWidget final : public QWidget {
    void notify_preview_changed();
    void layout_controls();
    void update_history_controls();
+   [[nodiscard]] const AnnotationObject* property_object() const;
    void update_property_controls();
    void update_pending_text_editor_style();
    bool finish_pending_text_edit();
-   void finish_annotation(PixelPoint end);
-   [[nodiscard]] PixelRect
+   void finish_annotation(PixelPoint end, bool text_click = false);
+   struct AnnotationHit {
+     std::optional<ObjectId> id;
+     AnnotationAdjustment adjustment{AnnotationAdjustment::move};
+     bool text{};
+   };
+   struct AnnotationGesture {
+     EditorTool tool;
+     QPointF start;
+     bool draw_on_top{};
+     std::optional<ObjectId> selected;
+     AnnotationHit target;
+     bool double_blank{};
+     bool edit_on_click{};
+     bool dragged{};
+     bool draws() const { return !target.id || draw_on_top; }
+   };
+   std::optional<AnnotationGesture> annotation_gesture_;
+   std::optional<AnnotationHit> previous_click_;
+   struct RevealedControls {
+     QPointF click;
+     QDeadlineTimer deadline;
+   };
+   std::optional<RevealedControls> revealed_controls_;
+   [[nodiscard]] bool near_revealing_click(QPointF point) const;
+   bool consume_double_click_{};
+   void reset_annotation_clicks();
+   void begin_annotation_gesture(QMouseEvent& event);
+   bool advance_annotation_gesture(QPointF position);
+   void finish_annotation_gesture(QMouseEvent& event);
+   [[nodiscard]] AnnotationHit drawing_hit(QPointF point) const;
+   struct Handle {
+     QPointF point;
+     AnnotationAdjustment adjustment;
+   };
+   [[nodiscard]] std::vector<Handle> annotation_handles(const AnnotationObject& object) const;
+   [[nodiscard]] bool drawing_area(QPointF point) const;
+   [[nodiscard]] double gesture_distance(QPointF start, QPointF end) const;
+   std::function<double(QPointF, QPointF)> desktop_distance_;
+   std::function<bool()> desktop_selecting_;
+   struct TextBounds {
+     PixelRect box;
+     PixelSize minimum_mask;
+     [[nodiscard]] bool fits(PixelRect rect) const {
+       return minimum_mask.width <= rect.width && minimum_mask.height <= rect.height;
+     }
+   };
+   [[nodiscard]] TextBounds
    normalize_text_bounds(PixelRect bounds, const std::string &text = {},
                          std::optional<TextStyle> style = std::nullopt) const;
+   [[nodiscard]] bool validate_text_bounds(const TextBounds& layout);
    [[nodiscard]] int
    text_editor_font_pixel_size(std::uint16_t font_size_dip) const;
    double text_pixel_scale() const;
    void begin_text_edit(PixelRect bounds);
    void begin_existing_text_edit(const AnnotationObject &object);
+   void open_text_editor(const QString& initial_text);
+   void set_text_focus_proxy(QLineEdit* input);
    bool commit_text_edit();
    void cancel_text_edit();
    [[nodiscard]] std::optional<ObjectId> hit_test(PixelPoint point) const;
@@ -185,7 +245,8 @@ class OverlayEditorWidget final : public QWidget {
                        AnnotationAdjustment adjustment, PixelPoint anchor,
                        PixelPoint current) const;
    void update_annotation_drag_preview(PixelPoint current);
-   void update_pointer_cursor(QPointF point);
+   void update_pointer_cursor(QPointF point, Qt::KeyboardModifiers modifiers = {});
+   void refresh_modifier_cursor(const QKeyEvent& key, QPointF point);
    void layout_annotation_controls();
    [[nodiscard]] PixelPoint to_capture_point(QPointF point) const;
    [[nodiscard]] static ShapePoint native_window_pixels(QPointF dip, double scale);
@@ -250,7 +311,8 @@ class OverlayEditorWidget final : public QWidget {
    bool dragging_selection_{};
    bool dragging_annotation_{};
    bool dragging_annotation_transform_{};
-   bool suppress_parent_text_key_{};
+   std::function<void()> text_input_requested_;
+   bool blocked_composition_press_{};
    PreviewChanged preview_changed_;
    ActionRequested action_requested_;
    HistoryRequested history_requested_;
@@ -275,7 +337,8 @@ class OverlayEditorWidget final : public QWidget {
    QToolButton *tool_buttons_[7]{};
    QToolButton *color_buttons_[7]{};
    QToolButton *delete_annotation_button_{};
-   QLineEdit *text_editor_{};
+   class AnnotationLineEdit;
+   AnnotationLineEdit *text_editor_{};
    std::optional<ObjectId> editing_text_object_id_;
    std::optional<PixelRect> pending_text_bounds_;
    std::optional<TextStyle> pending_text_style_;

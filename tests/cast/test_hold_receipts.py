@@ -3,6 +3,7 @@
 python -s -B tests/cast/test_hold_receipts.py
 Uses real worker processes, encrypted streams and clocks. The frames are
 synthetic syntax vectors, and playback feedback here comes from the test reader.
+Reader B reports a decoder backlog during the pause until A receives a new IDR.
 The optional 1080 smooth / 2160 quality profiles change only the sizing budget.
 Optional retry, late and silent scenarios isolate a failed second local round.
 Only this host harness withholds application processing of real probe replies.
@@ -14,6 +15,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import unittest
 
 import fixture
 import hold_receipts
@@ -30,6 +32,30 @@ SCENARIOS = ('normal','retry','late','silent')
 def check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+class GlobalRecovery(unittest.TestCase):
+    def test_both_rounds_must_cover_all_approved_seats(self):
+        from test_budget import freeze, train
+
+        # Each viewer needs 4.036 Mbps. After the reserve, the slow round
+        # leaves 6.56 Mbps and the fast round 9.84 Mbps. Even if A qualifies
+        # twice, a global thaw must cover both seats in BOTH rounds.
+        for rates, late, expected in (
+            ((8, 12), (), []), ((12, 8), (), []),
+            ((12, 12), (1,), [1]), ((12, 12), (), [1, 2]),
+        ):
+            with self.subTest(rates=rates, late=late), recovery_trace.observe(w) as trace:
+                budget = freeze(2)
+                self.assertTrue(budget.frozen)
+                for at, rate in zip((2, 4), rates):
+                    probe, replies = train(budget, at, rate*1_000_000, late=late)
+                    resumed = budget.finish_probe(at+.2, probe, replies)
+                    self.assertEqual(resumed, at == 4 and bool(expected))
+                active = [] if budget.frozen else sorted(k+1 for k in budget.active-set(budget.paused))
+                self.assertEqual(active, expected)
+                self.assertEqual([row['resumed'] for row in trace['rows']], [[], expected])
+                self.assertEqual((trace['errors'], trace['dropped']), (0, 0))
 
 
 def packet(kind, pts):
@@ -75,6 +101,8 @@ async def host_child(protocol, scenario, recovery):
             paused = [m for m in self.members.values() if m.active and m.suspended]
             first_round.update(paused=len(paused), drained=sum(
                 not (m.controls or m.link.pending() or m.flight()) for m in paused),
+                backlogged=sum(m.playback.status(now, self.budget.ceiling, suspended=True)
+                               == (True, True) for m in paused),
                 fresh_rtt=sum(bool(m.pulse.rtt(now)) for m in paused))
 
 
@@ -147,15 +175,17 @@ async def viewer_child():
 
 
 class Viewer(fixture.Process):
-    def __init__(self, name):
+    def __init__(self, name, wait_for=None):
         super().__init__(loopback=True)
         self.args = [sys.executable, '-B', str(Path(__file__).resolve()), '--viewer-child']
         self.name = name
+        self.wait_for = wait_for
         self.epoch = 1
         self.last = self.last_video = self.last_audio = -1
         self.paused = False
         self.started = self.images = self.batches = 0
         self.recovered = None
+        self.recovered_at = None
         self.epochs = [1]
 
     async def join_session(self, host, invite, protocol, stack):
@@ -174,9 +204,13 @@ class Viewer(fixture.Process):
 
     async def feedback(self):
         for seq in range(1, 321):
+            # A missing RTT on the first probe alone does not force a split.
+            # Later rounds can qualify both viewers together. Exercise the
+            # real playback channel without changing probe timing or replies.
+            blocked = self.paused and self.wait_for is not None and self.wait_for.recovered is None
             await self.send('playback', session=self.session, generation=self.epoch, seq=seq,
                             received_pts_us=self.last, decoded_pts_us=self.last,
-                            selected_pts_us=self.last, pending=0, resyncs=0)
+                            selected_pts_us=self.last, pending=60 if blocked else 0, resyncs=0)
             await asyncio.sleep(.25)
 
     async def consume(self):
@@ -213,6 +247,7 @@ class Viewer(fixture.Process):
                 check(kind == b'I' and pts == self.started, 'wrong first keyframe')
                 if self.epoch > 1:
                     self.recovered = pts
+                    self.recovered_at = time.monotonic()
             if kind == b'A':
                 check(self.enabled and pts > self.last_audio, 'retired or duplicate audio')
                 self.last_audio = pts
@@ -246,7 +281,8 @@ async def trial(protocol, height, preference, scenario):
         media = dict(fixture.MEDIA, width=height*16//9, height=height)
         invite = await fixture.start_host(host, LOCAL, media, fps=30, preference=preference)
         await fixture.mix(host, 0, 0, False)
-        a, b = [await stack.enter_async_context(Viewer(name)) for name in ('A','B')]
+        a = await stack.enter_async_context(Viewer('A'))
+        b = await stack.enter_async_context(Viewer('B', wait_for=a))
         await a.join_session(host, invite, protocol, stack)
         start = time.monotonic()
         enabled = False
@@ -321,6 +357,8 @@ async def trial(protocol, height, preference, scenario):
                 elif op == 'resumed':
                     check(msg['generation'] == 3 and msg['id'] in (a.ticket, b.ticket) and
                           msg['id'] not in resumed, 'unexpected peer resumption')
+                    if msg['id'] == b.ticket:
+                        check(a.recovered is not None, 'B resumed before A received its IDR')
                     resumed.add(msg['id'])
                 elif op == 'left':
                     check(end.is_set() and msg['id'] in joined, 'early departure')
@@ -372,18 +410,26 @@ async def trial(protocol, height, preference, scenario):
         results = await asyncio.gather(a.reader, b.reader)
         trace = await host.event('rounds')
         first = sorted(r['first_after'] for r in results if r['first_after'] is not None)
-        on_time = len(first) == expected and first[-1] < SECONDS*1e6
+        # A producer timestamp alone cannot prove the reader got the frame in time.
+        arrivals = [v.recovered_at-start for v in (a,b) if v.recovered_at is not None]
+        on_time = (len(first) == len(arrivals) == expected and first[-1] < SECONDS*1e6
+                   and max(arrivals) < SECONDS)
         print(json.dumps(dict(protocol=protocol, height=height, preference=preference,
                               scenario=scenario, plans=plans, late_ms=trace['late_ms'],
                               rounds=trace['samples'], first_round=trace['first_round'],
+                              reader_arrival_s=arrivals,
                               recovery=trace['recovery'], recovered_by_48=on_time, readers=results)), flush=True)
         diagnostics = trace['recovery']
         check(not diagnostics['dropped'] and not diagnostics['errors'] and
               sum(r['event'] == 'probe' for r in diagnostics['rows']) == len(trace['samples']),
               'incomplete recovery diagnostics')
-        check(trace['first_round'] == dict(paused=2, drained=2, fresh_rtt=1),
-              'first round did not isolate RTT expiry')
+        check(trace['first_round'] == dict(paused=2, drained=2, fresh_rtt=1, backlogged=1),
+              'first round did not isolate RTT expiry and decoder backlog')
         check(sum(r[6] for r in trace['samples']) == expected, 'expected staggered recovery')
+        decisions = [r['resumed'] for r in diagnostics['rows'] if r['event']=='probe' and r['ok']]
+        check(decisions == [[1], [2]][:expected] and a.recovered is not None and
+              (b.recovered is None if expected == 1 else b.recovered > a.recovered),
+              'recovery order disagrees with reader keyframes')
         raises = [t for t,_,bps,_ in plans if bps > plans[0][2]]
         check(raises and raises[0]-plans[0][0] < 7, 'active viewer starved')
         if scenario != 'normal':

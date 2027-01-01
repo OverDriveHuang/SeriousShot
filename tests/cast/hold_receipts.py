@@ -10,7 +10,7 @@ import importlib.util
 from pathlib import Path
 import sys
 
-WORKER_SHA256 = 'b47f953aeb64462dc06086fa60873b1d35e93d613959aacc59b2156eb0fc5fa8'
+WORKER_SHA256 = 'a84fc2e9c7fa90b9a0fc3a6450b68a8b628637b268c88d04fdde75c19c8808b7'
 TRIGGER_US = 13_000_000
 HOLD_SECONDS = 15
 

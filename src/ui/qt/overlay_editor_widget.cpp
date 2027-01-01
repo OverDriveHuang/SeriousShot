@@ -15,6 +15,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -24,7 +25,6 @@
 #include <QPalette>
 #include <QResizeEvent>
 #include <QSignalBlocker>
-#include <QShortcut>
 #include <QToolButton>
 #include <QTimer>
 
@@ -44,6 +44,33 @@ constexpr std::array<EditorTool, 7> kTools{
     EditorTool::select, EditorTool::rectangle, EditorTool::ellipse,
     EditorTool::line,   EditorTool::arrow,     EditorTool::text,
     EditorTool::brush};
+
+bool direct_tool(EditorTool tool) {
+  return tool != EditorTool::select && tool != EditorTool::brush;
+}
+
+// Native-pixel desktop paths can lose a few ULPs when crossing a seam.
+constexpr double drag_threshold_dip = 4.0 - 1e-12;
+constexpr double minimum_line_dip = 6.0 - 1e-12;
+
+// Read the same sorted, sparse spans that the preview uses. In particular,
+// neither an ellipse's rotated bounding box nor a text box is all ink.
+bool ink_near(const AnnotationCoverageLayer& layer, ShapePoint p, double radius) {
+  const auto bounds = layer.bounds_px;
+  if (p.x < bounds.x - radius || p.x > bounds.right() + radius ||
+      p.y < bounds.y - radius || p.y > bounds.bottom() + radius) return false;
+  auto span = std::lower_bound(layer.spans.begin(), layer.spans.end(), p.y - radius - 0.5,
+      [](const auto& row, double y) { return row.y < y; });
+  for (; span != layer.spans.end() && span->y + 0.5 <= p.y + radius; ++span) {
+    const auto dy = span->y + 0.5 - p.y;
+    const auto dx = std::sqrt(std::max(0., radius * radius - dy * dy));
+    const int first = std::max(span->x, int(std::ceil(p.x - dx - 0.5)));
+    const int last = std::min(span->x + int(span->length()) - 1, int(std::floor(p.x + dx - 0.5)));
+    for (int x = first; x <= last; ++x)
+      if (span->coverage_at(std::size_t(x - span->x))) return true;
+  }
+  return false;
+}
 
 QCursor rotation_cursor() {
   // Shared vector symbol, black stroke with white surround on either theme.
@@ -88,6 +115,73 @@ PixelRect normalized_rect(const PixelPoint start, const PixelPoint end) {
 
 }  // namespace
 
+// Native input methods process keys before QLineEdit. Let Qt handle preedit,
+// replacement ranges, cursor queries and text selection in the real editor.
+class OverlayEditorWidget::AnnotationLineEdit final : public QLineEdit {
+ public:
+  explicit AnnotationLineEdit(OverlayEditorWidget* owner) : QLineEdit(owner), owner_(owner) {}
+
+  bool composing() const { return composing_; }
+
+ protected:
+  void inputMethodEvent(QInputMethodEvent* event) override {
+    // A commit can start another preedit in the very same event.
+    composing_ = !event->preeditString().isEmpty();
+    QLineEdit::inputMethodEvent(event);
+  }
+
+  bool event(QEvent* event) override {
+    if (event->type() == QEvent::ShortcutOverride) {
+      const auto& key = *static_cast<QKeyEvent*>(event);
+      if (composing_) {
+        composition_key_ = key.key();
+      } else {
+        const auto overlay = QtInputPlatformAdapter::overlay_key(key, FocusContext::overlay);
+        if (!InputMapper::editor_shortcut(overlay) && !InputMapper::map(overlay))
+          return QLineEdit::event(event);
+      }
+      event->accept();
+      return true;
+    }
+    if (event->type() == QEvent::KeyRelease) composition_key_.reset();
+    if (event->type() != QEvent::KeyPress) return QLineEdit::event(event);
+
+    auto* key = static_cast<QKeyEvent*>(event);
+    // The IME may commit or cancel between ShortcutOverride and KeyPress.
+    const bool for_ime = std::exchange(composition_key_, std::nullopt) == key->key();
+    if (!composing_ && !for_ime && !QtInputPlatformAdapter::repeated_confirmation_or_escape(*key)) {
+      if (key->key() == Qt::Key_Escape) {
+        owner_->cancel_text_edit();
+      } else if (key->key() == Qt::Key_Y && key->modifiers() == Qt::ControlModifier) {
+        redo();
+      } else {
+        QLineEdit::event(event);
+      }
+    }
+    // In particular, QLineEdit ignores Return after emitting returnPressed.
+    // Accept this event even if the callback just finished editing.
+    event->accept();
+    return true;
+  }
+
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick ||
+         event->type() == QEvent::MouseButtonRelease || event->type() == QEvent::MouseMove) &&
+        owner_->text_editor_ == this &&
+        owner_->filter_annotation_pointer(qobject_cast<QWidget*>(watched),
+                                          *static_cast<QMouseEvent*>(event))) {
+      event->accept();
+      return true;
+    }
+    return QLineEdit::eventFilter(watched, event);
+  }
+
+ private:
+  OverlayEditorWidget* owner_;
+  bool composing_{};
+  std::optional<int> composition_key_;
+};
+
 OverlayEditorWidget::OverlayEditorWidget(
     const PixelSize capture_size_px,
     const double point_pixel_scale,
@@ -127,6 +221,72 @@ void OverlayEditorWidget::set_preview_changed(PreviewChanged callback) {
 
 void OverlayEditorWidget::set_action_requested(ActionRequested callback) {
   action_requested_ = std::move(callback);
+}
+
+void OverlayEditorWidget::set_text_input_requested(std::function<void()> callback) {
+  text_input_requested_ = std::move(callback);
+}
+
+void OverlayEditorWidget::prepare_text_input() {
+  if (text_input_requested_) text_input_requested_();
+}
+
+bool OverlayEditorWidget::guard_text_composition() {
+  if (!text_editor_ || !text_editor_->composing()) return false;
+  //% "Choose a candidate or cancel composition first."
+  show_status(qtTrId("capture.editor.finish_composition"), false);
+  return true;
+}
+
+bool OverlayEditorWidget::filter_annotation_pointer(QWidget* target, const QMouseEvent& mouse) {
+  if (mouse.type() == QEvent::MouseMove)
+    return blocked_composition_press_ && mouse.buttons().testFlag(Qt::LeftButton);
+  if (mouse.button() != Qt::LeftButton) return false;
+  if (mouse.type() == QEvent::MouseButtonRelease)
+    return std::exchange(blocked_composition_press_, false);
+  // A fresh press also retires a stale grab if the old release never arrived.
+  blocked_composition_press_ = false;
+  if (!text_editor_ || target == text_editor_ || text_editor_->isAncestorOf(target) ||
+      target == toolbar_->findChild<QToolButton*>("actionCancel")) return false;
+  blocked_composition_press_ = guard_text_composition();
+  return blocked_composition_press_;
+}
+
+bool OverlayEditorWidget::filter_annotation_key(QWidget* target, QKeyEvent& key) {
+  if (target && (target == this || target == window()) &&
+      QtInputPlatformAdapter::repeated_confirmation_or_escape(key)) return true;
+  if (annotation_gesture_active()) {
+    if (key.type() == QEvent::KeyPress &&
+        (key.key() == Qt::Key_Escape || key.matches(QKeySequence::Undo) ||
+         key.matches(QKeySequence::Redo) ||
+         (key.key() == Qt::Key_Y && key.modifiers() == Qt::ControlModifier)))
+      interrupt_pointer_gesture();
+    return true;
+  }
+  // Focused text and popup controls retain their native keyboard handling.
+  // Do not route a sibling host's key or a stray button shortcut to the canvas.
+  return text_editor_ && target != text_editor_ && !text_editor_->isAncestorOf(target) &&
+         !QApplication::activePopupWidget() && !QApplication::activeModalWidget();
+}
+
+bool OverlayEditorWidget::dismiss_annotation_layer() {
+  // A crop resize can transfer the document to a different display while
+  // the press still belongs to the original one. Keep capture cancellation.
+  if (dragging_selection_ || (desktop_selecting_ && desktop_selecting_())) return false;
+  // Escape from a brush stroke or a selection-tool transform cancels just
+  // the preview. Direct-tool gestures are normally intercepted even earlier.
+  if (annotation_gesture_active() || dragging_annotation_ || dragging_annotation_transform_) {
+    interrupt_pointer_gesture();
+    return true;
+  }
+  const auto* object = selected_object();
+  // Undo can restore a non-text selection that has no handles in Text.
+  if (!object || (tool_ == EditorTool::text && object->kind != AnnotationKind::text))
+    return false;
+  reset_annotation_clicks();
+  apply_document_command(SelectAnnotation{std::nullopt});
+  update_pointer_cursor(mapFromGlobal(QCursor::pos()));
+  return true;
 }
 
 void OverlayEditorWidget::set_history_requested(HistoryRequested callback) {
@@ -174,8 +334,15 @@ void OverlayEditorWidget::refresh_shortcut_labels() {
     const auto label = qtTrId(hint.label_id);
     hint.button->setAccessibleName(label);
     //% "%1 (%2)"
-    hint.button->setToolTip(gestures.empty() ? label :
-        qtTrId("capture.editor.shortcut").arg(label, gestures.join(QStringLiteral(" / "))));
+    auto tip = gestures.empty() ? label :
+        qtTrId("capture.editor.shortcut").arg(label, gestures.join(QStringLiteral(" / ")));
+    if (const auto* tool = std::get_if<EditorTool>(&hint.action);
+        tool && (*tool == EditorTool::rectangle || *tool == EditorTool::ellipse ||
+                 *tool == EditorTool::line || *tool == EditorTool::arrow)) {
+      //% "Hold %1 to draw on top"
+      tip += QLatin1Char('\n') + qtTrId("capture.editor.draw_on_top").arg(input_platform_.draw_on_top_label());
+    }
+    hint.button->setToolTip(tip);
   }
 }
 
@@ -227,6 +394,10 @@ void OverlayEditorWidget::clear_window_candidate() {
   if (previous != initial_highlight()) notify_preview_changed();
 }
 void OverlayEditorWidget::interrupt_pointer_gesture() {
+  const bool had_gesture =
+      annotation_gesture_active() || dragging_annotation_ || dragging_annotation_transform_;
+  annotation_gesture_.reset();
+  reset_annotation_clicks();
   pending_annotation_move_.reset();
   brush_builder_.cancel();
   if (brush_active_) {
@@ -250,15 +421,35 @@ void OverlayEditorWidget::interrupt_pointer_gesture() {
   drag_current_.reset();
   draft_annotation_.reset();
   last_press_had_selection_ = false;
+  if (had_gesture) {
+    layout_annotation_controls();
+    update_pointer_cursor(mapFromGlobal(QCursor::pos()));
+  }
   if (clean_content_presented_ || canvas_clip_) notify_preview_changed();
   update();
 }
 void OverlayEditorWidget::restore_interaction_focus(QPointF position) {
-  if (text_editor_) text_editor_->setFocus(Qt::MouseFocusReason);
-  else setFocus(Qt::MouseFocusReason);
+  if (text_editor_) {
+    text_editor_->setFocus(Qt::MouseFocusReason);
+    prepare_text_input();
+  } else {
+    setFocus(Qt::MouseFocusReason);
+  }
   refresh_window_candidate(position);
 }
+void OverlayEditorWidget::refresh_modifier_cursor(const QKeyEvent& key, QPointF point) {
+  if (!direct_tool(tool_) || annotation_gesture_active() || text_editor_) return;
+  if (key.key() != Qt::Key_Alt && key.key() != Qt::Key_Control && key.key() != Qt::Key_AltGr) return;
+  auto modifiers = key.modifiers();
+  const auto changed = key.key() == Qt::Key_Alt ? Qt::AltModifier :
+      key.key() == Qt::Key_Control ? Qt::ControlModifier : Qt::GroupSwitchModifier;
+  modifiers.setFlag(changed, key.type() == QEvent::KeyPress);
+  update_pointer_cursor(point, modifiers);
+}
+
 bool OverlayEditorWidget::event(QEvent* event) {
+  if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
+    refresh_modifier_cursor(*static_cast<QKeyEvent*>(event), mapFromGlobal(QCursor::pos()));
   if (event->type() == QEvent::LanguageChange) refresh_shortcut_labels();
   if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide ||
       event->type() == QEvent::WindowDeactivate) {
@@ -453,7 +644,9 @@ void OverlayEditorWidget::build_controls() {
     property_layout_->addWidget(button);
     color_buttons_[index] = button;
   }
-  size_combo_ = new ToolbarComboBox(property_bar_);
+  auto* sizes = new ToolbarComboBox(property_bar_);
+  sizes->set_commit_guard([this] { return !annotation_gesture_active() && !guard_text_composition(); });
+  size_combo_ = sizes;
   size_combo_->setFixedHeight(28);
   size_combo_->setMinimumWidth(76);
   connect(
@@ -482,10 +675,11 @@ void OverlayEditorWidget::build_controls() {
   //% "Delete annotation"
   delete_annotation_button_->setAccessibleName(qtTrId("capture.editor.delete_annotation"));
   delete_annotation_button_->setFixedSize(28, 28);
+  delete_annotation_button_->installEventFilter(this);
   delete_annotation_button_->hide();
   connect(delete_annotation_button_, &QToolButton::clicked, this, [this] {
     const auto* object = selected_object();
-    if (object != nullptr) {
+    if (object != nullptr && !annotation_gesture_active() && !text_editor_) {
       apply_document_command(DeleteAnnotation{object->id});
     }
   });
@@ -513,99 +707,80 @@ void OverlayEditorWidget::apply_theme() {
 }
 
 void OverlayEditorWidget::choose_tool(const EditorTool tool) {
-  if (tool != tool_ && (dragging_annotation_ || dragging_annotation_transform_))
-    interrupt_pointer_gesture();
-  if (text_editor_ != nullptr && tool != EditorTool::text) {
-    if (!finish_pending_text_edit()) return;
+  const auto sync_buttons = [this] {
+    for (std::size_t i = 0; i < kTools.size(); ++i)
+      tool_buttons_[i]->setChecked(kTools[i] == tool_);
+  };
+  if (annotation_gesture_active() || guard_text_composition()) {
+    sync_buttons();
+    return;
   }
-  if (tool != tool_ && tool != EditorTool::select &&
-      document_.snapshot().selected_object_id)
-    if (!apply_document_command(SelectAnnotation{std::nullopt}))
+  if (tool != tool_) {
+    if (dragging_annotation_ || dragging_annotation_transform_) interrupt_pointer_gesture();
+    if (!finish_pending_text_edit() ||
+        (tool != EditorTool::select && document_.snapshot().selected_object_id &&
+         !apply_document_command(SelectAnnotation{std::nullopt}))) {
+      // QToolButton checks itself before clicked(), even on a failed commit.
+      sync_buttons();
       return;
-  tool_ = tool;
+    }
+    reset_annotation_clicks();
+    tool_ = tool;
+  }
+  if (tool == EditorTool::text) prepare_text_input();
   update_pointer_cursor(mapFromGlobal(QCursor::pos()));
-  for (std::size_t i = 0; i < kTools.size(); ++i)
-    tool_buttons_[i]->setChecked(kTools[i] == tool);
+  sync_buttons();
   update_property_controls();
 }
 
 void OverlayEditorWidget::choose_color(const std::uint32_t color_srgb_rgb) {
-  color_srgb_rgb_ = color_srgb_rgb;
-  const auto found = std::find(kColors.begin(), kColors.end(), color_srgb_rgb);
-  if (found != kColors.end()) {
-    color_buttons_[static_cast<std::size_t>(found - kColors.begin())]->setChecked(true);
-  }
-  if (text_editor_ != nullptr && pending_text_style_.has_value()) {
-    pending_text_style_->color_srgb_rgb = color_srgb_rgb;
-    update_pending_text_editor_style();
+  if (annotation_gesture_active() || guard_text_composition()) {
+    update_property_controls();
     return;
   }
-  if (document_.snapshot().selected_object_id.has_value()) {
-    const auto id = *document_.snapshot().selected_object_id;
-    const auto& objects = document_.snapshot().objects;
-    const auto object = std::find_if(
-        objects.begin(), objects.end(),
-        [id](const AnnotationObject& candidate) { return candidate.id == id; });
-    if (object != objects.end()) {
-      AnnotationStyle style;
-      if (object->kind == AnnotationKind::text) {
-        const auto previous = std::get<TextStyle>(object->style);
-        style = TextStyle{color_srgb_rgb_, previous.font_size_dip};
-      } else if (object->kind == AnnotationKind::brush) {
-        style = BrushStyle{color_srgb_rgb_,
-                           std::get<BrushStyle>(object->style).diameter_dip};
-      } else {
-        const auto previous = std::get<ShapeStyle>(object->style);
-        style = ShapeStyle{color_srgb_rgb_, previous.line_width_dip};
-      }
-      apply_document_command(RestyleAnnotation{id, style});
-    }
+  if (text_editor_ && pending_text_style_) {
+    pending_text_style_->color_srgb_rgb = color_srgb_rgb;
+    update_pending_text_editor_style();
+  } else if (const auto* object = property_object()) {
+    auto style = object->style;
+    std::visit([color_srgb_rgb](auto& s) { s.color_srgb_rgb = color_srgb_rgb; }, style);
+    if (style != object->style && !apply_document_command(RestyleAnnotation{object->id, style}))
+      update_property_controls();
+    else if (tool_ == EditorTool::brush)
+      color_srgb_rgb_ = color_srgb_rgb;
+  } else {
+    color_srgb_rgb_ = color_srgb_rgb;
   }
 }
 
 void OverlayEditorWidget::choose_size(const std::uint16_t value) {
-  if (text_editor_ != nullptr && pending_text_style_.has_value()) {
-    font_size_dip_ = value;
+  if (annotation_gesture_active() || guard_text_composition()) {
+    update_property_controls();
+    return;
+  }
+  if (text_editor_ && pending_text_style_) {
     pending_text_style_->font_size_dip = value;
-    if (pending_text_bounds_.has_value()) {
-      pending_text_bounds_ = normalize_text_bounds(
-          *pending_text_bounds_, text_editor_->text().toUtf8().toStdString(),
-          pending_text_style_);
-    }
     update_pending_text_editor_style();
-    return;
-  }
-  if (document_.snapshot().selected_object_id.has_value()) {
-    const auto id = *document_.snapshot().selected_object_id;
-    const auto& objects = document_.snapshot().objects;
-    const auto object = std::find_if(
-        objects.begin(), objects.end(),
-        [id](const AnnotationObject& candidate) { return candidate.id == id; });
-    if (object != objects.end()) {
-      if (object->kind == AnnotationKind::text) {
-        font_size_dip_ = value;
-        const auto previous = std::get<TextStyle>(object->style);
-        const auto style = TextStyle{previous.color_srgb_rgb, font_size_dip_};
-        apply_document_command(UpdateTextAnnotation{
-            id,
-            normalize_text_bounds(object->bounds, object->text, style),
-            style,
-            object->text});
-      } else if (object->kind == AnnotationKind::brush) {
-        brush_diameter_dip_ = value;
-        apply_document_command(RestyleAnnotation{
-            id, BrushStyle{std::get<BrushStyle>(object->style).color_srgb_rgb,
-                           value}});
-      } else {
-        line_width_dip_ = value;
-        const auto previous = std::get<ShapeStyle>(object->style);
-        apply_document_command(RestyleAnnotation{
-            id, ShapeStyle{previous.color_srgb_rgb, line_width_dip_}});
-      }
+  } else if (const auto* object = property_object()) {
+    auto style = object->style;
+    if (auto* text = std::get_if<TextStyle>(&style)) {
+      if (text->font_size_dip == value) return;
+      text->font_size_dip = value;
+      const auto layout = normalize_text_bounds(object->bounds, object->text, *text);
+      if (!validate_text_bounds(layout) || !apply_document_command(
+              UpdateTextAnnotation{object->id, layout.box, *text, object->text}))
+        update_property_controls();
+      return;
     }
-    return;
-  }
-  if (tool_ == EditorTool::text) {
+    if (auto* brush = std::get_if<BrushStyle>(&style))
+      brush->diameter_dip = value;
+    else
+      std::get<ShapeStyle>(style).line_width_dip = value;
+    if (style != object->style && !apply_document_command(RestyleAnnotation{object->id, style}))
+      update_property_controls();
+    else if (tool_ == EditorTool::brush)
+      brush_diameter_dip_ = value;
+  } else if (tool_ == EditorTool::text) {
     font_size_dip_ = value;
   } else if (tool_ == EditorTool::brush) {
     brush_diameter_dip_ = value;
@@ -645,7 +820,20 @@ bool OverlayEditorWidget::apply_document_command(const AnnotationCommand& comman
 }
 
 void OverlayEditorWidget::request_action(const UiCommand command) {
+  if (annotation_gesture_active()) {
+    if (command == UiCommand::undo || command == UiCommand::redo || command == UiCommand::cancel_capture)
+      interrupt_pointer_gesture();
+    return;
+  }
+  if (command != UiCommand::cancel_capture && guard_text_composition()) return;
   if (command == UiCommand::undo || command == UiCommand::redo) {
+    if (text_editor_) {
+      if (command == UiCommand::undo) text_editor_->undo();
+      else text_editor_->redo();
+      text_editor_->setFocus();
+      update_history_controls();
+      return;
+    }
     const auto& snapshot = document_.snapshot();
     if (command == UiCommand::undo && snapshot.undo_available)
       apply_document_command(UndoAnnotation{});
@@ -654,13 +842,13 @@ void OverlayEditorWidget::request_action(const UiCommand command) {
     else if (dragging_annotation_ || dragging_annotation_transform_) {
       // A history shortcut still cancels the in-progress preview on an empty stack.
       interrupt_pointer_gesture();
-      layout_annotation_controls();
     }
     return;
   }
-  if (command == UiCommand::cancel_capture)
+  if (command == UiCommand::cancel_capture) {
+    cancel_text_edit();
     interrupt_pointer_gesture();
-  else if (!finish_pending_pointer_edit())
+  } else if (!finish_pending_pointer_edit())
     return;
   if (command != UiCommand::cancel_capture && selection_.desktop_rect.empty()) return;
   // Explicit completion, not focus loss: property controls must keep editing
@@ -723,29 +911,27 @@ bool OverlayEditorWidget::apply_selection_candidate(SelectionSnapshot candidate)
 }
 
 void OverlayEditorWidget::update_history_controls() {
-  // Both history actions also cancel an uncommitted brush stroke.
   const auto& snapshot = document_.snapshot();
-  toolbar_->findChild<QToolButton*>("actionUndo")->setEnabled(brush_active_ || snapshot.undo_available);
-  toolbar_->findChild<QToolButton*>("actionRedo")->setEnabled(brush_active_ || snapshot.redo_available);
+  toolbar_->findChild<QToolButton*>("actionUndo")->setEnabled(
+      text_editor_ ? text_editor_->isUndoAvailable() : brush_active_ || snapshot.undo_available);
+  toolbar_->findChild<QToolButton*>("actionRedo")->setEnabled(
+      text_editor_ ? text_editor_->isRedoAvailable() : brush_active_ || snapshot.redo_available);
+}
+
+const AnnotationObject* OverlayEditorWidget::property_object() const {
+  // History can restore a selection that the current tool cannot adjust.
+  const auto* object = passive_view_ ? nullptr : selected_object();
+  if (object && ((tool_ == EditorTool::text && object->kind != AnnotationKind::text) ||
+                 (tool_ == EditorTool::brush && object->kind != AnnotationKind::brush)))
+    return nullptr;
+  return object;
 }
 
 void OverlayEditorWidget::update_property_controls() {
   update_history_controls();
-  const AnnotationObject* selected_object = nullptr;
-  if (document_.snapshot().selected_object_id.has_value()) {
-    const auto id = *document_.snapshot().selected_object_id;
-    const auto& objects = document_.snapshot().objects;
-    const auto found = std::find_if(
-        objects.begin(), objects.end(),
-        [id](const AnnotationObject& candidate) { return candidate.id == id; });
-    if (found != objects.end()) {
-      selected_object = &*found;
-    }
-  }
+  const auto* selected_object = property_object();
   const bool editing_text = text_editor_ != nullptr && pending_text_style_.has_value();
   property_bar_->setVisible(tool_ != EditorTool::select || selected_object != nullptr);
-  delete_annotation_button_->setVisible(
-      tool_ == EditorTool::select && selected_object != nullptr && text_editor_ == nullptr);
   if (tool_ == EditorTool::select && selected_object == nullptr) {
     layout_controls();
     return;
@@ -769,20 +955,14 @@ void OverlayEditorWidget::update_property_controls() {
       const auto style = std::get<TextStyle>(selected_object->style);
       displayed_color = style.color_srgb_rgb;
       displayed_size = style.font_size_dip;
-      color_srgb_rgb_ = displayed_color;
-      font_size_dip_ = displayed_size;
     } else if (use_brush_sizes) {
       auto style = std::get<BrushStyle>(selected_object->style);
       displayed_color = style.color_srgb_rgb;
       displayed_size = style.diameter_dip;
-      brush_diameter_dip_ = displayed_size;
-      color_srgb_rgb_ = displayed_color;
     } else {
       const auto style = std::get<ShapeStyle>(selected_object->style);
       displayed_color = style.color_srgb_rgb;
       displayed_size = style.line_width_dip;
-      color_srgb_rgb_ = displayed_color;
-      line_width_dip_ = displayed_size;
     }
   }
 
@@ -949,8 +1129,11 @@ void OverlayEditorWidget::paintEvent(QPaintEvent *event) {
 
   const auto& active = decoration_source();
   const auto& visible = active.document_.snapshot();
+  const auto highlighted = active.annotation_drag_preview_
+      ? std::optional{active.annotation_drag_preview_->id} : visible.selected_object_id;
   for (const auto& object : visible.objects) {
-    if (visible.selected_object_id == object.id) {
+    if (highlighted == object.id && !active.text_editor_ &&
+        (active.tool_ != EditorTool::text || object.kind == AnnotationKind::text)) {
       const auto& displayed_object =
           active.annotation_drag_preview_ && active.annotation_drag_preview_->id == object.id
           ? *active.annotation_drag_preview_
@@ -959,12 +1142,10 @@ void OverlayEditorWidget::paintEvent(QPaintEvent *event) {
       painter.setPen(selection_pen);
       painter.setBrush(Qt::NoBrush);
       const auto selected_rect = to_widget_rect(displayed_object.bounds).adjusted(-3, -3, 3, 3);
-      std::array<QPointF,8> oriented_handles;
       if (is_rotatable(displayed_object)) {
         const auto points=shape_handles(displayed_object,3.0*point_pixel_scale_);
         QPolygonF polygon;
-        for(std::size_t i=0;i<points.size();++i) oriented_handles[i]=shape_widget_point(points[i]);
-        for(int i : {0,2,4,6}) polygon << oriented_handles[static_cast<std::size_t>(i)];
+        for(int i : {0,2,4,6}) polygon << shape_widget_point(points[static_cast<std::size_t>(i)]);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.drawPolygon(polygon);
       } else painter.drawRect(selected_rect);
@@ -974,52 +1155,14 @@ void OverlayEditorWidget::paintEvent(QPaintEvent *event) {
       const auto draw_handle = [&](const QPointF point) {
         painter.drawEllipse(point, handle_radius, handle_radius);
       };
-      if ((displayed_object.kind == AnnotationKind::arrow ||
-           displayed_object.kind == AnnotationKind::line) &&
-          displayed_object.arrow_geometry.has_value()) {
-        draw_handle(to_widget_point(displayed_object.arrow_geometry->start));
-        draw_handle(to_widget_point(displayed_object.arrow_geometry->end));
-      } else if (displayed_object.kind == AnnotationKind::brush &&
-                 displayed_object.brush_geometry) {
-        auto b = brush_centerline_bounds(*displayed_object.brush_geometry);
-        auto tl = shape_widget_point({b.left, b.top}),
-             br = shape_widget_point({b.right, b.bottom});
-        bool x = b.right > b.left, y = b.bottom > b.top;
-        if (x && y) {
-          draw_handle(tl);
-          draw_handle({br.x(), tl.y()});
-          draw_handle(br);
-          draw_handle({tl.x(), br.y()});
-        }
-        if (x) {
-          draw_handle({tl.x(), (tl.y() + br.y()) / 2});
-          draw_handle({br.x(), (tl.y() + br.y()) / 2});
-        }
-        if (y) {
-          draw_handle({(tl.x() + br.x()) / 2, tl.y()});
-          draw_handle({(tl.x() + br.x()) / 2, br.y()});
-        }
-        if (!x && !y)
-          draw_handle(tl);
-      } else if (is_rotatable(displayed_object)) {
-        for (const auto point : oriented_handles) draw_handle(point);
-      } else {
-        draw_handle(selected_rect.topLeft());
-        draw_handle(QPointF(selected_rect.center().x(), selected_rect.top()));
-        draw_handle(selected_rect.topRight());
-        draw_handle(QPointF(selected_rect.right(), selected_rect.center().y()));
-        draw_handle(selected_rect.bottomRight());
-        draw_handle(QPointF(selected_rect.center().x(), selected_rect.bottom()));
-        draw_handle(selected_rect.bottomLeft());
-        draw_handle(QPointF(selected_rect.left(), selected_rect.center().y()));
-      }
+      for (const auto& handle : annotation_handles(displayed_object)) draw_handle(handle.point);
     }
   }
 
-  if (dragging_annotation_ && drag_current_.has_value()) {
-    const auto bounds = normalized_rect(drag_anchor_, *drag_current_);
-    if (tool_ == EditorTool::text) {
-      painter.setPen(QPen(qcolor(color_srgb_rgb_), 1.0, Qt::DashLine));
+  if (active.dragging_annotation_ && active.drag_current_.has_value()) {
+    const auto bounds = normalized_rect(active.drag_anchor_, *active.drag_current_);
+    if (active.tool_ == EditorTool::text) {
+      painter.setPen(QPen(qcolor(active.color_srgb_rgb_), 1.0, Qt::DashLine));
       painter.setBrush(Qt::NoBrush);
       painter.drawRect(to_widget_rect(bounds));
       return;
@@ -1041,12 +1184,208 @@ void OverlayEditorWidget::showEvent(QShowEvent* event) {
   update_pointer_cursor(mapFromGlobal(QCursor::pos()));
 }
 
-void OverlayEditorWidget::mousePressEvent(QMouseEvent* event) {
+void OverlayEditorWidget::reset_annotation_clicks() {
+  previous_click_.reset();
+  revealed_controls_.reset();
+  consume_double_click_ = false;
+}
+
+bool OverlayEditorWidget::near_revealing_click(QPointF point) const {
+  return revealed_controls_ && !revealed_controls_->deadline.hasExpired() &&
+      previous_click_ && previous_click_->id &&
+      previous_click_->id == document_.snapshot().selected_object_id &&
+      gesture_distance(revealed_controls_->click, point) < drag_threshold_dip;
+}
+
+bool OverlayEditorWidget::eventFilter(QObject* watched, QEvent* event) {
+  // Changing child widgets can turn the second click into a plain press.
+  // Only reclaim a click at the spot where selection just revealed the
+  // delete button. A deliberate click elsewhere on it works immediately.
+  if (watched == delete_annotation_button_ && direct_tool(tool_) &&
+      (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick ||
+       (annotation_gesture_active() && (event->type() == QEvent::MouseMove ||
+                                        event->type() == QEvent::MouseButtonRelease)))) {
+    auto& mouse = *static_cast<QMouseEvent*>(event);
+    if (mouse.button() != Qt::LeftButton && mouse.type() != QEvent::MouseMove) return false;
+#ifdef Q_OS_MACOS
+    // A native Cocoa child can have its own scene origin. The global
+    // floating-point position works for both child and host delivery.
+    const auto position = mapFromGlobal(mouse.globalPosition());
+#else
+    // Windows quantizes the button-local hit cell. Keep the original
+    // fractional window coordinates for the canvas distance test.
+    const auto position = mapFrom(window(), mouse.scenePosition());
+#endif
+    const bool press = mouse.type() == QEvent::MouseButtonPress || mouse.type() == QEvent::MouseButtonDblClick;
+    if (press && !near_revealing_click(position)) {
+      revealed_controls_.reset();
+      return false;
+    }
+    QMouseEvent canvas(press ? QEvent::MouseButtonDblClick : mouse.type(),
+                       position, mouse.scenePosition(), mouse.globalPosition(),
+                       mouse.button(), mouse.buttons(), mouse.modifiers(), mouse.pointingDevice());
+    delete_annotation_button_->setDown(false);
+    if (press) mouseDoubleClickEvent(&canvas);
+    else if (mouse.type() == QEvent::MouseMove) mouseMoveEvent(&canvas);
+    else mouseReleaseEvent(&canvas);
+    event->accept();
+    return true;
+  }
+  return QWidget::eventFilter(watched, event);
+}
+
+void OverlayEditorWidget::begin_annotation_gesture(QMouseEvent& event) {
+  const bool near_reveal = near_revealing_click(event.position());
+  revealed_controls_.reset();
+  const auto previous = std::exchange(previous_click_, std::nullopt);
+  const bool second = event.type() == QEvent::MouseButtonDblClick;
+  if (!drawing_area(event.position()) || (second && consume_double_click_)) {
+    consume_double_click_ = false;
+    return;
+  }
+  consume_double_click_ = false;
+  auto target = drawing_hit(event.position());
+  const auto selected = document_.snapshot().selected_object_id;
+  // A second press can land on a new handle or cross HWNDs and lose
+  // its double-click flag. Preserve the handle for a drag, edit on a click.
+  const bool repeat_text = near_reveal && previous && previous->text;
+  if (repeat_text && second && target.id != selected &&
+      delete_annotation_button_->geometry().contains(event.position().toPoint()))
+    target = *previous;
+  const bool edit_on_click = target.text && target.id == selected &&
+      (target.adjustment == AnnotationAdjustment::move || repeat_text);
+  const bool blank_pair = second && previous && !previous->id && !target.id &&
+      tool_ != EditorTool::text;
+  const bool draw_on_top = input_platform_.draw_on_top(event.modifiers());
+  annotation_gesture_ = AnnotationGesture{tool_, event.position(), draw_on_top,
+                                           selected, target, blank_pair, edit_on_click};
+  update_pointer_cursor(event.position(), event.modifiers());
+  if (!draw_on_top && edit_on_click) prepare_text_input();
+}
+
+double OverlayEditorWidget::gesture_distance(QPointF start, QPointF end) const {
+  return desktop_distance_ ? desktop_distance_(start, end) : QLineF(start, end).length();
+}
+
+bool OverlayEditorWidget::advance_annotation_gesture(QPointF position) {
+  auto& gesture = *annotation_gesture_;
+  if (gesture.dragged) return true;
+  if (gesture_distance(gesture.start, position) < drag_threshold_dip) return false;
+  // Latch before queuing/coalescing previews, even when the next event
+  // returns to the press point. No document mutation until release.
+  gesture.dragged = true;
+  drag_anchor_ = to_drawing_point(gesture.start);
+  drag_current_ = drag_anchor_;
+  if (gesture.draws()) {
+    dragging_annotation_ = true;
+  } else {
+    const auto& objects = document_.snapshot().objects;
+    const auto found = std::find_if(objects.begin(), objects.end(),
+        [&](const AnnotationObject& object) { return object.id == gesture.target.id; });
+    if (found == objects.end()) {
+      interrupt_pointer_gesture();
+      return false;
+    }
+    brush_drag_anchor_ = to_brush_point(gesture.start);
+    annotation_adjustment_ = gesture.target.adjustment;
+    annotation_drag_origin_ = *found;
+    annotation_drag_preview_ = *found;
+    dragging_annotation_transform_ = true;
+  }
+  layout_annotation_controls();
+  return true;
+}
+
+void OverlayEditorWidget::finish_annotation_gesture(QMouseEvent& event) {
   pending_annotation_move_.reset();
   ++annotation_preview_epoch_;
+  const auto point = event.position();
+  const bool dragged = advance_annotation_gesture(point);
+  if (!annotation_gesture_) return;
+  const auto gesture = *annotation_gesture_;
+  const auto& hit = gesture.target;
+  if (!dragged) {
+    annotation_gesture_.reset();
+    if (gesture.draw_on_top || (!gesture.edit_on_click && hit.adjustment != AnnotationAdjustment::move)) {
+      update_pointer_cursor(point, event.modifiers());
+      return;
+    }
+    if (gesture.edit_on_click) {
+      if (const auto* object = selected_object(); object && object->id == hit.id)
+        begin_existing_text_edit(*object);
+      return;
+    }
+    if (gesture.tool == EditorTool::text && !hit.id) {
+      drag_anchor_ = to_drawing_point(gesture.start);
+      finish_annotation(drag_anchor_, true);
+      return;
+    }
+    if (hit.id != gesture.selected) {
+      if (!apply_document_command(SelectAnnotation{hit.id})) return;
+      // A slight drift on the second click may cross onto the newly revealed
+      // button even when the first press was just outside its final geometry.
+      if (hit.id) {
+        revealed_controls_ = RevealedControls{
+            gesture.start, QDeadlineTimer(QApplication::doubleClickInterval())};
+      }
+    }
+    update_pointer_cursor(point, event.modifiers());
+    if (gesture.double_blank) {
+      const auto command = InputMapper::map(
+          PointerGesture{FocusContext::image_region, PointerTarget::image_region, 2},
+          completion_bindings_);
+      if (command) request_action(*command);
+    } else {
+      previous_click_ = hit;
+    }
+    return;
+  }
+  if (dragging_annotation_transform_) {
+    // Never commit a stale intermediate preview when the final build fails.
+    annotation_drag_preview_.reset();
+    if (annotation_drag_origin_->brush_geometry) update_brush_transform(point);
+    else update_annotation_drag_preview(to_capture_point(point));
+    if (!annotation_drag_preview_ || !finish_pending_pointer_edit()) {
+      interrupt_pointer_gesture();
+      return;
+    }
+    annotation_gesture_.reset();
+  } else {
+    const auto end = to_drawing_point(point);
+    const auto bounded = to_widget_rect(active_drawing_bounds());
+    const QPointF clamped{std::clamp(point.x(), bounded.left(), bounded.right()),
+                          std::clamp(point.y(), bounded.top(), bounded.bottom())};
+    const auto distance = gesture_distance(gesture.start, clamped);
+    const auto tool = gesture.tool;
+    const bool valid = tool == EditorTool::text ? distance >= drag_threshold_dip
+        : tool == EditorTool::line || tool == EditorTool::arrow ? distance >= minimum_line_dip
+        : gesture_distance(gesture.start, {clamped.x(), gesture.start.y()}) >= drag_threshold_dip &&
+          gesture_distance(gesture.start, {gesture.start.x(), clamped.y()}) >= drag_threshold_dip;
+    annotation_gesture_.reset();
+    dragging_annotation_ = false;
+    draft_annotation_.reset();
+    transient_annotation_render_plan_.reset();
+    if (valid) finish_annotation(end);
+    if (clean_content_presented_ || canvas_clip_) notify_preview_changed();
+  }
+  drag_current_.reset();
+  layout_annotation_controls();
+  update_pointer_cursor(point, event.modifiers());
+  update();
+}
+
+void OverlayEditorWidget::mousePressEvent(QMouseEvent* event) {
   if (event->button() != Qt::LeftButton) {
     return;
   }
+  if (interaction_locked_) {
+    event->accept();
+    return;
+  }
+  // Some backends retire capture without a release. A fresh press wins.
+  if (annotation_gesture_active()) interrupt_pointer_gesture();
+  pending_annotation_move_.reset();
+  ++annotation_preview_epoch_;
   if (interaction_started_ && !interaction_started_()) {
     event->accept();
     return;
@@ -1063,7 +1402,9 @@ void OverlayEditorWidget::mousePressEvent(QMouseEvent* event) {
     return;
   }
   if (text_editor_ != nullptr) {
-    finish_pending_text_edit();
+    reset_annotation_clicks();
+    consume_double_click_ = true;
+    if (!guard_text_composition()) finish_pending_text_edit();
     event->accept();
     return;
   }
@@ -1125,35 +1466,12 @@ void OverlayEditorWidget::mousePressEvent(QMouseEvent* event) {
     }
     apply_document_command(SelectAnnotation{std::nullopt});
   } else {
-    if (tool_ != EditorTool::brush &&
-        !capture_point_in_selection(capture_point)) {
-      event->ignore();
-      return;
-    }
     if (tool_ == EditorTool::brush) {
       begin_brush_stroke(event->position());
       event->accept();
       return;
     }
-    if (tool_ == EditorTool::text) {
-      const auto object_id = hit_test(capture_point);
-      if (object_id.has_value()) {
-        const auto& objects = document_.snapshot().objects;
-        const auto found = std::find_if(
-            objects.begin(), objects.end(),
-            [object_id](const AnnotationObject& candidate) {
-              return candidate.id == *object_id && candidate.kind == AnnotationKind::text;
-            });
-        if (found != objects.end()) {
-          begin_existing_text_edit(*found);
-          event->accept();
-          return;
-        }
-      }
-    }
-    drag_anchor_ = to_drawing_point(event->position());
-    drag_current_ = drag_anchor_;
-    dragging_annotation_ = true;
+    begin_annotation_gesture(*event);
   }
   event->accept();
 }
@@ -1171,6 +1489,10 @@ void OverlayEditorWidget::flush_pending_annotation_move() {
 }
 
 void OverlayEditorWidget::mouseMoveEvent(QMouseEvent* event) {
+  if (annotation_gesture_active() && !advance_annotation_gesture(event->position())) {
+    event->accept();
+    return;
+  }
   if (brush_active_) {
     if (brush_builder_.sealed()) {
       event->accept();
@@ -1219,7 +1541,7 @@ void OverlayEditorWidget::mouseMoveEvent(QMouseEvent* event) {
     return;
   }
   if (!dragging_selection_ && !dragging_annotation_ && !dragging_annotation_transform_) {
-    update_pointer_cursor(event->position());
+    update_pointer_cursor(event->position(), event->modifiers());
     return;
   }
   if (dragging_selection_) {
@@ -1250,6 +1572,11 @@ void OverlayEditorWidget::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void OverlayEditorWidget::mouseReleaseEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && annotation_gesture_active()) {
+    event->accept();
+    finish_annotation_gesture(*event);
+    return;
+  }
   if (event->button() == Qt::LeftButton && brush_active_) {
     finish_brush_stroke(to_brush_point(event->position()));
     event->accept();
@@ -1337,14 +1664,6 @@ void OverlayEditorWidget::mouseReleaseEvent(QMouseEvent* event) {
       }
     }
     if (clean_content_presented_ || canvas_clip_) notify_preview_changed();
-  } else if (dragging_annotation_) {
-    const auto end = to_drawing_point(event->position());
-    update_new_annotation_preview(end);
-    finish_annotation(end);
-    draft_annotation_.reset();
-    transient_annotation_render_plan_.reset();
-    if (clean_content_presented_ || canvas_clip_) notify_preview_changed();
-    dragging_annotation_ = false;
   }
   drag_current_.reset();
   if (completed_initial_drag) update_pointer_cursor(event->position());
@@ -1368,7 +1687,7 @@ void OverlayEditorWidget::leaveEvent(QEvent* event) {
     window_selection_->leave();
     if (previous != initial_highlight()) notify_preview_changed();
   }
-  if (!dragging_selection_ && !dragging_annotation_ && !dragging_annotation_transform_ &&
+  if (!annotation_gesture_active() && !dragging_selection_ && !dragging_annotation_ && !dragging_annotation_transform_ &&
       !(window_selection_ && window_selection_->pressed())) {
     unsetCursor();
   }
@@ -1381,6 +1700,10 @@ void OverlayEditorWidget::enterEvent(QEnterEvent* event) {
 }
 
 void OverlayEditorWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+  if (direct_tool(tool_)) {
+    mousePressEvent(event);
+    return;
+  }
   if (tool_ == EditorTool::brush && last_press_had_selection_ &&
       !selection_.desktop_rect.empty()) {
     if (event->button() == Qt::LeftButton &&
@@ -1419,9 +1742,15 @@ void OverlayEditorWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 void OverlayEditorWidget::keyPressEvent(QKeyEvent* event) {
-  if (suppress_parent_text_key_ &&
-      (event->key() == Qt::Key_Escape || event->key() == Qt::Key_Return ||
-       event->key() == Qt::Key_Enter)) {
+  if (text_editor_ || QtInputPlatformAdapter::repeated_confirmation_or_escape(*event)) {
+    event->accept();
+    return;
+  }
+  if (annotation_gesture_active()) {
+    const auto command = input_platform_.fixed_overlay_command(
+        *event, FocusContext::overlay, completion_bindings_);
+    if (event->key() == Qt::Key_Escape || command == UiCommand::undo || command == UiCommand::redo)
+      interrupt_pointer_gesture();
     event->accept();
     return;
   }
@@ -1452,14 +1781,14 @@ void OverlayEditorWidget::keyPressEvent(QKeyEvent* event) {
     QWidget::keyPressEvent(event);
     return;
   }
-  request_action(*command);
+  if (*command != UiCommand::cancel_capture || !dismiss_annotation_layer())
+    request_action(*command);
   event->accept();
 }
 
-void OverlayEditorWidget::finish_annotation(const PixelPoint end) {
+void OverlayEditorWidget::finish_annotation(const PixelPoint end, const bool text_click) {
   auto bounds = normalized_rect(drag_anchor_, end);
-  if (tool_ == EditorTool::text && std::abs(end.x - drag_anchor_.x) < 4 &&
-      std::abs(end.y - drag_anchor_.y) < 4) {
+  if (text_click) {
     bounds = PixelRect{
         drag_anchor_.x,
         drag_anchor_.y,
@@ -1470,24 +1799,11 @@ void OverlayEditorWidget::finish_annotation(const PixelPoint end) {
     };
   }
   if (tool_ == EditorTool::text) {
-    begin_text_edit(normalize_text_bounds(bounds));
-    return;
-  }
-  const auto minimum_shape_extent = static_cast<std::int32_t>(
-      std::ceil(4.0 * point_pixel_scale_));
-  if ((tool_ == EditorTool::rectangle || tool_ == EditorTool::ellipse) &&
-      (bounds.width < minimum_shape_extent || bounds.height < minimum_shape_extent)) {
-    return;
-  }
-  if ((tool_ == EditorTool::arrow || tool_ == EditorTool::line) &&
-      std::hypot(static_cast<double>(end.x - drag_anchor_.x),
-                 static_cast<double>(end.y - drag_anchor_.y)) <
-          std::ceil(6.0 * point_pixel_scale_)) {
+    begin_text_edit(bounds);
     return;
   }
   AnnotationObject object;
   object.id = next_object_id_;
-  ++next_object_id_.value;
   object.bounds = bounds;
   switch (tool_) {
     case EditorTool::rectangle:
@@ -1511,7 +1827,7 @@ void OverlayEditorWidget::finish_annotation(const PixelPoint end) {
     case EditorTool::select:
       return;
   }
-  apply_document_command(CreateAnnotation{std::move(object)});
+  if (apply_document_command(CreateAnnotation{std::move(object)})) ++next_object_id_.value;
 }
 
 double OverlayEditorWidget::text_pixel_scale() const {
@@ -1521,37 +1837,39 @@ double OverlayEditorWidget::text_pixel_scale() const {
   return point_pixel_scale_;
 }
 
-PixelRect OverlayEditorWidget::normalize_text_bounds(
+OverlayEditorWidget::TextBounds OverlayEditorWidget::normalize_text_bounds(
     PixelRect bounds,
     const std::string& text,
     const std::optional<TextStyle> style) const {
   const auto drawing_bounds = active_drawing_bounds();
   const auto effective_style =
       style.value_or(TextStyle{color_srgb_rgb_, font_size_dip_});
-  const auto minimum_height = static_cast<std::int32_t>(std::ceil(
-      (static_cast<double>(effective_style.font_size_dip) * 1.4 + 12.0) *
-      text_pixel_scale()));
-  auto minimum_width = static_cast<std::int32_t>(std::ceil(80.0 * text_pixel_scale()));
-  auto measured_height = minimum_height;
-  if (text_rasterizer_ != nullptr && !text.empty()) {
+  const auto scale = text_pixel_scale();
+  PixelSize minimum_mask{};
+  if (text_rasterizer_ && !text.empty()) {
     const auto metrics = text_rasterizer_->measure(TextMeasureRequest{
-        text, effective_style.font_size_dip, text_pixel_scale()});
-    if (metrics) {
-      minimum_width = std::max(
-          minimum_width, metrics.value().minimum_mask_size_px.width +
-              static_cast<std::int32_t>(std::ceil(4.0 * text_pixel_scale())));
-      measured_height = std::max(
-          measured_height, metrics.value().minimum_mask_size_px.height +
-              static_cast<std::int32_t>(std::ceil(4.0 * text_pixel_scale())));
-    }
+        text, effective_style.font_size_dip, scale});
+    if (metrics) minimum_mask = metrics.value().minimum_mask_size_px;
   }
-  bounds.width = std::max(bounds.width, minimum_width);
-  bounds.height = std::max(bounds.height, measured_height);
-  bounds.width = std::min(bounds.width, drawing_bounds.width);
-  bounds.height = std::min(bounds.height, drawing_bounds.height);
+  // Padding and the preferred editor size can shrink. The raster mask cannot.
+  const auto padding = std::ceil(4.0 * scale);
+  const auto preferred_width = std::max(std::ceil(80.0 * scale), minimum_mask.width + padding);
+  const auto preferred_height = std::max(
+      std::ceil((effective_style.font_size_dip * 1.4 + 12.0) * scale), minimum_mask.height + padding);
+  bounds.width = static_cast<int>(std::min<double>(drawing_bounds.width,
+      std::max<double>(bounds.width, preferred_width)));
+  bounds.height = static_cast<int>(std::min<double>(drawing_bounds.height,
+      std::max<double>(bounds.height, preferred_height)));
   bounds.x = std::clamp(bounds.x, drawing_bounds.x, drawing_bounds.right() - bounds.width);
   bounds.y = std::clamp(bounds.y, drawing_bounds.y, drawing_bounds.bottom() - bounds.height);
-  return bounds;
+  return {bounds, minimum_mask};
+}
+
+bool OverlayEditorWidget::validate_text_bounds(const TextBounds& layout) {
+  if (layout.fits(layout.box)) return true;
+  //% "The text doesn't fit in the selection. Shorten it or use a smaller font."
+  show_status(qtTrId("capture.editor.text_too_large"), true);
+  return false;
 }
 
 int OverlayEditorWidget::text_editor_font_pixel_size(
@@ -1565,7 +1883,10 @@ int OverlayEditorWidget::text_editor_font_pixel_size(
 
 void OverlayEditorWidget::position_text_editor() {
   if (!text_editor_ || !pending_text_bounds_) return;
-  auto box = to_widget_rect(*pending_text_bounds_).toRect();
+  // Size changes preview against the original box. Reducing the size again
+  // must not leave an enlarged draft or an extra document command.
+  auto box = to_widget_rect(normalize_text_bounds(
+      *pending_text_bounds_, text_editor_->text().toUtf8().toStdString(), pending_text_style_).box).toRect();
   if (!viewport_.isEmpty()) {
     // The annotation can span several displays. Its temporary native input
     // belongs to just this editor and must fit without moving the annotation.
@@ -1577,97 +1898,120 @@ void OverlayEditorWidget::position_text_editor() {
 }
 
 void OverlayEditorWidget::begin_text_edit(const PixelRect bounds) {
-  if (text_editor_ != nullptr) {
-    if (!commit_text_edit()) return;
-  }
-  apply_document_command(SelectAnnotation{std::nullopt});
+  if (!finish_pending_text_edit()) return;
+  if (document_.snapshot().selected_object_id && !apply_document_command(SelectAnnotation{std::nullopt}))
+    return;
   editing_text_object_id_.reset();
-  pending_text_bounds_ = bounds;
+  // A selected text object can carry another monitor's fixed scale.
+  // Size a new box only after releasing that selection.
+  pending_text_bounds_ = normalize_text_bounds(bounds).box;
   pending_text_style_ = TextStyle{color_srgb_rgb_, font_size_dip_};
-  text_editor_ = new QLineEdit(this);
-  text_editor_->setObjectName("annotationTextEditor");
-  //% "Type text. Enter to confirm, Esc to cancel."
-  text_editor_->setPlaceholderText(qtTrId("capture.editor.text_placeholder"));
-  update_pending_text_editor_style();
-  connect(text_editor_, &QLineEdit::returnPressed, this, [this] { commit_text_edit(); });
-  auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), text_editor_);
-  escape->setContext(Qt::WidgetWithChildrenShortcut);
-  connect(escape, &QShortcut::activated, this, [this] { cancel_text_edit(); });
-  text_editor_->show();
-  text_editor_->raise();
-  text_editor_->setFocus();
+  open_text_editor({});
 }
 
 void OverlayEditorWidget::begin_existing_text_edit(const AnnotationObject& object) {
-  if (object.kind != AnnotationKind::text) {
-    return;
-  }
+  if (object.kind != AnnotationKind::text) return;
   const auto existing = object;
-  if (text_editor_ != nullptr) {
-    if (!finish_pending_text_edit()) return;
-  }
-  apply_document_command(SelectAnnotation{existing.id});
+  if (!finish_pending_text_edit()) return;
+  if (document_.snapshot().selected_object_id != existing.id &&
+      !apply_document_command(SelectAnnotation{existing.id})) return;
   editing_text_object_id_ = existing.id;
   pending_text_bounds_ = existing.bounds;
   pending_text_style_ = std::get<TextStyle>(existing.style);
-  text_editor_ = new QLineEdit(this);
+  open_text_editor(QString::fromUtf8(existing.text));
+}
+
+void OverlayEditorWidget::set_text_focus_proxy(QLineEdit* input) {
+  // QApplication assigns click focus before dispatching a spontaneous press
+  // to event filters. A focus change here could commit a pending composition
+  // before either the host or the button has seen that press.
+  const auto redirect = [this, input](QWidget* widget) {
+    widget->setFocusProxy(input);
+    if (input) widget->installEventFilter(input);
+    else widget->removeEventFilter(text_editor_);
+  };
+  redirect(this);
+  for (const auto& hint : toolbar_hints_) redirect(hint.button);
+  for (auto* button : color_buttons_) redirect(button);
+  redirect(size_combo_);
+}
+
+void OverlayEditorWidget::open_text_editor(const QString& initial_text) {
+  text_editor_ = new AnnotationLineEdit(this);
   text_editor_->setObjectName("annotationTextEditor");
-  text_editor_->setText(QString::fromUtf8(existing.text));
+  //% "Type text. Enter to confirm, Esc to cancel."
+  text_editor_->setPlaceholderText(qtTrId("capture.editor.text_placeholder"));
+  text_editor_->setText(initial_text);
+  connect(text_editor_, &QLineEdit::returnPressed, this, [this] { finish_pending_text_edit(); });
+  connect(text_editor_, &QLineEdit::textChanged, this, [this] { update_history_controls(); });
   update_pending_text_editor_style();
-  connect(text_editor_, &QLineEdit::returnPressed, this, [this] { commit_text_edit(); });
-  auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), text_editor_);
-  escape->setContext(Qt::WidgetWithChildrenShortcut);
-  connect(escape, &QShortcut::activated, this, [this] { cancel_text_edit(); });
   text_editor_->show();
   text_editor_->raise();
   text_editor_->setFocus();
-  text_editor_->selectAll();
+  set_text_focus_proxy(text_editor_);
+  if (editing_text_object_id_) text_editor_->selectAll();
+  prepare_text_input();
+  // Entering edit mode hides the selection handles without changing the
+  // document or the render plan. Repaint the whole frame on every display.
+  if (editing_text_object_id_) {
+    update();
+    if (canvas_clip_) notify_preview_changed();
+  }
 }
 
 bool OverlayEditorWidget::commit_text_edit() {
-  if (text_editor_ == nullptr || !pending_text_bounds_.has_value()) {
-    return true;
-  }
-  const auto text = text_editor_->text().trimmed();
-  const auto bounds = normalize_text_bounds(
-      *pending_text_bounds_, text.toUtf8().toStdString(), pending_text_style_);
-  const auto style =
-      pending_text_style_.value_or(TextStyle{color_srgb_rgb_, font_size_dip_});
-  const auto editing_id = editing_text_object_id_;
-  if (text.isEmpty()) {
+  if (!text_editor_) return true;
+  if (guard_text_composition() || !pending_text_bounds_ || !pending_text_style_) return false;
+  const auto text = text_editor_->text().trimmed().toUtf8().toStdString();
+  const auto style = *pending_text_style_;
+  const auto* original = selected_object();
+  const bool unchanged = editing_text_object_id_ && original &&
+      original->id == *editing_text_object_id_ && original->text == text &&
+      std::get<TextStyle>(original->style) == style;
+  auto layout = normalize_text_bounds(*pending_text_bounds_, text, style);
+  if (unchanged) layout.box = original->bounds;
+  if (!validate_text_bounds(layout)) return false;
+  if (text.empty() || unchanged) {
+    // Preserve the exact original geometry and redo stack on an unchanged edit.
     cancel_text_edit();
     return true;
   }
-  if (editing_id.has_value()) {
-    if (!apply_document_command(UpdateTextAnnotation{
-        *editing_id, bounds, style, text.toUtf8().toStdString()})) return false;
+  const auto bounds = layout.box;
+  if (editing_text_object_id_) {
+    if (!apply_document_command(UpdateTextAnnotation{*editing_text_object_id_, bounds, style, text}))
+      return false;
   } else {
     AnnotationObject object;
     object.id = next_object_id_;
     object.kind = AnnotationKind::text;
     object.bounds = bounds;
     object.style = style;
-    object.text = text.toUtf8().toStdString();
+    object.text = text;
     if (!apply_document_command(CreateAnnotation{std::move(object)})) return false;
     ++next_object_id_.value;
   }
   cancel_text_edit(); // Remove input only after model and pixel plan commit.
-  update_property_controls();
   return true;
 }
 
 void OverlayEditorWidget::cancel_text_edit() {
-  if (text_editor_ == nullptr) {
-    return;
-  }
-  suppress_parent_text_key_ = true;
-  QTimer::singleShot(0, this, [this] { suppress_parent_text_key_ = false; });
-  text_editor_->deleteLater();
-  text_editor_ = nullptr;
+  if (!text_editor_) return;
+  set_text_focus_proxy(nullptr);
+  auto* retired = std::exchange(text_editor_, nullptr);
+  retired->disconnect(this);
+  retired->setObjectName({});
+  retired->hide();
+  retired->deleteLater();
   pending_text_bounds_.reset();
   pending_text_style_.reset();
   editing_text_object_id_.reset();
+  blocked_composition_press_ = false;
+  update_property_controls();
   setFocus();
+  if (document_.snapshot().selected_object_id) {
+    update();
+    if (canvas_clip_) notify_preview_changed();
+  }
 }
 
 void OverlayEditorWidget::update_pending_text_editor_style() {
@@ -1696,14 +2040,9 @@ void OverlayEditorWidget::update_pending_text_editor_style() {
 }
 
 bool OverlayEditorWidget::finish_pending_text_edit() {
-  if (text_editor_ == nullptr) {
-    return true;
-  }
-  if (text_editor_->text().trimmed().isEmpty()) {
-    cancel_text_edit();
-    return true;
-  }
-  return commit_text_edit();
+  if (commit_text_edit()) return true;
+  if (text_editor_) text_editor_->setFocus();
+  return false;
 }
 
 const OverlayEditorWidget& OverlayEditorWidget::decoration_source() const {
@@ -1768,6 +2107,105 @@ PixelRect OverlayEditorWidget::annotation_bounds() const {
     bottom = std::max(bottom, object.bounds.bottom());
   }
   return PixelRect{left, top, right - left, bottom - top};
+}
+
+std::vector<OverlayEditorWidget::Handle> OverlayEditorWidget::annotation_handles(
+    const AnnotationObject& object) const {
+  using A = AnnotationAdjustment;
+  if (object.arrow_geometry) {
+    return {{to_widget_point(object.arrow_geometry->start), A::arrow_start},
+            {to_widget_point(object.arrow_geometry->end), A::arrow_end}};
+  }
+  constexpr std::array adjustments{A::north_west, A::north, A::north_east, A::east,
+                                  A::south_east, A::south, A::south_west, A::west};
+  std::vector<Handle> handles;
+  handles.reserve(8);
+  if (is_rotatable(object)) {
+    const auto points = shape_handles(object, 3.0 * point_pixel_scale_);
+    for (std::size_t i = 0; i < points.size(); ++i)
+      handles.push_back({shape_widget_point(points[i]), adjustments[i]});
+    return handles;
+  }
+  auto box = to_widget_rect(object.bounds).adjusted(-3, -3, 3, 3);
+  if (object.brush_geometry) {
+    const auto b = brush_centerline_bounds(*object.brush_geometry);
+    box = QRectF(shape_widget_point({b.left, b.top}), shape_widget_point({b.right, b.bottom}));
+  }
+  if (box.isNull()) return {{box.center(), A::move}};
+  if (!box.isEmpty()) {
+    handles.push_back({box.topLeft(), A::north_west});
+    handles.push_back({box.topRight(), A::north_east});
+    handles.push_back({box.bottomRight(), A::south_east});
+    handles.push_back({box.bottomLeft(), A::south_west});
+  }
+  if (box.width() > 0) {
+    handles.push_back({{box.left(), box.center().y()}, A::west});
+    handles.push_back({{box.right(), box.center().y()}, A::east});
+  }
+  if (box.height() > 0) {
+    handles.push_back({{box.center().x(), box.top()}, A::north});
+    handles.push_back({{box.center().x(), box.bottom()}, A::south});
+  }
+  return handles;
+}
+
+bool OverlayEditorWidget::drawing_area(QPointF point) const {
+  if (passive_view_ && !decoration_owner_) return false;
+  const auto p = unbounded_shape_point(point);
+  // An owner can receive negative client coordinates from another display.
+  // The desktop filter checks the hit display's actual mask before dispatch.
+  // canvas_clip_ is this view's paint clip, not the owner's input bounds.
+  const auto bounds = passive_view_ ? canvas_clip_.value_or(PixelRect{}) : selection_.desktop_rect;
+  return p.x >= bounds.x && p.y >= bounds.y && p.x < bounds.right() && p.y < bounds.bottom();
+}
+
+OverlayEditorWidget::AnnotationHit OverlayEditorWidget::drawing_hit(QPointF point) const {
+  if (!drawing_area(point)) return {};
+  const auto& source = decoration_source();
+  const auto eligible = [&](const AnnotationObject& object) {
+    return source.tool_ != EditorTool::text || object.kind == AnnotationKind::text;
+  };
+  if (const auto* selected = selected_object(); selected && eligible(*selected)) {
+    // Keep a movable centre even on a six-DIP line or a very small box.
+    const auto centre = shape_widget_point(shape_center(*selected));
+    double distance = std::min(8., QLineF(centre, point).length());
+    std::optional<AnnotationAdjustment> closest;
+    for (const auto& handle : annotation_handles(*selected)) {
+      const auto d = QLineF(handle.point, point).length();
+      if (d <= distance && handle.adjustment != AnnotationAdjustment::move) {
+        closest = handle.adjustment;
+        distance = d;
+      }
+    }
+    if (closest) return {selected->id, *closest, selected->kind == AnnotationKind::text};
+  }
+  const auto p = unbounded_shape_point(point);
+  const ShapePoint local{p.x - selection_.desktop_rect.x, p.y - selection_.desktop_rect.y};
+  const auto& objects = source.document_.snapshot().objects;
+  const auto& plan = source.annotation_render_plan_;
+  const double tolerance = 4. * point_pixel_scale_;
+  AnnotationHit interior;
+  for (std::size_t index = objects.size(); index > 0; --index) {
+    const auto& object = objects[index - 1];
+    if (!eligible(object)) continue;
+    const AnnotationHit hit{object.id, AnnotationAdjustment::move, object.kind == AnnotationKind::text};
+    if (object.brush_geometry) {
+      if (brush_hit_test(object, {p.x, p.y}, tolerance, annotation_scale())) return hit;
+    } else if (object.arrow_geometry) {
+      if (line_hit_test(object, {p.x, p.y}, tolerance, annotation_scale())) return hit;
+    } else {
+      const auto q = shape_to_local(object, p);
+      const bool inside = object.kind == AnnotationKind::ellipse
+          ? std::hypot(q.x / (0.5 * object.bounds.width), q.y / (0.5 * object.bounds.height)) <= 1.
+          : shape_contains(object, p);
+      if (hit.text && !inside) continue;
+      if (plan && index <= plan->ordered_layers.size() &&
+          plan->ordered_layers[index - 1].object_id == object.id &&
+          ink_near(plan->ordered_layers[index - 1], local, hit.text ? 1. : tolerance)) return hit;
+      if (inside && !interior.id) interior = hit;
+    }
+  }
+  return interior;
 }
 
 std::optional<AnnotationAdjustment> OverlayEditorWidget::annotation_adjustment_at(
@@ -1887,6 +2325,7 @@ AnnotationObject OverlayEditorWidget::adjusted_annotation(
     const PixelPoint current) const {
   auto result = origin;
   const auto limits = active_drawing_bounds();
+  if (annotation_gesture_ && anchor == current) return origin;
   if (is_rotatable(origin)) {
     if (adjustment == AnnotationAdjustment::move)
       return move_shape(origin,
@@ -1922,7 +2361,11 @@ AnnotationObject OverlayEditorWidget::adjusted_annotation(
   if ((adjustment == AnnotationAdjustment::arrow_start ||
        adjustment == AnnotationAdjustment::arrow_end) &&
       result.arrow_geometry.has_value()) {
-    const auto endpoint = clamp_point(current, limits);
+    const auto start = adjustment == AnnotationAdjustment::arrow_start
+        ? result.arrow_geometry->start : result.arrow_geometry->end;
+    const auto endpoint = clamp_point(annotation_gesture_
+        ? PixelPoint{start.x + current.x - anchor.x, start.y + current.y - anchor.y}
+        : current, limits);
     if (adjustment == AnnotationAdjustment::arrow_start) {
       result.arrow_geometry->start = endpoint;
     } else {
@@ -1931,6 +2374,9 @@ AnnotationObject OverlayEditorWidget::adjusted_annotation(
     if (result.arrow_geometry->start == result.arrow_geometry->end) {
       return origin;
     }
+    if (annotation_gesture_ &&
+        gesture_distance(to_widget_point(result.arrow_geometry->start),
+                         to_widget_point(result.arrow_geometry->end)) < minimum_line_dip) return origin;
     const auto left = std::min(result.arrow_geometry->start.x, result.arrow_geometry->end.x);
     const auto top = std::min(result.arrow_geometry->start.y, result.arrow_geometry->end.y);
     result.bounds = PixelRect{
@@ -1948,8 +2394,11 @@ AnnotationObject OverlayEditorWidget::adjusted_annotation(
     const auto style = std::get<TextStyle>(origin.style);
     const auto normalized = normalize_text_bounds(
         PixelRect{origin.bounds.x, origin.bounds.y, 1, 1}, origin.text, style);
-    minimum_width = normalized.width;
-    minimum_height = normalized.height;
+    // A box created in a narrow selection may have less than the preferred
+    // padding. Keep it resizable without inverting the anchored clamp limits.
+    if (!normalized.fits(origin.bounds)) return origin;
+    minimum_width = std::min(origin.bounds.width, normalized.box.width);
+    minimum_height = std::min(origin.bounds.height, normalized.box.height);
   }
   auto left = origin.bounds.x;
   auto top = origin.bounds.y;
@@ -1968,23 +2417,33 @@ AnnotationObject OverlayEditorWidget::adjusted_annotation(
       adjustment == AnnotationAdjustment::south_west ||
       adjustment == AnnotationAdjustment::south_east;
   if (adjust_left) {
-    left = std::clamp(current.x, limits.x, right - minimum_width);
+    left = std::clamp(annotation_gesture_ ? left + current.x - anchor.x : current.x,
+                      limits.x, right - minimum_width);
   }
   if (adjust_right) {
-    right = std::clamp(current.x, left + minimum_width, limits.right());
+    right = std::clamp(annotation_gesture_ ? right + current.x - anchor.x : current.x,
+                       left + minimum_width, limits.right());
   }
   if (adjust_top) {
-    top = std::clamp(current.y, limits.y, bottom - minimum_height);
+    top = std::clamp(annotation_gesture_ ? top + current.y - anchor.y : current.y,
+                     limits.y, bottom - minimum_height);
   }
   if (adjust_bottom) {
-    bottom = std::clamp(current.y, top + minimum_height, limits.bottom());
+    bottom = std::clamp(annotation_gesture_ ? bottom + current.y - anchor.y : current.y,
+                        top + minimum_height, limits.bottom());
   }
   result.bounds = PixelRect{left, top, right - left, bottom - top};
   return result;
 }
 
 void OverlayEditorWidget::update_new_annotation_preview(const PixelPoint current) {
-  if (tool_ == EditorTool::text || !annotation_render_plan_) return;
+  if (tool_ == EditorTool::text) {
+    // A text frame is editor decoration, without a raster layer. Repaint
+    // participating views even though the clean image stays unchanged.
+    if (canvas_clip_) notify_preview_changed();
+    return;
+  }
+  if (!annotation_render_plan_) return;
   AnnotationObject preview;
   preview.id = next_object_id_;
   preview.fixed_pixels_per_dip = fixed_stroke_scale_;
@@ -2027,7 +2486,7 @@ void OverlayEditorWidget::update_annotation_drag_preview(const PixelPoint curren
   if (clean_content_presented_ || canvas_clip_) notify_preview_changed();
 }
 
-void OverlayEditorWidget::update_pointer_cursor(const QPointF point) {
+void OverlayEditorWidget::update_pointer_cursor(const QPointF point, Qt::KeyboardModifiers modifiers) {
   const auto raw = to_shape_point(point);
   const auto clip = selection_.desktop_rect;
   const bool brush_area = canvas_view().contains(point) && point.x() >= 0 && point.y() >= 0 &&
@@ -2074,9 +2533,15 @@ void OverlayEditorWidget::update_pointer_cursor(const QPointF point) {
     setCursor(Qt::CrossCursor);
     return;
   }
-  const auto annotation_adjustment = tool_ == EditorTool::select
-      ? annotation_adjustment_at(point)
-      : std::nullopt;
+  std::optional<AnnotationAdjustment> annotation_adjustment;
+  if (tool_ == EditorTool::select) annotation_adjustment = annotation_adjustment_at(point);
+  else if (direct_tool(tool_)) {
+    if (annotation_gesture_) {
+      if (!annotation_gesture_->draws()) annotation_adjustment = annotation_gesture_->target.adjustment;
+    } else if (!input_platform_.draw_on_top(modifiers) && !decoration_source().text_editor_) {
+      if (const auto hit = drawing_hit(point); hit.id) annotation_adjustment = hit.adjustment;
+    }
+  }
   if (annotation_adjustment.has_value()) {
     const auto* object=selected_object();
     if (object && is_rotatable(*object)) {
@@ -2121,15 +2586,17 @@ void OverlayEditorWidget::update_pointer_cursor(const QPointF point) {
     unsetCursor();
     return;
   }
-  setCursor(canvas_view().contains(point) && capture_point_in_selection(to_capture_point(point))
-      ? Qt::CrossCursor
+  setCursor(drawing_area(point)
+      ? (tool_ == EditorTool::text ? Qt::IBeamCursor : Qt::CrossCursor)
       : Qt::ArrowCursor);
 }
 
 void OverlayEditorWidget::layout_annotation_controls() {
   const auto* object = selected_object();
   if (passive_view_ || delete_annotation_button_ == nullptr || object == nullptr ||
-      tool_ != EditorTool::select || text_editor_ != nullptr) {
+      tool_ == EditorTool::brush || text_editor_ != nullptr ||
+      (tool_ == EditorTool::text && object->kind != AnnotationKind::text) ||
+      (annotation_gesture_ && annotation_gesture_->dragged)) {
     if (delete_annotation_button_ != nullptr) {
       delete_annotation_button_->hide();
     }
@@ -2389,16 +2856,6 @@ bool OverlayEditorWidget::finish_pending_pointer_edit() {
     transient_annotation_render_plan_.reset();
     notify_preview_changed();
     update();
-  }
-  if (dragging_annotation_ && drag_current_) {
-    const auto count = document_.snapshot().objects.size();
-    finish_annotation(*drag_current_);
-    if (draft_annotation_ && document_.snapshot().objects.size() == count)
-      return false;
-    dragging_annotation_ = false;
-    draft_annotation_.reset();
-    transient_annotation_render_plan_.reset();
-    drag_current_.reset();
   }
   return true;
 }

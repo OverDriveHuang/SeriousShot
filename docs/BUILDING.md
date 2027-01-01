@@ -1,6 +1,6 @@
 # 从源码构建 SeriousShot
 
-最后更新：2026-12-31 17:49:27 CST
+最后更新：2027-01-01 16:31:47 CST
 
 [返回产品介绍](../README.md)
 
@@ -47,9 +47,9 @@ Windows 投屏试用包另需运行 `scripts/package_windows_cast_preview.ps1`�
 
 Windows 已接入原生分析器、命令行截图，以及 Legacy／ACM／HDR 颜色处理。Windows 10 21H2 在同时启用 scRGB gain=0.5 与“HDR 捕获不使用 SDRWhiteLevel 归一化”的已测条件下，HDR 和 Legacy 广色域截图均未发现问题；完整条件见首页实测矩阵。Windows 更新器已验证 89 个原生事务场景，包括真实进程退出、原目录替换、文件占用、回滚和中断恢复；本机 66 个 CTest 用例通过。隔离 testing 构建可显式开启原生自动覆盖，最终用户安装试用仍需按测试包操作验证。部分 Windows 10 环境截图偏亮或发浅时，可尝试开启“通用 → 采集与输出”中的“Win 10 采集亮度兼容”。总开关默认关闭，全选时启用 scRGB gain 和“HDR 捕获不使用 SDRWhiteLevel 归一化”两个独立子项，只启用其一时显示半选；scRGB gain 可编辑，预设 0.5，仅启用该子项后生效。应按实际截图结果判断是否开启，不能推断所有 Windows 10 都需要调整。已测试的 Windows 11 环境未见上述现象。
 
-## 构建 0.3.0 的投屏组件
+## 构建 0.3.1 的投屏组件
 
-两端正式包都启用 HEVC 和 Opus 投屏。对应的[依赖源码、补丁和构建说明](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-cast-sources.tar.xz)随安装包一起提供。应用源码和投屏桥接代码位于 [v0.3.0](https://github.com/OverDriveHuang/SeriousShot/tree/v0.3.0)。运行时还要按上文准备各平台的 Python 环境。
+两端正式包都启用 HEVC 和 Opus 投屏。对应的[依赖源码、补丁和构建说明](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.1/SeriousShot-0.3.1-cast-sources.tar.xz)随安装包一起提供。应用源码和投屏桥接代码位于 [v0.3.1](https://github.com/OverDriveHuang/SeriousShot/tree/v0.3.1)。运行时还要按上文准备各平台的 Python 环境。
 
 使用 Git 依赖树时，在独立目录检出以下固定版本。CMake 会检查这三个检出的版本和本地改动。构建目录中应用的 HEVC 补丁不会改写上游工作区。
 
@@ -77,7 +77,7 @@ python -I -B scripts/package_windows_release.py --build DIR --tools DIR --packag
 python -I -B tests/windows_release_package_tests.py --build DIR --licenses DIR FILE.zip
 ```
 
-替换 Qt 时，可从[本版 Qt 源码附件](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-qt-sources.tar.xz)构建兼容的动态库，使用新的构建目录及对应的 `Qt6_DIR` 和 `CMAKE_PREFIX_PATH`，重新编译程序并部署同一套运行库与插件。macOS 在测试副本上用本地签名重新签署。
+替换 Qt 时，可从[本版 Qt 源码附件](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.1/SeriousShot-0.3.1-qt-sources.tar.xz)构建兼容的动态库，使用新的构建目录及对应的 `Qt6_DIR` 和 `CMAKE_PREFIX_PATH`，重新编译程序并部署同一套运行库与插件。macOS 在测试副本上用本地签名重新签署。
 
 再次分发时请阅读[投屏组件的许可和源码说明](../THIRD_PARTY_NOTICES.md#casting-with-moonlight-opus-and-ffmpeg)。保留 GPLv3、LGPL、MIT、BSD 等相应的许可证、版权和对应源码。
 

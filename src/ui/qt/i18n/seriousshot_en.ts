@@ -1124,6 +1124,18 @@
             <source>%1 (%2)</source>
             <translation>%1 (%2)</translation>
         </message>
+        <message id="capture.editor.draw_on_top">
+            <source>Hold %1 to draw on top</source>
+            <translation>Hold %1 to draw on top</translation>
+        </message>
+        <message id="capture.editor.finish_composition">
+            <source>Choose a candidate or cancel composition first.</source>
+            <translation>Choose a candidate or cancel composition first.</translation>
+        </message>
+        <message id="capture.editor.text_too_large">
+            <source>The text doesn't fit in the selection. Shorten it or use a smaller font.</source>
+            <translation>The text doesn't fit in the selection. Shorten it or use a smaller font.</translation>
+        </message>
         <message id="capture.editor.double_click">
             <source>double-click selection</source>
             <translation>double-click selection</translation>

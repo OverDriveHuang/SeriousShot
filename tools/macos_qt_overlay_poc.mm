@@ -16,6 +16,7 @@
 #include "platform/macos/macos_qt_save_feedback_window.hpp"
 #include "platform/macos/macos_capture_cli.hpp"
 #include "platform/macos/macos_qt_overlay_window.hpp"
+#include "platform/macos/macos_qt_overlay_text_input.hpp"
 #include "platform/macos/macos_qt_nonactivating_window.hpp"
 #include "platform/macos/macos_qt_status_menu.hpp"
 #include "ui/qt/qt_overlay_host.hpp"
@@ -819,6 +820,7 @@ class MacApplicationShell final {
     std::vector<hdrshot::DisplayPreviewEndpoint> endpoints;
     display_overlays_.clear();
     auto input_recovery = std::make_shared<hdrshot::OverlayInputRecovery>();
+    overlay_text_input_ = std::make_shared<hdrshot::MacQtOverlayTextInput>();
     auto navigation = std::make_shared<hdrshot::SelectionHistoryNavigation>(selection_history_);
     for (NSScreen* screen in screens) {
       const auto native_display_id = display_id(screen);
@@ -830,7 +832,7 @@ class MacApplicationShell final {
         continue;
       }
       auto* host = new QtOverlayHost(
-          std::make_unique<hdrshot::MacQtOverlayWindow>((__bridge void*)screen),
+          std::make_unique<hdrshot::MacQtOverlayWindow>((__bridge void*)screen, overlay_text_input_),
           hdrshot::DisplayId{native_display_id},
           initial_selection,
           input_platform_, input_recovery);
@@ -1042,6 +1044,9 @@ class MacApplicationShell final {
   void finish_capture(hdrshot::SessionId expected = {}, bool shutting_down = false) {
     if (expected.value == 0) expected = capture_lifecycle_.id();
     if (!capture_lifecycle_.finish(expected) && !shutting_down) return;
+    // A host normally decided this before hiding. Cover setup failure and
+    // shutdown as well without undoing an explicit analyzer handoff.
+    if (auto input = std::move(overlay_text_input_)) input->finish(false);
     // Invalidate before cancellation can queue callbacks. Native resources are
     // then released; stale callbacks cannot close a newer session.
     capture_session_.reset(); // owner-thread detach invalidates/cancels before any surface teardown
@@ -1126,6 +1131,7 @@ class MacApplicationShell final {
   std::shared_ptr<hdrshot::LibUltraHdrEncoder> ultra_hdr_encoder_;
   std::string text_editor_font_family_;
   std::vector<DisplayOverlayRuntime> display_overlays_;
+  std::shared_ptr<hdrshot::MacQtOverlayTextInput> overlay_text_input_;
   std::shared_ptr<hdrshot::MacDisplayCatalogPort> catalog_;
   // Reuse across sessions so an unresponsive OS metadata query cannot spawn
   // an additional worker for every subsequent capture; those fall back manual.

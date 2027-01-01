@@ -37,6 +37,24 @@
 
 - (BOOL)canBecomeMainWindow { return NO; }
 
+- (BOOL)makeFirstResponder:(NSResponder*)responder {
+  // A click inside the native line edit can move Cocoa focus before Qt
+  // sees the press. Keep the host's text client (including marked text)
+  // for the editor and the controls that proxy their Qt focus to it.
+  if (_widget && responder && self.contentView && responder != self.contentView &&
+      _widget->property("seriousshotCaptureOverlay").toBool() &&
+      [responder isKindOfClass:NSView.class] && ((NSView*)responder).window == self) {
+    auto* focus = _widget->focusWidget();
+    if (focus && focus->isVisible() && focus->window() == _widget.data() &&
+        focus->testAttribute(Qt::WA_InputMethodEnabled)) {
+      auto* target = QWidget::find(reinterpret_cast<WId>((__bridge void*)responder));
+      if (target && (target == focus || target->focusProxy() == focus))
+        return self.firstResponder == self.contentView || [super makeFirstResponder:self.contentView];
+    }
+  }
+  return [super makeFirstResponder:responder];
+}
+
 - (void)performClose:(id)sender {
   if (_settings && _widget) {
     _widget->close();

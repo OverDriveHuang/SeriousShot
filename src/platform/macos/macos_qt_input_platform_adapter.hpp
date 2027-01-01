@@ -14,6 +14,7 @@ class MacQtInputPlatformAdapter final : public QtInputPlatformAdapter {
       const QKeyEvent&) const override;
   [[nodiscard]] QString fixed_shortcut_label(UiCommand command) const override;
   [[nodiscard]] QString enter_label() const override { return QStringLiteral("Return"); }
+  [[nodiscard]] QString draw_on_top_label() const override { return QStringLiteral("⌥ Option"); }
   [[nodiscard]] std::optional<UiCommand> fixed_overlay_command(
       const QKeyEvent& event,
       FocusContext focus,

@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
       "Minimum supported macOS version")
 endif()
 
-project(HDRShot VERSION 0.3.0 LANGUAGES CXX)
+project(HDRShot VERSION 0.3.1 LANGUAGES CXX)
 set(HDRSHOT_UPDATE_TEST_VERSION "" CACHE STRING "Isolated update POC version; requires testing build")
 if(HDRSHOT_UPDATE_TEST_VERSION)
   if(NOT HDRSHOT_UPDATE_TESTING OR NOT HDRSHOT_UPDATE_TEST_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -718,7 +718,12 @@ if(HDRSHOT_ENABLE_QT_HOST)
     add_executable(hdrshot_overlay_editor_widget_tests
       tests/overlay_editor_widget_tests.cpp
     )
-    target_link_libraries(hdrshot_overlay_editor_widget_tests PRIVATE hdrshot_qt_overlay_ui)
+    target_link_libraries(hdrshot_overlay_editor_widget_tests
+      PRIVATE hdrshot_qt_overlay_ui hdrshot_freetype_text_rasterizer
+    )
+    target_compile_definitions(hdrshot_overlay_editor_widget_tests PRIVATE
+      HDRSHOT_TEST_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSansSC-VF.ttf"
+    )
     target_include_directories(hdrshot_overlay_editor_widget_tests PRIVATE tests)
     hdrshot_enable_warnings(hdrshot_overlay_editor_widget_tests)
     add_test(
@@ -1132,6 +1137,7 @@ if(APPLE)
       src/platform/macos/macos_capture_cli.mm
       src/platform/macos/macos_qt_window_activation.mm
       src/platform/macos/macos_qt_nonactivating_window.mm
+      src/platform/macos/macos_qt_overlay_text_input.mm
       src/platform/macos/macos_qt_overlay_window.mm)
     target_link_libraries(hdrshot_macos_qt_overlay_poc PRIVATE
       hdrshot_qt_capture_runtime
@@ -1273,6 +1279,7 @@ if(APPLE)
       add_executable(hdrshot_macos_qt_overlay_window_tests
         tests/macos_qt_overlay_window_tests.mm
         src/platform/macos/macos_qt_nonactivating_window.mm
+        src/platform/macos/macos_qt_overlay_text_input.mm
         src/platform/macos/macos_qt_overlay_window.mm)
       target_link_libraries(hdrshot_macos_qt_overlay_window_tests PRIVATE
         Qt6::Widgets hdrshot_macos_metal_presenter "-framework AppKit" "-framework QuartzCore")
@@ -1294,7 +1301,7 @@ if(APPLE)
       add_test(NAME hdrshot_macos_qt_overlay_window_tests
         COMMAND hdrshot_macos_qt_overlay_window_tests)
       # Native attributes cannot be tested with Qt's offscreen platform plugin.
-      # Hidden windows and bounded event processing only; no show/capture/input.
+      # This Cocoa test can present full-screen windows on the connected displays.
       set_tests_properties(hdrshot_macos_qt_overlay_window_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=cocoa" TIMEOUT 10 SKIP_RETURN_CODE 77)
 

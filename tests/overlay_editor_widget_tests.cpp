@@ -1,6 +1,7 @@
 #include "ui/qt/ui_language_runtime.hpp"
 #include "ui/qt/overlay_editor_widget.hpp"
 #include "ports/annotation_font_contract.hpp"
+#include "platform/freetype/freetype_text_rasterizer_port.hpp"
 #include "test_support.hpp"
 
 #include <QApplication>
@@ -166,8 +167,13 @@ void editor_keys_and_history_are_separate() {
            {Qt::Key_6, "toolBrush"}, {Qt::Key_A, "toolSelect"}}) {
     shortcut(editor, key);
     HDRSHOT_CHECK(fixture.button(button)->isChecked());
-    HDRSHOT_CHECK(fixture.button(button)->toolTip().endsWith(
+    const auto lines = fixture.button(button)->toolTip().split(QLatin1Char('\n'));
+    const bool draw_on_top = key >= Qt::Key_1 && key <= Qt::Key_4;
+    HDRSHOT_CHECK(lines.size() == (draw_on_top ? 2 : 1));
+    HDRSHOT_CHECK(lines.first().endsWith(
         QStringLiteral("（%1）").arg(QChar(static_cast<char16_t>(key)))));
+    if (draw_on_top)
+      HDRSHOT_CHECK(lines.last() == QStringLiteral("按住 Alt，在已有图形上画"));
   }
   shortcut(editor, Qt::Key_R);
   shortcut(editor, Qt::Key_R, Qt::ShiftModifier);
@@ -287,7 +293,8 @@ void toolbar_hints_follow_language_and_bindings() {
   Fixture fixture;
   const auto hint = [&](const char* button) { return fixture.button(button)->toolTip(); };
   HDRSHOT_CHECK(hint("toolSelect") == QStringLiteral("选择（A）"));
-  HDRSHOT_CHECK(hint("toolArrow") == QStringLiteral("箭头（4）"));
+  HDRSHOT_CHECK(hint("toolArrow") == QStringLiteral("箭头（4）\n按住 Alt，在已有图形上画"));
+  HDRSHOT_CHECK(fixture.button("toolArrow")->accessibleName() == QStringLiteral("箭头"));
   HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("复制（Enter / 双击选区）"));
   fixture.widget.set_completion_bindings({CompletionAction::save_default, CompletionAction::save_as});
   HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("复制"));
@@ -298,7 +305,12 @@ void toolbar_hints_follow_language_and_bindings() {
   HDRSHOT_CHECK(QCoreApplication::installTranslator(&english));
   QApplication::processEvents();
   HDRSHOT_CHECK(hint("toolSelect") == QStringLiteral("Select (A)"));
-  HDRSHOT_CHECK(hint("toolArrow") == QStringLiteral("Arrow (4)"));
+  HDRSHOT_CHECK(hint("toolArrow") == QStringLiteral("Arrow (4)\nHold Alt to draw on top"));
+  HDRSHOT_CHECK(fixture.button("toolArrow")->accessibleName() == QStringLiteral("Arrow"));
+  for (const char* tool : {"toolRectangle", "toolEllipse", "toolLine"})
+    HDRSHOT_CHECK(hint(tool).endsWith(QStringLiteral("\nHold Alt to draw on top")));
+  for (const char* tool : {"toolSelect", "toolText", "toolBrush"})
+    HDRSHOT_CHECK(!hint(tool).contains(QLatin1Char('\n')));
   HDRSHOT_CHECK(hint("actionCopy") == QStringLiteral("Copy"));
   HDRSHOT_CHECK(hint("actionAnalyze") == QStringLiteral("Analyze"));
   HDRSHOT_CHECK(hint("actionPinScreenshot") == QStringLiteral("Pin screenshot"));
@@ -536,7 +548,7 @@ void brush_actions_and_interruptions() {
     fixture.button(action)->click();
     HDRSHOT_CHECK(calls == 1);
   }
-  for (int interruption = 0; interruption < 8; ++interruption) {
+  for (int interruption = 0; interruption < 9; ++interruption) {
     Fixture fixture;
     fixture.widget.set_annotation_preview_coalescing(true);
     fixture.button("toolBrush")->click();
@@ -552,7 +564,15 @@ void brush_actions_and_interruptions() {
       fixture.button("actionUndo")->click();
     else if (interruption == 5)
       fixture.button("actionRedo")->click();
-    else if (interruption >= 6) {
+    else if (interruption == 8) {
+      bool cancelled = false;
+      fixture.widget.set_action_requested([&](auto) { cancelled = true; });
+      shortcut(fixture.widget, Qt::Key_Escape);
+      QMouseEvent release(QEvent::MouseButtonRelease, {180, 140}, {180, 140},
+                          Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+      QApplication::sendEvent(&fixture.widget, &release);
+      HDRSHOT_CHECK(!cancelled && fixture.button("toolBrush")->isChecked());
+    } else if (interruption >= 6) {
       QKeyEvent event(QEvent::KeyPress, interruption == 6 ? Qt::Key_Z : Qt::Key_Y,
                       Qt::ControlModifier);
       QApplication::sendEvent(&fixture.widget, &event);
@@ -1599,6 +1619,33 @@ void leaving_candidate_clears_preview_without_touching_selection() {
   QApplication::sendEvent(&fixture.widget, &enter);
   HDRSHOT_CHECK(!fixture.widget.initial_highlight().rect.empty());
 }
+void escape_during_selection_tool_transform() {
+  Fixture fixture;
+  auto& widget = fixture.widget;
+  std::vector<UiCommand> actions;
+  widget.set_action_requested([&](auto action) { actions.push_back(action); });
+  fixture.button("toolRectangle")->click();
+  send_drag(widget, {100, 100}, {300, 200});
+  fixture.button("toolSelect")->click();
+  const auto before = widget.annotations();
+  auto* remove = fixture.button("deleteSelectedAnnotation");
+  const auto original = remove->pos();
+  send_button(widget, QEvent::MouseButtonPress, {300, 100});
+  QMouseEvent move(QEvent::MouseMove, {340, 130}, {340, 130},
+                   Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&widget, &move);
+  QApplication::processEvents();
+  HDRSHOT_CHECK(remove->pos() != original);
+  shortcut(widget, Qt::Key_Escape);
+  send_button(widget, QEvent::MouseButtonRelease, {340, 130});
+  HDRSHOT_CHECK(actions.empty() && widget.annotations() == before);
+  HDRSHOT_CHECK(remove->isVisible() && remove->pos() == original);
+  shortcut(widget, Qt::Key_Escape);
+  HDRSHOT_CHECK(actions.empty() && !widget.annotations().selected_object_id && !remove->isVisible());
+  shortcut(widget, Qt::Key_Escape);
+  HDRSHOT_CHECK(actions == std::vector{UiCommand::cancel_capture});
+}
+
 void history_keys_cancel_annotation_drags() {
   int unintended_commits = 0;
   for (bool undo : {true, false}) {
@@ -1694,6 +1741,108 @@ void annotation_moves_coalesce_and_release_keeps_final_coordinate() {
   HDRSHOT_CHECK(previews == interrupted);
   HDRSHOT_CHECK(editor.annotations().objects.size() == 1);
 }
+
+#include "annotation_gestures_031.inc"
+
+void fractional_click_on_new_delete_button() {
+  for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonDblClick}) {
+    Fixture fixture;
+    auto& w = fixture.widget;
+    shortcut(w, Qt::Key_5);
+    send_drag(w, {120, 8}, {300, 70});
+    auto* field = w.findChild<QLineEdit*>("annotationTextEditor");
+    HDRSHOT_CHECK(field);
+    field->setText("near edge");
+    confirm_text(*field);
+    shortcut(w, Qt::Key_1);
+    const auto first = QPointF(362, 23) / 1.25;
+    const auto second = QPointF(358, 21) / 1.25;
+    send_drag(w, first, first);
+    auto* remove = fixture.button("deleteSelectedAnnotation");
+    HDRSHOT_CHECK(remove->isVisible() && w.childAt(second.toPoint()) == remove);
+    // The Windows underlay addresses buttons by whole cells. The window
+    // position still contains the actual subpixel position of the pointer.
+    const auto cell = QPointF(std::floor(second.x()), std::floor(second.y()));
+    HDRSHOT_CHECK(QLineF(first, second).length() < 4 && QLineF(first, cell).length() >= 4);
+    for (auto edge : {type, QEvent::MouseButtonRelease}) {
+      QMouseEvent event(edge, remove->mapFrom(&w, cell), second, w.mapToGlobal(second),
+                        Qt::LeftButton, edge == type ? Qt::LeftButton : Qt::NoButton, {});
+      QApplication::sendEvent(remove, &event);
+    }
+    HDRSHOT_CHECK(w.annotations().objects.size() == 1 && w.editing_text());
+    HDRSHOT_CHECK(w.annotations().objects.front().text == "near edge");
+  }
+}
+
+#ifdef Q_OS_MACOS
+void second_click_on_native_delete_button() {
+  for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonDblClick})
+  for (const bool drift : {false, true}) {
+    Fixture fixture;
+    auto& w = fixture.widget;
+    shortcut(w, Qt::Key_5);
+    send_drag(w, {120, 8}, {300, 70});
+    auto* field = w.findChild<QLineEdit*>("annotationTextEditor");
+    HDRSHOT_CHECK(field);
+    field->setText("near edge");
+    confirm_text(*field);
+    shortcut(w, Qt::Key_1);
+    const QPointF first{drift ? 285. : 294., 30.};
+    const auto second = first + QPointF(drift ? 2. : 0., 0.);
+    send_drag(w, first, first);
+    auto* remove = fixture.button("deleteSelectedAnnotation");
+    HDRSHOT_CHECK(remove->isVisible() && w.childAt(second.toPoint()) == remove);
+    // Qt Cocoa delivers scenePosition relative to the native child NSView.
+    const auto local = remove->mapFrom(&w, second);
+    for (auto edge : {type, QEvent::MouseButtonRelease}) {
+      QMouseEvent event(edge, local, local, w.mapToGlobal(second),
+                        Qt::LeftButton, edge == type ? Qt::LeftButton : Qt::NoButton, {});
+      QApplication::sendEvent(remove, &event);
+    }
+    HDRSHOT_CHECK(w.annotations().objects.size() == 1 && w.editing_text());
+    HDRSHOT_CHECK(w.annotations().objects.front().text == "near edge");
+  }
+}
+#endif
+
+void second_click_on_revealed_text_handle() {
+  for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonDblClick})
+  for (bool resize : {false, true}) {
+    Fixture fixture;
+    auto& w = fixture.widget;
+    shortcut(w, Qt::Key_5);
+    send_drag(w, {120, 8}, {300, 70});
+    auto* field = w.findChild<QLineEdit*>("annotationTextEditor");
+    HDRSHOT_CHECK(field);
+    field->setText("top");
+    confirm_text(*field);
+    shortcut(w, Qt::Key_1);
+    const QPointF edge{210, 8.25};
+    send_drag(w, edge, edge);
+    HDRSHOT_CHECK(w.annotations().selected_object_id && !w.editing_text());
+    const auto original = w.annotations().objects.front();
+    send_move(w, edge);
+    HDRSHOT_CHECK(w.cursor().shape() == Qt::SizeVerCursor);
+    QMouseEvent press(type, edge, edge, w.mapToGlobal(edge), Qt::LeftButton, Qt::LeftButton, {});
+    QApplication::sendEvent(&w, &press);
+    const auto end = resize ? edge + QPointF(0, 12) : edge;
+    QMouseEvent release(QEvent::MouseButtonRelease, end, end, w.mapToGlobal(end),
+                        Qt::LeftButton, Qt::NoButton, {});
+    QApplication::sendEvent(&w, &release);
+    HDRSHOT_CHECK(w.annotations().objects.size() == 1);
+    if (resize) {
+      const auto& adjusted = w.annotations().objects.front();
+      HDRSHOT_CHECK(!w.editing_text() && adjusted.id == original.id);
+      HDRSHOT_CHECK(adjusted.bounds.y > original.bounds.y && adjusted.bounds.bottom() == original.bounds.bottom());
+      const auto adjusted_edge = QPointF(edge.x(), adjusted.bounds.y + 0.25);
+      send_drag(w, adjusted_edge, adjusted_edge);
+      HDRSHOT_CHECK(!w.editing_text());
+    } else {
+      HDRSHOT_CHECK(w.editing_text() && w.annotations().objects.front() == original);
+    }
+  }
+}
+#include "annotation_text_031.inc"
 
 }  // namespace
 
@@ -2044,6 +2193,13 @@ int main(int argc, char** argv) {
   }
   return hdrshot::test::run({
       {"tool shortcuts and history dispatch once", editor_keys_and_history_are_separate},
+      {"direct movement, overlap and text gestures", test_gestures_031},
+      {"fractional second click cannot delete newly selected text", fractional_click_on_new_delete_button},
+#ifdef Q_OS_MACOS
+      {"Cocoa native delete button preserves the second text click", second_click_on_native_delete_button},
+#endif
+      {"second press edits text but dragging its handle resizes", second_click_on_revealed_text_handle},
+      {"text composition, style and command boundaries", test_text_031},
       {"history active before selection and outside drag", selection_history_before_selection_only},
       {"editor shortcuts respect focus and IME", shortcuts_respect_focus_and_ime},
       {"toolbar hints follow actual bindings and language", toolbar_hints_follow_language_and_bindings},
@@ -2061,6 +2217,7 @@ int main(int argc, char** argv) {
       {"three DIP size groups retain independent values",three_dip_size_groups_and_palette_are_independent},
       {"active brush also steps committed history", active_brush_also_steps_committed_history},
       {"history keys cancel annotation drags", history_keys_cancel_annotation_drags},
+      {"Escape restores selection-tool handles before deselecting", escape_during_selection_tool_transform},
       {"brush precise transform undo", brush_transform_is_exact_and_undoable},
       {"brush actions and interruption cleanup",
        brush_actions_and_interruptions},

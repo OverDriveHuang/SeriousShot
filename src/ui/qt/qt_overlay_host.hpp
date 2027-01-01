@@ -91,6 +91,12 @@ class QtOverlayHost final : public QWidget {
         show_magnifier({magnifier_.center, magnifier_revision_, magnifier_readout_});
     });
     window_->set_input_interrupted([this] { input_interrupted(); });
+    window_->set_text_focus_guard([this] {
+      if (!capture_active_ || !isVisible() || system_dialog_active_) return false;
+      auto* owner = desktop_ ? desktop_->owner_editor() : nullptr;
+      if (!owner) owner = editor_;
+      return owner && owner->editing_text();
+    });
     qApp->installEventFilter(this);
   }
 
@@ -100,6 +106,7 @@ class QtOverlayHost final : public QWidget {
     if (async_clean_cache_) async_clean_cache_->close();
     magnifier_sampler_.close();
     window_->set_input_interrupted({});
+    window_->set_text_focus_guard({});
     if (qApp) qApp->removeEventFilter(this);
     // QWidget's base destructor hides children AFTER our members are gone.
     // An editor with a hover candidate can report Hide/clear-preview there.
@@ -225,6 +232,10 @@ class QtOverlayHost final : public QWidget {
     editor_->set_pin_available(static_cast<bool>(pin_requested_));
     editor_->setGeometry(rect());
     editor_->setObjectName(QStringLiteral("overlayEditor"));
+    editor_->set_text_input_requested([this] {
+      if (capture_active_ && !system_dialog_active_ && !exporting_ && !interaction_locked_)
+        window_->prepare_text_input(*this);
+    });
     editor_->set_window_candidates(payload.window_snapshot, target_display_id_);
     editor_->set_history_requested([this](bool back) {
       if (desktop_) desktop_->navigate(*this,back);
@@ -370,7 +381,25 @@ class QtOverlayHost final : public QWidget {
       return false;
     }
     auto* target = qobject_cast<QWidget*>(watched);
-    if (!target || (target != this && !isAncestorOf(target))) return false;
+    if (!target) return false;
+    if (target == editor_ && event->type() == QEvent::CursorChange)
+      window_->refresh_canvas_cursor(*target);
+    if (target != this && !isAncestorOf(target)) {
+      // The size list is a Qt::Popup window parented to the property combo.
+      auto* popup = target->window();
+      if (popup->windowType() != Qt::Popup || popup->objectName() != QStringLiteral("annotationSizePopup") ||
+          !isAncestorOf(popup->parentWidget())) return false;
+    }
+    auto* owner = desktop_ ? desktop_->owner_editor() : nullptr;
+    if (!owner) owner = editor_;
+    if (desktop_ && (target == editor_ || target == this) &&
+        (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease))
+      desktop_->refresh_hover_cursor(*static_cast<QKeyEvent*>(event));
+    if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) &&
+        owner && owner->filter_annotation_key(target, *static_cast<QKeyEvent*>(event))) {
+      event->accept();
+      return true;
+    }
     RecoveryPointerEvent kind;
     switch (event->type()) {
       case QEvent::UngrabMouse:
@@ -387,6 +416,10 @@ class QtOverlayHost final : public QWidget {
     const auto action = recovery_->pointer(kind);
     if (action == RecoveryPointerAction::forward) {
       if (!editor_) return false;
+      if (owner && owner->filter_annotation_pointer(target, *mouse)) {
+        event->accept();
+        return true;
+      }
       // Child controls may consume a press without passing it to the canvas.
       // A held Copy button must keep its original target until release.
       if (desktop_ && desktop_->filter_left_button(*this,target,*mouse)) {
@@ -418,9 +451,14 @@ class QtOverlayHost final : public QWidget {
           mouse->pointingDevice());
       QApplication::sendEvent(watched, &press);
     } else if (action == RecoveryPointerAction::restore_focus) {
-      window_->restore_input_focus(*this);
-      if (editor_ && !interaction_locked_)
-        editor_->restore_interaction_focus(editor_->mapFromGlobal(mouse->globalPosition()));
+      // A recovery click on the other display must restore the window that
+      // owns the draft, including platforms without a text preparation hook.
+      auto* host = owner && owner->editing_text()
+          ? dynamic_cast<QtOverlayHost*>(owner->parentWidget()) : this;
+      if (!host) host = this;
+      host->window_->restore_input_focus(*host);
+      if (host->editor_ && !host->interaction_locked_)
+        host->editor_->restore_interaction_focus(host->editor_->mapFromGlobal(mouse->globalPosition()));
     } else if (kind == RecoveryPointerEvent::release && !recovery_->pending() &&
                editor_ && !interaction_locked_) {
       editor_->refresh_window_candidate(editor_->mapFromGlobal(mouse->globalPosition()));
@@ -444,12 +482,19 @@ class QtOverlayHost final : public QWidget {
   }
 
   void keyPressEvent(QKeyEvent* event) override {
-    if (exporting_ || system_dialog_active_) {
+    if (exporting_ || system_dialog_active_ ||
+        QtInputPlatformAdapter::repeated_confirmation_or_escape(*event)) {
+      event->accept();
+      return;
+    }
+    auto* owner = desktop_ ? desktop_->owner_editor() : nullptr;
+    if (!owner) owner = editor_;
+    if (owner && (owner->editing_text() || owner->filter_annotation_key(this, *event))) {
       event->accept();
       return;
     }
     if (event->key() == Qt::Key_Escape) {
-      finish_capture();
+      if (!owner || !owner->dismiss_annotation_layer()) finish_capture();
       event->accept();
       return;
     }
@@ -462,7 +507,8 @@ class QtOverlayHost final : public QWidget {
     if (capture_active_ && editor_ && editor_->isEnabled() && focusWidget() == this &&
         !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
       const auto key = QtInputPlatformAdapter::overlay_key(*event, FocusContext::overlay);
-      if (InputMapper::editor_shortcut(key) || InputMapper::map(key)) {
+      if (InputMapper::editor_shortcut(key) ||
+          input_platform_.fixed_overlay_command(*event, FocusContext::overlay)) {
         if (!recovery_->pending() && !recovery_->swallowing())
           QApplication::sendEvent(editor_, event);
         event->accept();
@@ -503,9 +549,9 @@ class QtOverlayHost final : public QWidget {
         (pin ? pin_requested_ : analysis_requested_)(std::move(snapshot),
             [guard, pin, publication](Result<bool, Error> result) {
               if (publication) publication->opened(result);
-              if (!guard) return;
+              if (!guard || !guard->capture_active_) return;
               guard->exporting_ = false;
-              if (result && result.value()) { guard->finish_capture(); return; }
+              if (result && result.value()) { guard->finish_capture(!pin); return; }
               guard->editor_->setEnabled(true);
               guard->editor_->show_status(pin ?
                   //% "Could not prepare the pinned window. Selection and annotations were kept."
@@ -525,10 +571,10 @@ class QtOverlayHost final : public QWidget {
           guard->handle_export_completed(std::move(result));
         }
       }, this);
+      if (!guard || !guard->capture_active_) return;
       if (!dispatched) {
         exporting_ = false; editor_->setEnabled(true);
-      }
-      if (dispatched) {
+      } else {
         // The immutable snapshot and destination ports are owned by the
         // background job. Return the user to the desktop immediately; the shell
         // reports any later failure through the resident tray application.
@@ -745,11 +791,13 @@ class QtOverlayHost final : public QWidget {
       std::cout << "exportCompleted destination=clipboard bytes="
                 << clipboard->bytes_written << '\n';
     }
-    finish_capture();
+    // Accepted exports close immediately. Their publication can race deleteLater().
+    if (capture_active_) finish_capture();
   }
 
-  void finish_capture() {
+  void finish_capture(bool handoff_to_analyzer = false) {
     capture_active_ = false;
+    window_->finish_text_input(handoff_to_analyzer);
     hide_magnifier();
     if(async_clean_cache_) async_clean_cache_->close();
     magnifier_sampler_.close();

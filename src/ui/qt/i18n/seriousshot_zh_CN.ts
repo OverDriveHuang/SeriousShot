@@ -1124,6 +1124,18 @@
             <source>%1 (%2)</source>
             <translation>%1（%2）</translation>
         </message>
+        <message id="capture.editor.draw_on_top">
+            <source>Hold %1 to draw on top</source>
+            <translation>按住 %1，在已有图形上画</translation>
+        </message>
+        <message id="capture.editor.finish_composition">
+            <source>Choose a candidate or cancel composition first.</source>
+            <translation>请先选词或取消组词。</translation>
+        </message>
+        <message id="capture.editor.text_too_large">
+            <source>The text doesn't fit in the selection. Shorten it or use a smaller font.</source>
+            <translation>选区放不下全部文字，请缩短文字或调小字号。</translation>
+        </message>
         <message id="capture.editor.double_click">
             <source>double-click selection</source>
             <translation>双击选区</translation>

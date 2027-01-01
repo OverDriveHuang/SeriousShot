@@ -1,12 +1,12 @@
 # SeriousShot · 严肃截图
 
-最后更新：2026-12-31 17:42:47 CST
+最后更新：2027-01-01 16:31:47 CST
 
 简体中文 · [English](README.en.md)
 
 SeriousShot 是适用于 macOS 和 Windows 的截图、标注、录屏和局域网投屏工具。它能保留 HDR 高光，也会将 SDR 截图转换到 Display P3，并嵌入匹配的 ICC 配置。
 
-[下载 SeriousShot 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0) · Windows x64 ZIP 和 macOS arm64 DMG
+[下载 SeriousShot 0.3.1](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.1) · Windows x64 ZIP 和 macOS arm64 DMG
 
 - **[截图放大镜](#截图放大镜)**　框选时放大指针周围的像素，查看坐标、线性 P3 和 nit 读数。
 - **[截图与标注](#截图与标注)**　在选区内画线、写字或添加形状，再复制、保存或贴到桌面。
@@ -17,7 +17,7 @@ SeriousShot 是适用于 macOS 和 Windows 的截图、标注、录屏和局域�
 
 ## 局域网投屏
 
-在同一局域网的 Mac 和 Windows 电脑上安装 SeriousShot 0.3.0。两端都可以发起分享，也可以观看。
+在同一局域网的 Mac 和 Windows 电脑上安装 SeriousShot 0.3.1。两端都可以发起分享，也可以观看。
 
 在 **设置 → 投屏 → 分享设置** 选择分享偏好和帧率上限。默认选 **流畅优先**、**最高 30 fps**。也可以选 **画质优先** 或 **最高 60 fps**。两档都使用 4:2:0。录屏的画质、色度和帧率设置只影响录制文件。
 
@@ -53,11 +53,15 @@ HDR 呈现取决于查看器、系统和屏幕。查看 HDR PNG 需要支持 PQ�
 
 按截图快捷键（Windows 默认 `Ctrl+Shift+2`，macOS 默认 `Command+Shift+2`），拖动框选区域。要截整个窗口，将指针移到窗口上，等预选框贴合后单击。SeriousShot 自己的设置窗口也可以这样截取。
 
-在选区内添加矩形、椭圆、直线、箭头、文字或七色画笔笔迹。标注可移动、缩放、改色和调整粗细，支持撤销与重做。要旋转矩形或椭圆，选中它，在外框外侧拖动。
+在选区内添加矩形、椭圆、直线、箭头、文字或七色画笔笔迹。标注可移动、缩放、改色和调整粗细，支持撤销与重做。要旋转矩形或椭圆，按 `A` 选中它，在外框外侧拖动。
+
+用矩形、椭圆、直线或箭头工具时，直接拖动已有标注就能移动它。点一下选中，点空白取消选中，工具保持不变。要从已有图形上开始画新图形，先按住 Mac 的 `⌥ Option` 或 Windows 的 `Alt`，再拖动。
+
+选文字工具后，点空白处添加文字，或拖出一个文字框。拖动已有文字可移动它，点一下选中，再点一次编辑。编辑时可以拖动选字。输入中文时先选词，上屏后再按 `Enter` 确认文字。
 
 <img src="docs/images/annotation-toolbar-20261231-173835.png" alt="画笔工具已选中，上方为七色调色板与粗细选择，下方为标注、撤销、重做、分析、保存、复制和贴图工具" width="700">
 
-点击绿色图表按钮可打开分析器，点击图钉可将截图贴到桌面。工具栏也提供保存、另存为和复制。默认情况下，按 `Enter` 或双击选区会复制到剪贴板。
+点击绿色图表按钮可打开分析器，点击图钉可将截图贴到桌面。工具栏也提供保存、另存为和复制。默认情况下，结束文字编辑后，按 `Enter` 可复制截图。用图形工具时也可以双击选区内的空白处复制。
 
 ### 跨屏截图与快捷键
 
@@ -186,17 +190,17 @@ SeriousShot 根据高光亮度和覆盖面积生成 SDR 基础图。少数亮点
 
 ### Windows 解压运行
 
-下载 [0.3.0 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
+下载 [0.3.1 的 Windows x64 ZIP](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.1)。退出旧版，将整个 ZIP 解压到可写目录，再运行 `SeriousShot.exe`。主程序和更新助手均未签名。
 
 ### macOS 软件更新
 
-从 **0.2.8 或更早版本** 升级到 0.3.0 时，仍要手动替换一次。0.1.5 起可在设置里检查更新并下载安装包。更早的版本请从发布页下载。
+从 **0.2.8 或更早版本** 升级到 0.3.1 时，仍要手动替换一次。0.1.5 起可在设置里检查更新并下载安装包。更早的版本请从发布页下载。
 
 从 0.2.9 开始，SeriousShot 会在后台下载并校验完整安装包。点 **安装并重启**，Sparkle 会在原位置更新应用并重新打开。点 **稍后** 或关闭提示，本次不会安装，平常退出也不会触发安装。录屏或其他工作未结束时，请先完成当前操作。macOS 可能要求授权。如果安装失败，可以重新检查更新，或从发布页下载完整 DMG。
 
 ### macOS 安装与首次使用
 
-下载 [0.3.0 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
+下载 [0.3.1 的 macOS arm64 DMG](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.1)。需要运行 macOS 15.5 或更高版本的 Apple 芯片 Mac。
 
 1. 打开下载的 **DMG**，把 **SeriousShot.app** 图标拖到 **Applications（应用程序）** 文件夹。
 2. 从“应用程序”启动 SeriousShot，设置截图快捷键与默认输出格式。不要直接从 DMG 中运行。
@@ -275,4 +279,4 @@ SeriousShot 自有源码采用 [MIT 许可证](LICENSE)，Copyright (c) 2026 Ove
 
 第三方组件遵循各自的许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-投屏模块包含按 GPLv3 分发的 Moonlight 修改版代码。两端观看功能均使用 LGPL 2.1 或更高版本的 FFmpeg 动态库。[投屏组件对应源码与构建说明](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-cast-sources.tar.xz)。
+投屏模块包含按 GPLv3 分发的 Moonlight 修改版代码。两端观看功能均使用 LGPL 2.1 或更高版本的 FFmpeg 动态库。[投屏组件对应源码与构建说明](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.1/SeriousShot-0.3.1-cast-sources.tar.xz)。

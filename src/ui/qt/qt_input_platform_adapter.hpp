@@ -30,6 +30,16 @@ class QtInputPlatformAdapter {
       const QKeyEvent&) const { return std::nullopt; }
   [[nodiscard]] virtual QString fixed_shortcut_label(UiCommand command) const = 0;
   [[nodiscard]] virtual QString enter_label() const { return QStringLiteral("Enter"); }
+  [[nodiscard]] virtual QString draw_on_top_label() const { return QStringLiteral("Alt"); }
+  [[nodiscard]] virtual bool draw_on_top(Qt::KeyboardModifiers modifiers) const {
+    return modifiers.testFlag(Qt::AltModifier);
+  }
+  // Holding a key across a change of focus must not confirm or dismiss the next layer.
+  [[nodiscard]] static bool repeated_confirmation_or_escape(const QKeyEvent& event) {
+    return event.isAutoRepeat() &&
+           (event.key() == Qt::Key_Return || event.key() == Qt::Key_Enter ||
+            event.key() == Qt::Key_Escape);
+  }
   // Both adapters use Qt's primary modifier (Command on macOS). Preserve
   // Meta/GroupSwitch to keep e.g. physical Control+A out of unmodified A.
   [[nodiscard]] static KeyEvent overlay_key(const QKeyEvent& event, FocusContext focus) {

@@ -1,4 +1,4 @@
-"""Read-only recovery diagnostics for one isolated CPython 3.14 chart host.
+"""Read-only recovery diagnostics for one isolated CPython 3.12+ chart host.
 
 Times are relative to the first admission. A resumed seat is a budget decision,
 not proof of playback. Compare it with the independent viewer receipts.
@@ -178,21 +178,35 @@ def observe(worker):
             monitor.set_local_events(tool, code, monitor.events.PY_RETURN)
         yield report
     finally:
-        monitor.clear_tool_id(tool)
+        if hasattr(monitor, 'clear_tool_id'):
+            monitor.clear_tool_id(tool)
+        else:
+            # CPython 3.12 does not clear local events or callbacks on free.
+            for code in watched:
+                monitor.set_local_events(tool, code, 0)
+            monitor.register_callback(tool, monitor.events.PY_RETURN, None)
         monitor.free_tool_id(tool)
+
+
+def write_report(worker, stream):
+    with observe(worker) as report:
+        asyncio.run(worker.main())
+    json.dump(report, stream, allow_nan=False, separators=(',', ':'))
+    stream.write('\n')
 
 
 def main():
     if len(sys.argv) != 2 or not os.path.isabs(sys.argv[1]) or not sys.argv[1].endswith('.json'):
         raise ValueError
+    # Standalone file export requires a private POSIX descriptor. The chart's
+    # in-memory observer on Windows never needs this file entry point.
+    if os.name != 'posix' or not hasattr(os, 'fchmod'):
+        raise NotImplementedError('private POSIX output unavailable')
     worker = sys.modules['network_worker']
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w', encoding='ascii') as stream:
         os.fchmod(fd, 0o600)
-        with observe(worker) as report:
-            asyncio.run(worker.main())
-        json.dump(report, stream, allow_nan=False, separators=(',', ':'))
-        stream.write('\n')
+        write_report(worker, stream)
 
 
 if __name__ == '__main__':

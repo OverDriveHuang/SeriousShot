@@ -1,12 +1,12 @@
 # SeriousShot
 
-最后更新：2026-12-31 17:42:47 CST
+最后更新：2027-01-01 16:31:47 CST
 
 [简体中文](README.md) · English
 
 Use SeriousShot on macOS and Windows to capture, annotate, record, and share part of your screen over a local network. It preserves HDR highlights and converts SDR screenshots to Display P3 with an embedded ICC profile.
 
-[Download SeriousShot 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0) · Windows x64 ZIP and macOS arm64 DMG
+[Download SeriousShot 0.3.1](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.1) · Windows x64 ZIP and macOS arm64 DMG
 
 - **[Capture magnifier](#capture-magnifier)** — Zoom in as you select an area. Check pixel coordinates, linear P3 values, and readings in nits.
 - **[Capture and annotate](#capture-and-annotate)** — Draw, write, or add shapes before you copy, save, or pin a screenshot.
@@ -17,7 +17,7 @@ Use SeriousShot on macOS and Windows to capture, annotate, record, and share par
 
 ## LAN casting
 
-Install SeriousShot 0.3.0 on both computers and connect them to the same local network. Macs and Windows PCs can both host and watch a session.
+Install SeriousShot 0.3.1 on both computers and connect them to the same local network. Macs and Windows PCs can both host and watch a session.
 
 Open **Settings → Cast → Sharing** to choose a priority and a frame rate limit. The defaults are **Prioritize motion** and **Up to 30 fps**. You can also choose **Prioritize quality** or **Up to 60 fps**. Both priorities use 4:2:0. The quality, chroma and frame rate settings under Recording apply only to recordings.
 
@@ -53,11 +53,15 @@ HDR rendering depends on your display, system, and viewer. HDR PNG requires PQ s
 
 Press the capture shortcut (`Ctrl+Shift+2` on Windows or `Command+Shift+2` on macOS by default) and drag to select a region. To capture a window, hover over it until the outline snaps into place, then click. This also works on the SeriousShot Settings window.
 
-Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colors. Move or resize annotations, change their color or thickness, and undo or redo edits. To rotate a rectangle or ellipse, select it and drag just outside its bounding box.
+Add rectangles, ellipses, lines, arrows, text, or freehand strokes in seven colors. Move or resize annotations, change their color or thickness, and undo or redo edits. To rotate a rectangle or ellipse, press `A`, select the shape and drag just outside its bounding box.
+
+With Rectangle, Ellipse, Line or Arrow active, drag an existing annotation to move it. Click once to select it or click empty space to clear the selection. The drawing tool stays active. To start a new shape on top of an existing one, hold `⌥ Option` on Mac or `Alt` on Windows before dragging.
+
+With Text active, click empty space to add text or drag to size the text box. Drag existing text to move it, or click once to select it and again to edit. While editing, drag to select characters. If you use an input method, finish choosing the characters before pressing `Enter` to confirm the text.
 
 <img src="docs/images/annotation-toolbar-20261231-173835.png" alt="Brush selected with a seven-color palette and stroke width above the annotation, undo, redo, analysis, save, copy and pin controls" width="700">
 
-Click the green chart icon to **Analyze** or the pushpin to **Pin screenshot**. You can also save, choose Save As, or copy. By default, pressing `Enter` or double-clicking the selection copies it to the clipboard.
+Click the green chart icon to **Analyze** or the pushpin to **Pin screenshot**. You can also save, choose Save As, or copy. By default, press `Enter` outside the text editor to copy the screenshot. With a shape tool active, you can also double-click empty space inside the selection to copy.
 
 ### Multi-display capture and shortcuts
 
@@ -182,18 +186,18 @@ In **Pinned**, set whether new windows stay on top and their initial short edge.
 
 ### Windows
 
-Download the [Windows x64 ZIP for 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
+Download the [Windows x64 ZIP for 0.3.1](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.1). Quit the previous version, extract the entire ZIP to a writable folder, and run `SeriousShot.exe`. The app and updater are unsigned.
 
 ### macOS
 
-Download the [macOS arm64 DMG for 0.3.0](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.0). It requires an Apple silicon Mac running macOS 15.5 or later.
+Download the [macOS arm64 DMG for 0.3.1](https://github.com/OverDriveHuang/SeriousShot/releases/tag/v0.3.1). It requires an Apple silicon Mac running macOS 15.5 or later.
 
 1. Open the DMG and drag **SeriousShot.app** into **Applications**.
 2. Launch SeriousShot from Applications and set the capture shortcut and output format.
 3. Press the capture shortcut. When prompted, allow SeriousShot in **System Settings → Privacy & Security → Screen & System Audio Recording**. Some macOS versions call this **Screen Recording**. Follow any system prompt to quit and reopen the app.
 4. Press the shortcut again, select an area, and add any annotations. Copy or save the result, or open the Analyzer.
 
-**Updating from 0.2.8 or earlier?** Replace the app manually once to install 0.3.0. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
+**Updating from 0.2.8 or earlier?** Replace the app manually once to install 0.3.1. Versions 0.1.5 and later can download the installer from Settings. For older versions, download the DMG from the releases page. Quit the old app, drag the new one to Applications, and choose **Replace**. If you have several copies, check which one you launch.
 
 Starting with 0.2.9, SeriousShot downloads and verifies the full installer in the background. Choose **Install and Restart** to let Sparkle update the app in place and reopen it. Choose **Later** or close the prompt to keep this version, even when you quit. Finish any recording or other active work first. macOS may ask for permission. If installation fails, check for updates again or download the full DMG from the releases page.
 
@@ -263,4 +267,4 @@ SeriousShot’s own source code is available under the [MIT License](LICENSE). C
 
 Third-party components have their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-The cast module includes modified Moonlight code under GPLv3. Both viewers use FFmpeg shared libraries under LGPL 2.1 or later. [Cast component sources and build instructions](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-cast-sources.tar.xz).
+The cast module includes modified Moonlight code under GPLv3. Both viewers use FFmpeg shared libraries under LGPL 2.1 or later. [Cast component sources and build instructions](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.1/SeriousShot-0.3.1-cast-sources.tar.xz).

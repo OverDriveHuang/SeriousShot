@@ -196,6 +196,11 @@ QString WindowsQtInputPlatformAdapter::fixed_shortcut_label(UiCommand command) c
   }
 }
 std::optional<UiCommand> WindowsQtInputPlatformAdapter::fixed_overlay_command(const QKeyEvent& event,FocusContext focus,CompletionBindings bindings) const {
+  // AltGr+S can produce a printable character instead of the Save As chord.
+  if (event.key() == Qt::Key_S && event.modifiers().testFlags(Qt::ControlModifier | Qt::AltModifier) &&
+      !event.text().isEmpty() && event.text().front().isPrint() &&
+      event.text().compare(QStringLiteral("s"), Qt::CaseInsensitive) != 0)
+    return std::nullopt;
   return InputMapper::map(overlay_key(event, focus), bindings);
 }
 namespace {
@@ -253,16 +258,30 @@ bool WindowsGlobalHotkeyPort::nativeEventFilter(const QByteArray&,void* message,
   if (result) *result = 0;
   return true;
 }
-struct WindowsQtOverlayWindow::NativeInput {
+struct WindowsQtOverlayWindow::NativeInput final : QAbstractNativeEventFilter {
   QPointer<QWidget> host;
   QPointer<QWidget> grabbed;
   QPointer<QWidget> hovered;
   std::function<void()> interrupted;
+  std::function<bool()> text_focus_guard;
+  bool preserve_text_focus() const { return text_focus_guard && text_focus_guard(); }
+  bool nativeEventFilter(const QByteArray&, void* message, qintptr* result) override {
+    const auto& msg = *static_cast<MSG*>(message);
+    if (msg.message != WM_MOUSEACTIVATE || !result || !host || !msg.hwnd ||
+        msg.hwnd != reinterpret_cast<HWND>(host->internalWinId()) || !preserve_text_focus())
+      return false;
+    // Deliver the click, but let the editor resolve its composition first.
+    *result = MA_NOACTIVATE;
+    return true;
+  }
   bool releasing_capture{};
   bool tracking_leave{};
   HCURSOR custom_cursor{};
   qint64 custom_key{};
-  ~NativeInput() {if(custom_cursor) DestroyCursor(custom_cursor);}
+  ~NativeInput() override {
+    if (auto* app = QCoreApplication::instance()) app->removeNativeEventFilter(this);
+    if(custom_cursor) DestroyCursor(custom_cursor);
+  }
   struct MouseHit {
     QWidget *target;
     QPointF local;
@@ -413,10 +432,14 @@ struct WindowsQtOverlayWindow::NativeInput {
       if(down) {
         // Complete the sibling HWND activation before the synthetic press;
         // otherwise delayed Qt focus-out events can cancel the new gesture.
-        const auto host_hwnd = reinterpret_cast<HWND>(host->winId());
-        if (GetActiveWindow() != host_hwnd) SetActiveWindow(host_hwnd);
-        host->activateWindow();
-        target->setFocus(Qt::MouseFocusReason);
+        // A draft on either monitor owns keyboard focus until the shared
+        // editor accepts the click. Even a brief focus loss can commit an IME.
+        if (!self->preserve_text_focus()) {
+          const auto host_hwnd = reinterpret_cast<HWND>(host->winId());
+          if (GetActiveWindow() != host_hwnd) SetActiveWindow(host_hwnd);
+          host->activateWindow();
+          target->setFocus(Qt::MouseFocusReason);
+        }
         self->grabbed=target;
         SetCapture(hwnd);
       }
@@ -449,6 +472,7 @@ void WindowsQtOverlayWindow::prepare(QWidget& host) {
   host.setAttribute(Qt::WA_OpaquePaintEvent,false);
   host_handle_=reinterpret_cast<void*>(host.winId());
   input_->host=&host;
+  QCoreApplication::instance()->installNativeEventFilter(input_.get());
   WNDCLASSW klass{};klass.hInstance=GetModuleHandleW(nullptr);klass.lpfnWndProc=NativeInput::procedure;
   klass.lpszClassName=L"SeriousShotHdrUnderlay";klass.style=CS_DBLCLKS;klass.hCursor=LoadCursorW(nullptr,IDC_ARROW);
   RegisterClassW(&klass);
@@ -553,6 +577,19 @@ void WindowsQtOverlayWindow::set_system_dialog_active(QWidget& host,bool active,
 void WindowsQtOverlayWindow::set_input_interrupted(std::function<void()> callback) {
   input_interrupted_=std::move(callback);
   if(input_) input_->interrupted=input_interrupted_;
+}
+void WindowsQtOverlayWindow::set_text_focus_guard(std::function<bool()> guard) {
+  input_->text_focus_guard=std::move(guard);
+}
+void WindowsQtOverlayWindow::refresh_canvas_cursor(QWidget& editor) {
+  // A stationary pointer over the HDR underlay gets no new WM_SETCURSOR
+  // when a modifier changes the cursor of its transparent Qt canvas.
+  const auto hwnd = static_cast<HWND>(surface_);
+  POINT point{};
+  if (hwnd && input_->hovered == &editor && GetCursorPos(&point) &&
+      WindowFromPoint(point) == hwnd && ScreenToClient(hwnd, &point) &&
+      input_->mouse_hit(hwnd, point).target == &editor)
+    input_->update_cursor(&editor);
 }
 void WindowsQtOverlayWindow::restore_input_focus(QWidget& host) {
   if(!host.isVisible() || system_dialog_active_) return;

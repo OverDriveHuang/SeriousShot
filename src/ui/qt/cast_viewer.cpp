@@ -6,6 +6,7 @@
 #include "ui/qt/toolbar_symbol_button.hpp"
 
 #include <QCloseEvent>
+#include <QCursor>
 #include <QEnterEvent>
 #include <QFrame>
 #include <QGuiApplication>
@@ -22,6 +23,7 @@
 namespace hdrshot {
 namespace {
 constexpr int toolbar_height = toolbar_style::button_size + 2 * toolbar_style::vertical_margin;
+constexpr int reveal_height = toolbar_height / 4;  // 13 logical pixels on either platform.
 constexpr int minimum_height = 100;
 constexpr int inset = toolbar_style::horizontal_margin + 1;  // Include the QFrame border.
 constexpr int gap = toolbar_style::spacing;
@@ -197,6 +199,7 @@ CastViewer::CastViewer(QSize pixels, bool has_audio, bool can_map)
   });
   connect(collapse_, &QToolButton::clicked, this, &CastViewer::toggle_collapsed);
   connect(full_, &QToolButton::toggled, this, [this, fullscreen](bool on) {
+    reveal_timer_.stop();
     hide_timer_.stop();
     drag_ = Drag::none;
     pointer_down_ = outside_ = overlay_hovered_ = false;
@@ -206,6 +209,7 @@ CastViewer::CastViewer(QSize pixels, bool has_audio, bool can_map)
       normal_ = geometry();
       setGeometry(screen()->geometry());
     } else if (normal_.isValid()) setGeometry(normal_);
+    watch_work_area();
     layout_view();  // The normal window may already cover the entire screen.
     describe(full_, on ? /*% "Exit full screen" */ qtTrId("cast.viewer.exit_full") : fullscreen);
   });
@@ -214,7 +218,32 @@ CastViewer::CastViewer(QSize pixels, bool has_audio, bool can_map)
   connect(close_, &QToolButton::clicked, this, &QWidget::close);
   // A screen transition can notify the parent and its native children in either order.
   screen_timer_.setSingleShot(true);
-  connect(&screen_timer_, &QTimer::timeout, this, [this] { update_picture(true); });
+  connect(&screen_timer_, &QTimer::timeout, this, [this] {
+    if (full_->isChecked()) {
+      watch_work_area();
+      layout_toolbar();
+    }
+    update_picture(true);
+  });
+  reveal_timer_.setSingleShot(true);
+  reveal_timer_.setTimerType(Qt::PreciseTimer);
+  reveal_timer_.setInterval(150);
+  connect(&reveal_timer_, &QTimer::timeout, this, [this] {
+    if (closed_ || !isVisible() || !full_->isChecked() || !toolbar_->isHidden() ||
+        pointer_down_ || drag_ != Drag::none || QGuiApplication::mouseButtons()) return;
+    if (outside_) {
+      // The system menu can take the pointer straight from the video to
+      // the screen edge without delivering any moves in the reveal band.
+      const auto cursor = QCursor::pos();
+      if (!screen() || toolbar_top() == 0 || !screen()->geometry().contains(cursor) ||
+          cursor.y() != screen()->geometry().top()) return;
+    }
+    layout_toolbar();
+    overlay_hovered_ = !outside_;
+    toolbar_->show();
+    toolbar_->raise();
+    update_overlay_timer();
+  });
   hide_timer_.setSingleShot(true);
   hide_timer_.setTimerType(Qt::PreciseTimer);
   hide_timer_.setInterval(650);
@@ -297,23 +326,39 @@ void CastViewer::refresh_theme() {
       .arg(dark ? "#262626" : "#F5F5F5", dark ? "white" : "#303030", dark ? "#555555" : "#CCCCCC"));
 }
 
+int CastViewer::toolbar_top() const {
+  if (!full_->isChecked() || !screen()) return 0;
+  return std::clamp(screen()->availableGeometry().top() - mapToGlobal(QPoint()).y(),
+                    0, std::max(0, height() - toolbar_height));
+}
+
+void CastViewer::watch_work_area() {
+  disconnect(work_area_changed_);
+  if (!full_->isChecked() || !screen()) return;
+  work_area_changed_ = connect(screen(), &QScreen::availableGeometryChanged, this, [this] {
+    reveal_timer_.stop();
+    layout_toolbar();
+    if (!toolbar_->isHidden()) track_overlay(mapFromGlobal(QCursor::pos()), false);
+  });
+}
+
 bool CastViewer::over_toolbar(QPointF position) const {
   return !toolbar_->isHidden() && position.x() >= 0. && position.x() < width() &&
-         position.y() >= 0. && position.y() < toolbar_height;
+         position.y() >= toolbar_->y() && position.y() < toolbar_->y() + toolbar_height;
 }
 
 void CastViewer::track_overlay(QPointF position, bool may_reveal) {
   if (!full_->isChecked()) return;
   // Remember motion even during a press. The grab may end without a release.
   overlay_hovered_ = over_toolbar(position);
-  if (toolbar_->isHidden() && may_reveal && !pointer_down_ && drag_ == Drag::none &&
-      position.x() >= 0. && position.x() < width() && position.y() >= 0. && position.y() < 1.) {
-    overlay_hovered_ = true;
-    // A delayed native resize can restore the hidden bar's normal-window
-    // width after entering full screen. Re-anchor it before exposing it.
-    layout_toolbar();
-    toolbar_->show();
-    toolbar_->raise();
+  if (toolbar_->isHidden()) {
+    const auto y = position.y() - toolbar_top();
+    if (pointer_down_ || drag_ != Drag::none || position.x() < 0. || position.x() >= width() ||
+        y < 0. || y >= reveal_height) {
+      reveal_timer_.stop();
+    } else if (may_reveal && !reveal_timer_.isActive()) {
+      reveal_timer_.start();
+    }
   }
   update_overlay_timer();
 }
@@ -336,6 +381,7 @@ void CastViewer::closeEvent(QCloseEvent* event) {
   QWidget::closeEvent(event);
   if (closed_) return;
   closed_ = true;
+  reveal_timer_.stop();
   outside_ = overlay_hovered_ = false;
   hide_timer_.stop();
   if (leave) leave();
@@ -391,7 +437,7 @@ void CastViewer::zoom_to(const CastViewLayout& base, QPointF anchor, double scal
 
 void CastViewer::layout_toolbar() {
   constexpr int top = toolbar_style::vertical_margin + 1;
-  toolbar_->setGeometry(0, 0, width(), toolbar_height);
+  toolbar_->setGeometry(0, toolbar_top(), width(), toolbar_height);
   fit_->move(inset, top);
   actual_->move(inset + button_span, top);
   after_zoom_->move(inset + 2 * button_span, top + (side - after_zoom_->height()) / 2);
@@ -536,7 +582,12 @@ bool CastViewer::eventFilter(QObject* watched, QEvent* event) {
       break;
     case QEvent::Leave:
       if (!full_->isChecked()) break;
-      if (watched == this && isVisible()) outside_ = true;
+      if (watched == this && isVisible()) {
+        outside_ = true;
+        reveal_timer_.stop();
+        if (toolbar_->isHidden() && toolbar_top() > 0 && !pointer_down_ && drag_ == Drag::none)
+          reveal_timer_.start();
+      }
       if (watched == this || watched == toolbar_) {
         overlay_hovered_ = false;
         update_overlay_timer();
@@ -546,6 +597,7 @@ bool CastViewer::eventFilter(QObject* watched, QEvent* event) {
     case QEvent::UngrabMouse:
     case QEvent::WindowDeactivate:
       if (watched == this || (event->type() == QEvent::UngrabMouse && pointer_down_)) {
+        reveal_timer_.stop();
         drag_ = Drag::none;
         pointer_down_ = false;
         // Losing focus or the grab can occur between a genuine Leave and Enter.

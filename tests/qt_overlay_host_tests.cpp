@@ -13,6 +13,7 @@
 #include <QListView>
 #include <QTemporaryDir>
 #include <QLineEdit>
+#include <QInputMethodEvent>
 #include <QToolButton>
 #include <QElapsedTimer>
 #include <QThread>
@@ -29,18 +30,31 @@ namespace {
 class Window final : public QtOverlayWindowPort {
  public:
   int prepares{}, fronts{}, dialogs{}, resizes{}, recoveries{}, card_moves{}, card_shows{}, card_hides{};
+  QPointer<QWidget> host;
+  int text_requests{}, text_editor_requests{};
+  bool visible_at_finish{};
+  std::vector<bool> analyzer_handoffs;
   QRect card_rect;
   void move_magnifier(QWidget&,const QRect& r) override {++card_moves;card_rect=r;}
   void show_magnifier() override {++card_shows;}
   void hide_magnifier() override {++card_hides;}
   std::function<void()> interrupted;
   void prepare(QWidget&) override { ++prepares; }
-  void configure(QWidget&, bool) override { ++fronts; }
+  void configure(QWidget& widget, bool) override { host = &widget; ++fronts; }
   void resize(QWidget&) override { ++resizes; }
   void set_system_dialog_active(QWidget&, bool, bool) override { ++dialogs; }
   void* native_surface() const override { return nullptr; }
   void set_input_interrupted(std::function<void()> callback) override { interrupted = std::move(callback); }
   void restore_input_focus(QWidget&) override { ++recoveries; }
+  void prepare_text_input(QWidget& widget) override {
+    if (host != &widget || !widget.isVisible()) return;
+    ++text_requests;
+    if (widget.findChild<QLineEdit*>("annotationTextEditor")) ++text_editor_requests;
+  }
+  void finish_text_input(bool handoff_to_analyzer) override {
+    visible_at_finish = host && host->isVisible();
+    analyzer_handoffs.push_back(handoff_to_analyzer);
+  }
 };
 class Presenter final : public PreviewPresenterPort {
  public:
@@ -836,6 +850,7 @@ void shared_host_snapshot_dialog_cancel_and_acceptance() {
   int finishes = 0, exports = 0;
   host.set_finished([&] { ++finishes; });
   bool accept = false;
+  QtOverlayHost::ExportCompleted publish;
   host.set_export_requested([&](UiCommand command, ExportSnapshot snapshot, auto done, QWidget *source) {
     HDRSHOT_CHECK(source == &host);
     ++exports;
@@ -849,7 +864,7 @@ void shared_host_snapshot_dialog_cancel_and_acceptance() {
       ExportReceipt receipt;
       receipt.destination = UserCancelled{};
       done(Result<ExportReceipt, Error>::success(receipt));
-    }
+    } else publish = std::move(done);
     return accept;
   }, SettingsSnapshot{});
   host.activate_capture(CaptureReadyPayload{frozen,
@@ -861,9 +876,15 @@ void shared_host_snapshot_dialog_cancel_and_acceptance() {
   button->click();
   HDRSHOT_CHECK(exports == 1 && finishes == 0 && host.isVisible());
   HDRSHOT_CHECK(window->dialogs == 2 && window->fronts == 1);
+  HDRSHOT_CHECK(window->text_requests == 0 && window->analyzer_handoffs.empty());
   accept = true;
   button->click();
   HDRSHOT_CHECK(exports == 2 && finishes == 1 && !host.isVisible());
+  HDRSHOT_CHECK(window->visible_at_finish && window->analyzer_handoffs == std::vector<bool>{false});
+  ExportReceipt receipt;
+  receipt.destination = FileReceipt{};
+  publish(Result<ExportReceipt, Error>::success(receipt));
+  HDRSHOT_CHECK(finishes == 1 && window->analyzer_handoffs.size() == 1);
 }
 
 void permission_error_uses_injected_guidance() {
@@ -1473,6 +1494,8 @@ void desktop_passive_annotation_handles() {
   }
 }
 
+#include "desktop_annotation_gestures_031.inc"
+
 void desktop_passive_rotation_and_occlusion() {
   DesktopFixture f;
   f.drag(0,{185,10},{840,262});
@@ -2033,12 +2056,14 @@ void recovery_preserves_pending_text_and_cancels_uncommitted_drawing() {
     auto* text = f.host->findChild<QLineEdit*>();
     HDRSHOT_CHECK(text != nullptr);
     text->setText(QStringLiteral("unfinished"));
+    const auto prepared = f.native->text_editor_requests;
     QFocusEvent focus_out(QEvent::FocusOut, Qt::OtherFocusReason);
     QApplication::sendEvent(text, &focus_out);
     HDRSHOT_CHECK(f.native->recoveries == 0);
     f.native->interrupted();
     f.click(f.editor, {400, 100});
     HDRSHOT_CHECK(f.native->recoveries == 1 && f.exports == 0);
+    HDRSHOT_CHECK(f.native->text_editor_requests > prepared);
     HDRSHOT_CHECK(f.host->findChild<QLineEdit*>() == text);
     HDRSHOT_CHECK(text->text() == QStringLiteral("unfinished"));
     HDRSHOT_CHECK(f.editor->annotations().objects.empty());
@@ -2057,6 +2082,7 @@ void recovery_preserves_pending_text_and_cancels_uncommitted_drawing() {
     f.pointer(f.editor, QEvent::MouseMove, {200, 130});
     f.pointer(f.editor, QEvent::MouseButtonRelease, {200, 130});
     HDRSHOT_CHECK(f.editor->annotations().objects.size() == 1);
+    HDRSHOT_CHECK(f.native->text_requests == 0);
   }
 }
 class DeferredPresenter final : public PreviewPresenterPort {
@@ -2098,6 +2124,171 @@ void desktop_text_input_stays_visible_at_seam() {
   HDRSHOT_CHECK(items.size()==1 && items.front().text=="r" && !f.exported);
   // The original click was one native pixel before the seam (450,0).
   HDRSHOT_CHECK(items.front().bounds.x==449 && items.front().bounds.y==84);
+}
+
+void desktop_text_escape_031() {
+  for (bool via_host : {false, true}) for (bool with_text : {false, true}) {
+    DesktopFixture f(true, false, DesktopFixture::History::single, nullptr,
+                     std::make_shared<CountingText>(), {500, 400});
+    auto* owner = f.editors[0];
+    QWidget* target = via_host ? static_cast<QWidget*>(&f.left) : owner;
+    // Releasing on the left makes it the owner even before a text click.
+    f.drag(1, {300, 24}, {-360, 264});
+    const auto plan = f.left.current_desktop_plan();
+    HDRSHOT_CHECK(plan && plan->pieces.size() == 2);
+    f.key(0, Qt::Key_5);
+    HDRSHOT_CHECK(owner->findChild<QToolButton*>("toolText")->isChecked());
+    if (with_text) {
+      f.drag(0, {260, 90}, {260, 90});
+      auto* edit = f.left.findChild<QLineEdit*>("annotationTextEditor");
+      HDRSHOT_CHECK(edit && edit->isVisible());
+      edit->setText(QStringLiteral("saved"));
+      QKeyEvent accept(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+      QApplication::sendEvent(edit, &accept);
+      QKeyEvent release(QEvent::KeyRelease, Qt::Key_Return, Qt::NoModifier);
+      QApplication::sendEvent(owner, &release);
+      const auto saved = owner->annotations();
+      HDRSHOT_CHECK(saved.selected_object_id && saved.objects.size() == 1);
+      send_escape_to(target);
+      send_escape_to(f.editors[1], true);
+      send_escape_to(&f.right, true);
+      send_escape_to(target, false, QEvent::KeyRelease);
+      HDRSHOT_CHECK(owner->annotations().objects == saved.objects && owner->annotations().undo_available);
+      HDRSHOT_CHECK(f.left.current_desktop_plan() && *f.left.current_desktop_plan() == *plan);
+    }
+    HDRSHOT_CHECK(f.left.isVisible() && f.right.isVisible() && !f.exported);
+    HDRSHOT_CHECK(owner->findChild<QToolButton*>("toolText")->isChecked());
+    HDRSHOT_CHECK(!owner->editing_text() && !owner->annotations().selected_object_id);
+    send_escape_to(target);
+    HDRSHOT_CHECK(!f.left.isVisible() && !f.exported);
+  }
+}
+
+void held_key_cannot_confirm_or_cancel_another_layer() {
+  for (int code : {Qt::Key_Escape, Qt::Key_Return, Qt::Key_Enter}) {
+    auto text = std::make_shared<CountingText>();
+    DesktopFixture f(true, false, DesktopFixture::History::single, nullptr, text);
+    f.drag(0, {200, 10}, {890, 220});
+    f.key(0, Qt::Key_5);
+    f.drag(0, {260, 90}, {260, 90});
+    auto* edit = f.left.findChild<QLineEdit*>("annotationTextEditor");
+    HDRSHOT_CHECK(edit && edit->isVisible());
+    edit->setText(QStringLiteral("test"));
+    auto send = [code](QWidget* target, bool repeat, QEvent::Type type = QEvent::KeyPress) {
+      QKeyEvent event(type, code, Qt::NoModifier, QString{}, repeat);
+      QApplication::sendEvent(target, &event);
+    };
+    send(edit, false);
+    HDRSHOT_CHECK(!f.editors[0]->editing_text());
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.size() == (code == Qt::Key_Escape ? 0u : 1u));
+    send(f.editors[0], true);
+    send(&f.right, true);
+    HDRSHOT_CHECK(!f.exported && f.left.isVisible() && f.right.isVisible());
+    send(f.editors[0], false, QEvent::KeyRelease);
+    send(f.editors[0], false);
+    if (code == Qt::Key_Escape) {
+      HDRSHOT_CHECK(!f.left.isVisible() && !f.exported);
+    } else {
+      HDRSHOT_CHECK(f.exported.has_value());
+    }
+  }
+}
+
+void across_seam_text_decorations_follow_editing() {
+  struct PaintCounter final : QObject {
+    int count{};
+    bool eventFilter(QObject*, QEvent* event) override {
+      if (event->type() == QEvent::Paint) ++count;
+      return false;
+    }
+  } counter;
+  auto text = std::make_shared<CountingText>();
+  DesktopFixture f(false, false, DesktopFixture::History::single, nullptr, text, {500, 400});
+  f.left.activateWindow();
+  f.left.setFocus();
+  QApplication::processEvents();
+  f.drag(0, {200, 10}, {890, 220});
+  f.key(0, Qt::Key_5);
+  f.drag(0, {456, 90}, {456, 90});
+  auto* line = f.left.findChild<QLineEdit*>("annotationTextEditor");
+  HDRSHOT_CHECK(line && line->isVisible());
+  line->setText(QStringLiteral("test"));
+  QKeyEvent accept(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+  QApplication::sendEvent(line, &accept);
+  auto* owner = f.editors[0];
+  const auto box = owner->annotations().objects.front().bounds;
+  HDRSHOT_CHECK(box.x < 600 && box.right() > 600);
+  f.key(0, Qt::Key_1);
+  const QPointF point(473., 90. + box.height / 4.);
+  f.drag(0, point, point);
+  HDRSHOT_CHECK(owner->annotations().selected_object_id && !owner->editing_text());
+  HDRSHOT_CHECK(f.editors[1]->isVisible());
+  f.editors[1]->installEventFilter(&counter);
+  const auto flush_paint = [] {
+    QEventLoop loop;
+    QTimer::singleShot(40, &loop, &QEventLoop::quit);
+    loop.exec();
+  };
+  flush_paint();
+  if (f.recovery->pending()) {
+    f.drag(0, point, point);
+    HDRSHOT_CHECK(!owner->editing_text() && owner->annotations().selected_object_id);
+    flush_paint();
+  }
+  const int calls = text->calls;
+  counter.count = 0;
+  HDRSHOT_CHECK(owner->annotations().selected_object_id.has_value());
+  HDRSHOT_CHECK(!owner->childAt(point.toPoint()));
+  HDRSHOT_CHECK(!f.recovery->pending() && !f.recovery->swallowing());
+  f.drag(0, point, point);
+  HDRSHOT_CHECK(owner->editing_text());
+  flush_paint();
+  HDRSHOT_CHECK(owner->editing_text());
+  HDRSHOT_CHECK(counter.count > 0);
+  counter.count = 0;
+  auto* active = f.left.findChild<QLineEdit*>("annotationTextEditor");
+  HDRSHOT_CHECK(active && active->isVisible());
+  QKeyEvent cancel(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+  QApplication::sendEvent(active, &cancel);
+  flush_paint();
+  HDRSHOT_CHECK(!owner->editing_text());
+  HDRSHOT_CHECK(counter.count > 0);
+  HDRSHOT_CHECK(text->calls == calls);
+  HDRSHOT_CHECK(owner->annotations().selected_object_id.has_value());
+}
+
+void desktop_composing_text_owns_cross_screen_click() {
+  for (bool commit_before_release : {false, true}) {
+    auto text = std::make_shared<CountingText>();
+    DesktopFixture f(true, false, DesktopFixture::History::single, nullptr, text);
+    f.drag(0, {200, 10}, {890, 220});
+    f.key(0, Qt::Key_5);
+    f.drag(0, {260, 90}, {260, 90});
+    auto* edit = f.left.findChild<QLineEdit*>("annotationTextEditor");
+    HDRSHOT_CHECK(edit && edit->isVisible());
+    QInputMethodEvent preedit(QStringLiteral("zhong"), {});
+    QApplication::sendEvent(edit, &preedit);
+    const auto commit = [&] {
+      QInputMethodEvent event;
+      event.setCommitString(QStringLiteral("中"));
+      QApplication::sendEvent(edit, &event);
+    };
+    f.pointer(1, QEvent::MouseButtonPress, {50, 90});
+    if (commit_before_release) commit();
+    f.pointer(1, QEvent::MouseMove, {120, 110});
+    f.pointer(1, QEvent::MouseButtonRelease, {120, 110});
+    if (!commit_before_release) commit();
+    HDRSHOT_CHECK(f.editors[0]->editing_text() && !f.editors[1]->editing_text());
+    HDRSHOT_CHECK(edit->text() == QStringLiteral("中"));
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.empty() && !f.exported);
+    f.drag(1, {50, 90}, {120, 110});
+    f.pointer(1, QEvent::MouseButtonDblClick, {50, 90});
+    f.pointer(1, QEvent::MouseButtonRelease, {50, 90});
+    HDRSHOT_CHECK(!f.editors[0]->editing_text() && !f.editors[1]->editing_text());
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.size() == 1);
+    HDRSHOT_CHECK(f.editors[0]->annotations().objects.front().text == "中");
+    HDRSHOT_CHECK(f.editors[1]->annotations().objects.empty() && !f.exported);
+  }
 }
 
 struct CleanTasks final : ExportTaskExecutorPort {
@@ -2386,7 +2577,7 @@ void desktop_async_preview_retries_only_the_failed_piece() {
         f.left.findChild<QToolButton*>("actionUndo")->click();
         HDRSHOT_CHECK(f.left.current_desktop_plan()==plan && f.editors[0]->annotations().objects.empty());
       } else if (outcome==Outcome::closed) {
-        f.key(0,Qt::Key_Escape);
+        f.left.findChild<QToolButton*>("actionCancel")->click();
         HDRSHOT_CHECK(!f.left.isVisible());
       }
       const int before=bad.frames;
@@ -2407,6 +2598,26 @@ void desktop_async_preview_retries_only_the_failed_piece() {
         HDRSHOT_CHECK(!temporary_ink());
       }
     }
+  }
+}
+
+void escape_during_desktop_resize_keeps_capture_cancel() {
+  for (bool via_host : {false, true}) {
+    int finished = 0;
+    DesktopFixture f(true, true);
+    f.left.set_finished([&] { ++finished; });
+    f.right.set_finished([&] { ++finished; });
+    f.drag(0, {300, 40}, {700, 240});
+    f.key(1, Qt::Key_1);
+    f.drag(1, {100, 110}, {170, 180});
+    f.key(1, Qt::Key_A);
+    f.pointer(0, QEvent::MouseButtonPress, {300, 100});
+    f.pointer(0, QEvent::MouseMove, {560, 100});
+    HDRSHOT_CHECK(f.right.current_desktop_plan()->pieces.size() == 1);
+    HDRSHOT_CHECK(f.editors[1]->annotations().selected_object_id.has_value());
+    if (via_host) send_escape_to(&f.left);
+    else send_escape_to(f.editors[0]);
+    HDRSHOT_CHECK(finished == 1 && !f.exported);
   }
 }
 
@@ -2914,7 +3125,7 @@ void background_publication_ignores_old_document_and_closed_host() {
   HDRSHOT_CHECK(presenter->last->model.annotation_document.revision==revision);
   HDRSHOT_CHECK(presenter->last->model.clean_content && presenter->last->model.clean_content->owned.empty());
   draw();build_only();const auto before=presenter->frames;
-  QKeyEvent cancel(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);QApplication::sendEvent(&host,&cancel);
+  host.findChild<QToolButton*>("actionCancel")->click();
   tasks.drain();HDRSHOT_CHECK(!host.isVisible() && presenter->frames==before);
 }
 void card_geometry_content_and_late_callbacks_are_separate() {
@@ -3015,7 +3226,9 @@ void panel_reuses_controls_and_invalidates_layout_and_theme() {
 }
 void pending_text_exports_final_clean_revision_without_present_completion(bool analyze = false, bool background = false, bool pin = false) {
   test::TestInputPlatformAdapter input;
-  QtOverlayHost host(std::make_unique<Window>(),{7},{1,{0,0,500,300}},input);
+  auto native = std::make_unique<Window>();
+  auto* window = native.get();
+  QtOverlayHost host(std::move(native),{7},{1,{0,0,500,300}},input);
   host.resize(500,300);
   auto source=std::make_shared<FrozenDesktop>();source->frame_id={3};source->display_generation=9;
   CanonicalFrameSegment segment;segment.display_id={7};segment.size_px={500,300};
@@ -3046,12 +3259,15 @@ void pending_text_exports_final_clean_revision_without_present_completion(bool a
   QApplication::processEvents();
   auto* editor=dynamic_cast<OverlayEditorWidget*>(host.findChild<QWidget*>("overlayEditor"));
   HDRSHOT_CHECK(editor!=nullptr);
+  HDRSHOT_CHECK(window->text_requests == 0);
   host.findChild<QToolButton*>("toolText")->click();
+  HDRSHOT_CHECK(window->text_requests > 0 && window->text_editor_requests == 0);
   QMouseEvent press(QEvent::MouseButtonPress,QPointF(80,80),QPointF(80,80),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
   QApplication::sendEvent(editor,&press);
   QMouseEvent release(QEvent::MouseButtonRelease,QPointF(150,110),QPointF(150,110),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
   QApplication::sendEvent(editor,&release);
   auto* field=host.findChild<QLineEdit*>("annotationTextEditor");HDRSHOT_CHECK(field!=nullptr);
+  HDRSHOT_CHECK(window->text_editor_requests > 0);
   field->setText("final text");
   HDRSHOT_CHECK(text->calls==0);
   host.findChild<QToolButton*>(pin ? "actionPinScreenshot" : analyze ? "actionAnalyze" : "actionCopy")->click();
@@ -3064,6 +3280,7 @@ void pending_text_exports_final_clean_revision_without_present_completion(bool a
   host.findChild<QToolButton*>(pin ? "actionPinScreenshot" : analyze ? "actionAnalyze" : "actionCopy")->click();
   if(background) tasks.drain();
   HDRSHOT_CHECK(accepted->clean_content==content && text->calls==1 && export_count==2);
+  HDRSHOT_CHECK(window->analyzer_handoffs.empty());
   // Every screen refresh is still pending; export nevertheless owns final content.
   HDRSHOT_CHECK(!presenter->completions.empty());
   if(analyze || pin) {
@@ -3076,8 +3293,22 @@ void pending_text_exports_final_clean_revision_without_present_completion(bool a
     host.findChild<QToolButton*>(pin ? "actionPinScreenshot" : "actionAnalyze")->click();
     HDRSHOT_CHECK(finished==0 && !editor->isEnabled());
     if(background) tasks.drain();
+    HDRSHOT_CHECK(window->analyzer_handoffs.empty());
     done(Result<bool,Error>::success(true));
     HDRSHOT_CHECK(finished==1 && !host.isVisible());
+    HDRSHOT_CHECK(window->visible_at_finish && window->analyzer_handoffs == std::vector<bool>{analyze});
+    done(Result<bool,Error>::success(true));
+    HDRSHOT_CHECK(finished == 1 && window->analyzer_handoffs.size() == 1);
+  } else {
+    HDRSHOT_CHECK(editor->annotations().selected_object_id.has_value());
+    send_escape_to(&host);
+    HDRSHOT_CHECK(host.isVisible() && !editor->annotations().selected_object_id);
+    HDRSHOT_CHECK(editor->annotations().objects == accepted->annotations.objects && export_count == 2);
+    HDRSHOT_CHECK(window->analyzer_handoffs.empty());
+    send_escape_to(&host, false, QEvent::KeyRelease);
+    send_escape_to(&host);
+    HDRSHOT_CHECK(!host.isVisible() && window->visible_at_finish);
+    HDRSHOT_CHECK(window->analyzer_handoffs == std::vector<bool>{false});
   }
 }
 
@@ -3159,6 +3390,7 @@ int main(int argc, char** argv) {
        {"desktop resize rechecks hidden marks on each proposal",desktop_resize_restores_hidden_annotations},
        {"passive views paint selected arrow handles and hand over editing",desktop_passive_annotation_handles},
        {"passive views honor rotation handles and occluding objects",desktop_passive_rotation_and_occlusion},
+       {"direct gestures and Alt preserve cross-display drag ownership",desktop_annotation_gestures_031},
        {"invalid display groups record a reason and keep single-screen export",desktop_attachment_is_atomic_and_diagnosed},
        {"desktop adjustment follows origin across R and Shift+R",desktop_resize_distinguishes_history_from_manual},
        {"rotation outside single and spanning crops",desktop_rotation_band_outside_selection},
@@ -3176,11 +3408,16 @@ int main(int argc, char** argv) {
        {"Windows 125% seam respects the exact 8 DIP threshold",windows_seam_at_manual_threshold},
        {"Windows toolbar boundary pixels cannot draw on the canvas",windows_toolbar_last_pixel_does_not_draw},
        {"temporary text input fits without moving the annotation",desktop_text_input_stays_visible_at_seam},
+       {"preedit and confirmation consume cross-screen clicks",desktop_composing_text_owns_cross_screen_click},
+       {"Escape clears text selection then exits the idle text tool",desktop_text_escape_031},
+       {"held keys cannot act on the next layer",held_key_cannot_confirm_or_cancel_another_layer},
+       {"edit and cancel repaint the passive screen",across_seam_text_decorations_follow_editing},
        {"desktop drag rejects late hover success and failure",desktop_drag_owns_delayed_hover_callbacks},
        {"cross-screen previews keep up with motion within one gesture",desktop_async_preview_tracks_the_current_gesture},
        {"cross-screen composition failures cannot resurrect older previews",desktop_async_preview_orders_failures_with_successes},
        {"cross-screen preview retries one failed piece and drops stale results",desktop_async_preview_retries_only_the_failed_piece},
        {"desktop resize clears both magnifiers with delayed annotations",desktop_resize_ends_magnifier_on_all_displays},
+       {"Escape during cross-screen crop resize cancels capture", escape_during_desktop_resize_keeps_capture_cancel},
        {"async clean publishes latest window hover", async_clean_uses_latest_window_hover},
        {"pending readings retain briefly, expire through motion, "
         "replace/fail/hide safely (panel)",

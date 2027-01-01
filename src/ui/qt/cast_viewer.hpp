@@ -39,6 +39,8 @@ class CastViewer final : public QWidget {
 
  private:
   void refresh_theme();
+  int toolbar_top() const;
+  void watch_work_area();
   bool over_toolbar(QPointF position) const;
   void track_overlay(QPointF position, bool may_reveal);
   void update_overlay_timer();
@@ -62,7 +64,8 @@ class CastViewer final : public QWidget {
   QLabel *live_{}, *pause_{};
   QToolButton *fit_{}, *actual_{}, *full_{}, *tone_{}, *mute_{};
   QToolButton *pin_{}, *collapse_{}, *expand_{}, *close_{};
-  QTimer hide_timer_, screen_timer_;
+  QTimer reveal_timer_, hide_timer_, screen_timer_;
+  QMetaObject::Connection work_area_changed_;
   bool has_audio_, can_map_;
   bool collapsed_{}, fit_mode_{true}, closed_{};
   bool pointer_down_{}, outside_{}, overlay_hovered_{};

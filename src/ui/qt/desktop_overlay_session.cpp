@@ -59,6 +59,16 @@ bool DesktopOverlaySession::attach(const std::vector<QtOverlayHost*>& hosts,
   for (auto* h:hosts) {
     h->desktop_=session;
     h->editor_->native_pixel_desktop_=session->layout_.desktop_origin_in_pixels;
+    h->editor_->desktop_selecting_ = [weak = std::weak_ptr<DesktopOverlaySession>(session)] {
+      const auto current = weak.lock();
+      return current && current->selecting();
+    };
+    h->editor_->desktop_distance_ =
+        [weak = std::weak_ptr<DesktopOverlaySession>(session), h](QPointF a, QPointF b) {
+          const auto current = weak.lock();
+          if (!current) return QLineF(a, b).length();
+          return current->layout_.distance_dip(current->position(*h, a), current->position(*h, b));
+        };
     h->editor_->installEventFilter(session.get());
     // No toolbar until a gesture or a history request establishes a selection.
     h->editor_->passive_view_=true;
@@ -70,6 +80,10 @@ bool DesktopOverlaySession::attach(const std::vector<QtOverlayHost*>& hosts,
 QtOverlayHost* DesktopOverlaySession::host(DisplayId id) const {
   for (const auto& h:hosts_) if (h && h->target_display_id_==id) return h.data();
   return nullptr;
+}
+
+OverlayEditorWidget* DesktopOverlaySession::owner_editor() const {
+  return owner_ ? owner_->editor_ : nullptr;
 }
 
 bool DesktopOverlaySession::available(const QtOverlayHost& h) const {
@@ -231,6 +245,7 @@ bool DesktopOverlaySession::present(QtOverlayHost& sender) {
 
 bool DesktopOverlaySession::assign(SelectionPlan proposed,DisplayId preferred,
                                    const std::vector<ObjectId>& preserved) {
+  if (owner_editor() && owner_editor()->annotation_gesture_active()) return false;
   if (proposed.pieces.empty()) return false;
   if (!proposed.find(preferred)) preferred=proposed.pieces.front().display_id;
   auto* next=host(preferred);
@@ -294,6 +309,7 @@ bool DesktopOverlaySession::assign(SelectionPlan proposed,DisplayId preferred,
     highlight_.reset();
     for (const auto& h:hosts_) if (h) {
       auto& e=*h->editor_;
+      e.reset_annotation_clicks();
       if (!pressed_) h->hide_magnifier();
       h->clean_content_.reset();
       h->clean_ready_plan_.reset();
@@ -366,6 +382,12 @@ void DesktopOverlaySession::finish_gesture() {
 }
 
 void DesktopOverlaySession::interrupt() {
+  consume_double_click_ = false;
+  hover_host_.clear();
+  if (auto* editor = owner_editor()) {
+    if (editor->annotation_gesture_active()) editor->interrupt_pointer_gesture();
+    else editor->reset_annotation_clicks();
+  }
   // Qt may still deliver a release after losing the grab. Disarm the actual
   // child even when the cancellation was reported on its host or editor.
   if (pressed_button_) {
@@ -380,27 +402,81 @@ void DesktopOverlaySession::interrupt() {
   else preview(nullptr);
 }
 
+void DesktopOverlaySession::refresh_hover_cursor(const QKeyEvent& key) {
+  // The keyboard can remain on the active display when the pointer crosses
+  // a seam. Reuse the passive canvas hit without moving focus or ownership.
+  if (!hover_host_ || !owner_ || hover_host_ == owner_ || !plan_ || pressed_ ||
+      left_button_host_ || !hover_host_->capture_active_ || !hover_host_->editor_) return;
+  auto* owner = owner_editor();
+  if (!owner || owner->editing_text() || owner->annotation_gesture_active()) return;
+  if (!contains_point(plan_->find(hover_host_->target_display_id_), position(*hover_host_, hover_point_)))
+    return;
+  auto* editor = hover_host_->editor_;
+  editor->tool_ = owner->tool_;
+  editor->refresh_modifier_cursor(key, hover_point_);
+}
+
 bool DesktopOverlaySession::gesture(QtOverlayHost& h,QMouseEvent& mouse) {
   auto* editor=h.editor_;
   const auto id=h.target_display_id_;
   const auto p=position(h,mouse.position());
   const auto* hit=layout_.hit(p);
   const auto type=mouse.type();
-  if (type==QEvent::MouseButtonPress) {
+  if (type == QEvent::MouseMove && !left_button_host_ && !pressed_) {
+    hover_host_ = &h;
+    hover_point_ = mouse.position();
+  } else if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) {
+    hover_host_.clear();
+  }
+  const bool second = type == QEvent::MouseButtonDblClick;
+  auto* owner = owner_editor();
+  if (owner && owner->annotation_gesture_active() && owner_ != &h) {
+    // Normally Qt sends unbounded local coordinates to the grabbing window.
+    // Also handle a backend delivering the event to the neighbouring editor.
+    if (type == QEvent::MouseMove ||
+        (type == QEvent::MouseButtonRelease && mouse.button() == Qt::LeftButton)) {
+      const auto& screen = *layout_.find(owner_->target_display_id_);
+      const auto scale = layout_.desktop_origin_in_pixels ? screen.ui_scale : 1.;
+      const QPointF local{(p.x - screen.bounds.x) / scale, (p.y - screen.bounds.y) / scale};
+      QMouseEvent forwarded(type, local, mouse.globalPosition(), mouse.button(), mouse.buttons(),
+                            mouse.modifiers(), mouse.pointingDevice());
+      if (type == QEvent::MouseMove) owner->mouseMoveEvent(&forwarded);
+      else owner->mouseReleaseEvent(&forwarded);
+    }
+    if (type != QEvent::MouseButtonPress || mouse.button() != Qt::LeftButton) return true;
+    // A fresh press can follow an unreported loss of grab on the old host.
+    owner->interrupt_pointer_gesture();
+  }
+  if (type==QEvent::MouseButtonPress || second) {
     if (mouse.button()!=Qt::LeftButton || pressed_ || !available(h)) return true;
-    if (owner_ && owner_->editor_->text_editor_) {
+    if (second && std::exchange(consume_double_click_, false)) return true;
+    consume_double_click_ = false;
+    if (owner && owner->text_editor_) {
+      consume_double_click_=true;
       if (owner_==&h) return false;
-      owner_->editor_->finish_pending_text_edit();
+      owner->reset_annotation_clicks();
+      if (!owner->guard_text_composition()) owner->finish_pending_text_edit();
+      cancelled_button_=true;
       return true;
+    }
+    if (second && (!plan_ || !owner || owner->tool_ == EditorTool::select ||
+                   owner->tool_ == EditorTool::brush)) {
+      return plan_ && (owner_ != &h || !contains_point(plan_->find(id), p));
     }
     if (plan_) {
       const auto* part=plan_->find(id);
-      if (!part) return true;
+      if (!part) {
+        if (owner) owner->reset_annotation_clicks();
+        return true;
+      }
       // A restored piece can cover less than the rectangular canvas on
       // this screen. Never start a hidden object in that excluded area.
       // The event may still belong to the grabbing host across a seam.
       const bool inside=hit && contains_point(plan_->find(hit->display_id),p);
-      if (!inside && owner_ && owner_->editor_->tool_!=EditorTool::select) return true;
+      if (!inside && owner && owner->tool_!=EditorTool::select) {
+        owner->reset_annotation_clicks();
+        return true;
+      }
       if (owner_!=&h && !assign(*plan_,id)) return true;
       editor->last_press_had_selection_=true;
       if (editor->tool_!=EditorTool::select) return !inside;
@@ -444,11 +520,18 @@ bool DesktopOverlaySession::gesture(QtOverlayHost& h,QMouseEvent& mouse) {
   }
   if (!pressed_) {
     if (owner_ && owner_!=&h && type==QEvent::MouseMove) {
-      if (plan_->find(id)) {
+      if (contains_point(plan_->find(id),p) || (plan_->find(id) &&
+          (owner_->editor_->tool_==EditorTool::select || owner_->editor_->tool_==EditorTool::brush))) {
         editor->tool_=owner_->editor_->tool_;
         editor->brush_diameter_dip_=owner_->editor_->brush_diameter_dip_;
-        editor->update_pointer_cursor(mouse.position());
+        editor->update_pointer_cursor(mouse.position(), mouse.modifiers());
       } else editor->setCursor(Qt::ArrowCursor);
+    }
+    if (owner && owner_ == &h && type == QEvent::MouseMove &&
+        !owner->annotation_gesture_active() && owner->tool_ != EditorTool::select &&
+        owner->tool_ != EditorTool::brush && (!hit || !contains_point(plan_->find(hit->display_id),p))) {
+      editor->setCursor(Qt::ArrowCursor);
+      return true;
     }
     return owner_ && owner_!=&h;
   }
@@ -547,7 +630,7 @@ void DesktopOverlaySession::ungrab(QtOverlayHost& h, QWidget* target) {
   // Qt can report lost capture on the host while the editor owns the
   // stroke. An editor-targeted event already cancels it in QWidget::event.
   auto* editor=h.editor_;
-  const bool canvas=editor && target!=editor && !pressed_button_ &&
+  const bool canvas=editor && target!=editor && !pressed_button_ && !editor->annotation_gesture_active() &&
       (editor->dragging_annotation_ || editor->dragging_annotation_transform_ ||
        editor->brush_active_ || editor->dragging_selection_);
   interrupt();
@@ -575,6 +658,7 @@ bool DesktopOverlaySession::filter_left_button(QtOverlayHost& h,QWidget* target,
 bool DesktopOverlaySession::eventFilter(QObject* target,QEvent* event) {
   if (updating_ || forwarding_) return false;
   const auto type=event->type();
+  if (type == QEvent::Leave && hover_host_ && target == hover_host_->editor_) hover_host_.clear();
   if (type!=QEvent::KeyPress && type!=QEvent::MouseMove &&
       type!=QEvent::MouseButtonPress && type!=QEvent::MouseButtonRelease &&
       type!=QEvent::MouseButtonDblClick) return false;
@@ -596,12 +680,6 @@ bool DesktopOverlaySession::eventFilter(QObject* target,QEvent* event) {
       return false;
     }
     if (owner_ && (owner_->exporting_ || owner_->system_dialog_active_)) return true;
-    if (type==QEvent::MouseButtonDblClick) {
-      if (!plan_) return false;
-      const auto point=position(*h,static_cast<QMouseEvent*>(event)->position());
-      if (!contains_point(plan_->find(h->target_display_id_),point)) return true;
-      return owner_!=h;
-    }
     return gesture(*h,*static_cast<QMouseEvent*>(event));
   }
   return false;

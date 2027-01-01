@@ -762,6 +762,7 @@ COALESCE = .004
 SLOT = .002
 LOCAL_DEADLINE = .95  # Leave the start inside the observed 1 s service window.
 PAIR_LIFETIME = 3.5  # One 2 s interval and at most one original 1.5 s timeout.
+PROBE_DRAIN_GRACE = .1  # Measured from the last start, within the 2-3 s probe interval.
 
 
 @dataclass(frozen=True)
@@ -3022,6 +3023,18 @@ class Host:
             return
         available = [k for k, m in self.members.items() if m.active and m.suspended and
                      not m.controls and not m.flight() and not m.link.pending() and m.pulse.rtt(now)]
+        # A heartbeat and a recovery probe can coincide every two seconds.
+        # QUIC retains sent control bytes until ACK. Starting with the other
+        # viewers on every such tick can permanently exclude a ready viewer.
+        # Recheck on the next maintenance tick, without reserving a probe or
+        # admitting anyone before their transport has drained.
+        if (b.frozen and available and now < b.probe_time + HEARTBEAT + PROBE_DRAIN_GRACE
+                and any(k in b.active and m.active and m.suspended and not m.flight()
+                        and (m.controls or m.link.pending()) and 0 < m.pulse.rtt(now) <= MAX_AGE
+                        and m.generation == b.stream.get(k)
+                        and m.playback.status(now, b.ceiling, suspended=True) == (True, False)
+                        for k, m in self.members.items())):
+            return
         train = b.begin_probe(now, available)
         if train:
             for key in train.keys:

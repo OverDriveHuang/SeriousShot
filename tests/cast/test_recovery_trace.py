@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import stat
@@ -112,12 +113,20 @@ class RecoveryTrace(unittest.TestCase):
               patch.object(trace, 'MAX_ROWS', 2), contextlib.redirect_stdout(io.StringIO()) as out):
             path = Path(directory).resolve() / 'report.json'
             with patch.object(sys, 'argv', ['trace', str(path)]):
-                trace.main()
-                saved = path.read_bytes()
-                with self.assertRaises(FileExistsError):
+                if os.name == 'posix' and hasattr(os, 'fchmod'):
                     trace.main()
-                self.assertEqual(saved, path.read_bytes())
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    saved = path.read_bytes()
+                    with self.assertRaises(FileExistsError):
+                        trace.main()
+                    self.assertEqual(saved, path.read_bytes())
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                else:
+                    with self.assertRaises(NotImplementedError):
+                        trace.main()
+                    self.assertFalse(path.exists())
+                    stream = io.StringIO()
+                    trace.write_report(w, stream)
+                    saved = stream.getvalue()
             self.assertEqual(len(json.loads(saved)['rows']), 2)
             self.assertGreater(json.loads(saved)['dropped'], 0)
             self.assertEqual(out.getvalue(), 'worker\n')

@@ -1,6 +1,6 @@
 # Third-party notices
 
-最后更新：2026-12-31 17:52:13 CST
+最后更新：2027-01-01 16:31:47 CST
 
 SeriousShot currently uses the following third-party components.
 Release bundles must include this notice and the referenced license texts.
@@ -32,7 +32,7 @@ in the source tree and `licenses/` in the packaged resources.
 
 ### Casting with Moonlight, Opus and FFmpeg
 
-The SeriousShot 0.3.0 installers contain a casting worker that loads
+The SeriousShot 0.3.1 installers contain a casting worker that loads
 `hdrshot_cast_moon`. The combined Moonlight-based casting component is
 distributed under the GNU General Public License version 3, without warranty.
 The MIT grant for the project's own source files remains available. When
@@ -40,9 +40,9 @@ redistributing the combined component, retain its notices, follow the GPLv3
 terms, and provide the corresponding source. The GPLv3 text is included with
 the casting licenses.
 
-- [Source for SeriousShot 0.3.0](https://github.com/OverDriveHuang/SeriousShot/tree/v0.3.0)
+- [Source for SeriousShot 0.3.1](https://github.com/OverDriveHuang/SeriousShot/tree/v0.3.1)
   includes the worker, bridge, patch and build files.
-- [Corresponding casting sources and build instructions](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-cast-sources.tar.xz)
+- [Corresponding casting sources and build instructions](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.1/SeriousShot-0.3.1-cast-sources.tar.xz)
   are available alongside the binaries without charge. The archive includes
   the pinned upstream inputs, license texts and the platform build settings.
 - [moonlight-common-c at b9260364](https://github.com/moonlight-stream/moonlight-common-c/tree/b9260364ceec3cdf41cd617aab11a7a0bdbdbc6c)
@@ -104,12 +104,12 @@ THE SOFTWARE.
 
 ## Qt and bundled FreeType
 
-- The 0.3.0 packages dynamically link Qt 6.11.2, including Core, Gui,
+- The 0.3.1 packages dynamically link Qt 6.11.2, including Core, Gui,
   Widgets and their platform plugins, under the GNU Lesser General Public
   License version 3. The packages include the LGPLv3 and GPLv3 texts.
   See [Qt licensing](https://doc.qt.io/qt-6/licensing.html) and the
   platform SBOM for the modules and their third-party components.
-- [Download the Qt sources and build instructions for this release](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.0/SeriousShot-0.3.0-qt-sources.tar.xz)
+- [Download the Qt sources and build instructions for this release](https://github.com/OverDriveHuang/SeriousShot/releases/download/v0.3.1/SeriousShot-0.3.1-qt-sources.tar.xz)
   at no charge. The archive includes qtbase, qtsvg, qttools and qttranslations.
   Qt uses [qtbase ef55f427](https://github.com/qt/qtbase/tree/ef55f427f2c8b410d34f8a7681020a3000cf6866)
   and [qtsvg 17ca512f](https://github.com/qt/qtsvg/tree/17ca512f903f935282ebeca496aac5d11ba4199a).

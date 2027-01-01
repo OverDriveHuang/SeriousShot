@@ -16,6 +16,7 @@ from test_budget import Budget
 from test_admission import Admission
 from test_audience import Audience
 from test_recovery import Recovery
+from test_hold_receipts import GlobalRecovery
 from test_routes import Routes
 from test_wire import Wire
 from fixture import LOOP, MEDIA, Process, worker
@@ -445,29 +446,73 @@ class Session(unittest.IsolatedAsyncioTestCase):
                 await case.decoder_pressure(protocol, leave=True)
         await asyncio.gather(check('tcp'), check('quic'))
 
+    async def check_media_and_stop(self, viewer, ticket, generation):
+        delta, sound = at(DELTA, 1010000), at(PCM, 1000000)
+        await fixture.publish(self.host, delta, sound)
+        self.assertCountEqual([fixture.read_packet(await viewer.read(), generation)
+                               for _ in range(2)], [delta, sound])
+        await self.host.send('stop')
+        self.assertEqual((await viewer.event('end'))['reason'], 'stopped')
+        self.assertEqual((await self.host.event('left'))['id'], ticket)
+        self.assertEqual((await self.host.event('end'))['reason'], 'stopped')
+
     async def test_local_pipe_stall_does_not_consume_the_heartbeat(self):
-        async def check(protocol):
-            case = Session()
-            async with AsyncExitStack() as stack:
-                case.stack = stack
-                await case.start(protocol)
-                viewer, key = await case.apply(protocol)
-                await case.approve(viewer, key)
-                large = IDR + bytes([0x55])*(2*1024*1024)
-                await fixture.publish(case.host, large)
-                # Let the local stdout pipe fill beyond the liveness deadline.
-                # Missing playback telemetry must prohibit probing up, but
-                # encrypted media receipts and both heartbeats must continue.
+        for protocol in ('tcp', 'quic'):
+            with self.subTest(protocol=protocol):
+                await self.start(protocol)
+                viewer, ticket = await self.apply(protocol)
+                await self.approve(viewer, ticket)
+                # An incomplete network frame never reaches the local pipe.
+                # Observe asyncio pausing the actual reader mid-record before
+                # starting the clock, rather than timing from host publication.
+                large = IDR + b'\x55'*(512*1024)
+                await fixture.publish(self.host, large)
+                pipe = viewer.proc.stdout
+                async with asyncio.timeout(4):
+                    # Windows can finish an overlapped read already in flight
+                    # at pause. Wait for the partial record to settle first.
+                    buffered = 0
+                    while not pipe._paused or len(pipe._buffer) != buffered:
+                        buffered = len(pipe._buffer)
+                        await asyncio.sleep(.05)
+                self.assertTrue(0 < buffered < len(large))
+                started = worker.NOW()
                 with self.assertRaises(TimeoutError):
-                    await case.host.read(8.35)
-                self.assertTrue(await case.media(viewer) == large)
-                await fixture.publish(case.host, DELTA, PCM)
-                self.assertCountEqual([await case.media(viewer) for _ in range(2)], [DELTA,PCM])
-                await case.host.send('stop')
-                self.assertEqual((await viewer.event('end'))['reason'], 'stopped')
-                await case.host.event('left')
-                await case.host.event('end')
-        await asyncio.gather(check('tcp'), check('quic'))
+                    await self.host.read(8.35)
+                self.assertGreaterEqual(worker.NOW()-started, worker.LIVENESS)
+                self.assertTrue(pipe._paused)
+                self.assertEqual(len(pipe._buffer), buffered)
+                self.assertTrue(await self.media(viewer) == large)
+                await self.check_media_and_stop(viewer, ticket, 1)
+
+    async def test_two_mib_idr_delivery_or_expired_frame_restart(self):
+        for protocol in ('tcp', 'quic'):
+            with self.subTest(protocol=protocol):
+                await self.start(protocol)
+                viewer, ticket = await self.apply(protocol)
+                await self.approve(viewer, ticket)
+                large = IDR + b'\x55'*(2*1024*1024)
+                started = worker.NOW()
+                await fixture.publish(self.host, large)
+                first = await viewer.read()
+                generation = 1
+                if first.startswith(b'{'):
+                    # Expiry of an unfinished network frame is a discontinuity,
+                    # never permission to deliver a partial or stale picture.
+                    self.assertGreaterEqual(worker.NOW()-started, worker.MAX_AGE)
+                    state = worker.unpack(first)
+                    self.assertEqual((state['op'], state['generation']), ('resumed', 2))
+                    generation = state['generation']
+                    self.assertEqual(await self.host.event('resumed'),
+                                     dict(op='resumed', id=ticket, generation=generation))
+                    await fixture.publish(self.host, DELTA, PCM)
+                    await self.quiet(viewer)
+                    fresh = at(IDR, 1000000)
+                    await fixture.publish(self.host, fresh)
+                    self.assertEqual(fixture.read_packet(await viewer.read(), generation), fresh)
+                else:
+                    self.assertTrue(fixture.read_packet(first) == large)
+                await self.check_media_and_stop(viewer, ticket, generation)
 
     async def test_missing_or_replayed_heartbeat(self):
         await self.start('both')

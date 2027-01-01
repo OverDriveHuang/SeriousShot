@@ -2,9 +2,10 @@
 #include "ui/qt/qt_overlay_window_port.hpp"
 #include <memory>
 namespace hdrshot {
+class MacQtOverlayTextInput;
 class MacQtOverlayWindow final : public QtOverlayWindowPort {
  public:
-  explicit MacQtOverlayWindow(void* native_screen);
+  explicit MacQtOverlayWindow(void* native_screen, std::shared_ptr<MacQtOverlayTextInput> text_input = {});
   ~MacQtOverlayWindow() override;
   void prepare(QWidget&) override;
   void configure(QWidget&, bool order_front) override;
@@ -14,6 +15,8 @@ class MacQtOverlayWindow final : public QtOverlayWindowPort {
   void set_system_dialog_active(QWidget&, bool active, bool restore_focus) override;
   void set_input_interrupted(std::function<void()>) override;
   void restore_input_focus(QWidget&) override;
+  void prepare_text_input(QWidget&) override;
+  void finish_text_input(bool handoff_to_analyzer) override;
   [[nodiscard]] void* native_surface() const override;
   [[nodiscard]] std::optional<Error> preparation_error() const override;
   [[nodiscard]] void* magnifier_surface() const override;

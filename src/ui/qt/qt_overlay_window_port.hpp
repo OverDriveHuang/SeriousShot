@@ -25,7 +25,14 @@ class QtOverlayWindowPort {
   // Called on the UI thread only. Internal control/overlay focus transfers are
   // not interruptions. Clearing the callback disconnects the client.
   virtual void set_input_interrupted(std::function<void()> callback) { (void)callback; }
+  // Ask before native mouse activation, which precedes Qt's pointer filters.
+  virtual void set_text_focus_guard(std::function<bool()> /*guard*/) {}
+  virtual void refresh_canvas_cursor(QWidget&) {}
   virtual void restore_input_focus(QWidget& host) { host.activateWindow(); host.setFocus(); }
+  // Multiple displays may share one text-input session. Finish it before
+  // hiding the first overlay, even if the analyzer has yet to show its window.
+  virtual void prepare_text_input(QWidget&) {}
+  virtual void finish_text_input(bool /*handoff_to_analyzer*/) {}
   [[nodiscard]] virtual void* native_surface() const = 0;
   [[nodiscard]] virtual void* magnifier_surface() const { return nullptr; }
   virtual void move_magnifier(QWidget&, const QRect&) {}

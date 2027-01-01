@@ -21,6 +21,11 @@ class WindowsQtInputPlatformAdapter final : public QtInputPlatformAdapter {
   Result<QKeySequence,Error> display_global_hotkey(const std::string& hotkey) const override;
   Result<std::string,Error> canonical_global_hotkey(const QKeySequence& sequence) const override;
   QString fixed_shortcut_label(UiCommand command) const override;
+  bool draw_on_top(Qt::KeyboardModifiers modifiers) const override {
+    // Windows also reports AltGr as Ctrl+Alt on international layouts.
+    return modifiers.testFlag(Qt::AltModifier) &&
+           !modifiers.testAnyFlags(Qt::ControlModifier | Qt::GroupSwitchModifier);
+  }
   std::optional<UiCommand> fixed_overlay_command(const QKeyEvent&,FocusContext,CompletionBindings={}) const override;
 };
 class WindowsGlobalHotkeyPort final : public GlobalHotkeyPort, public QAbstractNativeEventFilter {
@@ -51,6 +56,8 @@ class WindowsQtOverlayWindow final : public QObject, public QtOverlayWindowPort 
   void resize(QWidget& host) override;
   void set_system_dialog_active(QWidget& host,bool active,bool restore_focus) override;
   void set_input_interrupted(std::function<void()> callback) override;
+  void set_text_focus_guard(std::function<bool()> guard) override;
+  void refresh_canvas_cursor(QWidget& editor) override;
   void restore_input_focus(QWidget& host) override;
   void* native_surface() const override { return surface_; }
   void* magnifier_surface() const override { return magnifier_; }

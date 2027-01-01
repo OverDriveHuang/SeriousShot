@@ -1,5 +1,6 @@
 #include "ui/qt/ui_language_runtime.hpp"
 #include "platform/macos/macos_qt_overlay_window.hpp"
+#include "platform/macos/macos_qt_overlay_text_input.hpp"
 #include "platform/macos/macos_qt_nonactivating_window.hpp"
 #include "test_support.hpp"
 #include "platform/macos/metal_edr_presenter.hpp"
@@ -11,6 +12,7 @@
 
 #include <QApplication>
 #include <QCloseEvent>
+#include <QLineEdit>
 #include <QMenu>
 #include <QScreen>
 #include <QWindow>
@@ -128,6 +130,55 @@ void hidden_overlay_embeds_original_qt_view_in_nonactivating_panel() {
   auto* surface = (__bridge CAMetalLayer*)adapter.native_surface();
   const auto backing = [original_view convertRectToBacking:original_view.bounds];
   HDRSHOT_CHECK(CGSizeEqualToSize(surface.drawableSize, backing.size));
+}
+
+void hidden_text_request_keeps_nonactivating_overlay_hidden() {
+  QWidget host;
+  prepare_host(host);
+  auto text_input = std::make_shared<hdrshot::MacQtOverlayTextInput>();
+  hdrshot::MacQtOverlayWindow adapter((__bridge void*)NSScreen.mainScreen, text_input);
+  adapter.prepare(host);
+  auto* panel = native_window(host);
+  auto* original_key = NSApp.keyWindow;
+  adapter.prepare_text_input(host);
+  adapter.finish_text_input(true);
+  text_input->finish(false);  // shell cleanup must respect the analyzer handoff
+  adapter.prepare_text_input(host);
+  HDRSHOT_CHECK(NSApp.keyWindow == original_key && !panel.keyWindow);
+  HDRSHOT_CHECK(panel == native_window(host) && !panel.visible);
+  HDRSHOT_CHECK((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+}
+
+void text_click_keeps_the_capture_host_as_native_client() {
+  QWidget host;
+  host.setAttribute(Qt::WA_DontShowOnScreen);
+  host.setAttribute(Qt::WA_ShowWithoutActivating);
+  host.setProperty("seriousshotCaptureOverlay", true);
+  host.resize(500, 280);
+  QLineEdit field(&host);
+  field.setGeometry(210, 82, 180, 32);
+  QWidget proxy(&host);
+  proxy.setFocusProxy(&field);
+  auto* root = (__bridge NSView*)reinterpret_cast<void*>(host.winId());
+  auto* child = (__bridge NSView*)reinterpret_cast<void*>(field.winId());
+  auto* control = (__bridge NSView*)reinterpret_cast<void*>(proxy.winId());
+  // Attach after showing the offscreen widget to avoid ordering the panel.
+  host.show();
+  field.setFocus();
+  hdrshot::MacQtNonactivatingWindow wrapper(host);
+  auto* panel = native_window(host);
+  HDRSHOT_CHECK(wrapper.owns(host) && !panel.visible && !panel.keyWindow);
+  HDRSHOT_CHECK(child != root && child.window == panel && control.window == panel);
+  HDRSHOT_CHECK(host.focusWidget() == &field);
+  HDRSHOT_CHECK([panel makeFirstResponder:root]);
+  for (auto* target : {child, control}) {
+    HDRSHOT_CHECK([panel makeFirstResponder:target]);
+    HDRSHOT_CHECK(panel.firstResponder == root && host.focusWidget() == &field);
+  }
+  // Unrelated panels retain normal AppKit responder selection.
+  host.setProperty("seriousshotCaptureOverlay", false);
+  HDRSHOT_CHECK([panel makeFirstResponder:child] && panel.firstResponder == child);
+  HDRSHOT_CHECK(!panel.visible && !panel.keyWindow);
 }
 
 void hiding_and_reopening_keeps_the_panel_paired_with_the_widget() {
@@ -366,6 +417,10 @@ int main(int argc, char** argv) {
        hidden_settings_panel_keeps_native_chrome_and_routes_close_to_qt},
       {"hidden input panel retains the original Qt view and Retina drawable",
        hidden_overlay_embeds_original_qt_view_in_nonactivating_panel},
+      {"hidden or closed text input leaves the existing key window alone",
+       hidden_text_request_keeps_nonactivating_overlay_hidden},
+      {"native clicks in the capture text editor keep the host text client",
+       text_click_keeps_the_capture_host_as_native_client},
       {"hide and reopen keep the Qt widget and native panel paired",
        hiding_and_reopening_keeps_the_panel_paired_with_the_widget},
       {"recording tool panel keeps the original native identity across focus and display bounds",

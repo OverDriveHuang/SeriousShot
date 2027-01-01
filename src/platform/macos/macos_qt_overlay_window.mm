@@ -1,4 +1,5 @@
 #include "platform/macos/macos_qt_overlay_window.hpp"
+#include "platform/macos/macos_qt_overlay_text_input.hpp"
 #include "platform/macos/macos_qt_nonactivating_window.hpp"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -22,6 +23,7 @@ struct MacQtOverlayWindow::Impl : std::enable_shared_from_this<Impl> {
   NSWindow* card_window_{nil};
   CAMetalLayer* card_layer_{nil};
   std::optional<Error> preparation_error_;
+  std::shared_ptr<MacQtOverlayTextInput> text_input_;
   std::unique_ptr<MacQtNonactivatingWindow> input_panel_;
   QPointer<QWidget> host_;
   __weak NSWindow* watched_window_{nil};
@@ -166,8 +168,10 @@ struct MacQtOverlayWindow::Impl : std::enable_shared_from_this<Impl> {
 
 
 };
-MacQtOverlayWindow::MacQtOverlayWindow(void* screen) : impl_(std::make_shared<Impl>()) {
+MacQtOverlayWindow::MacQtOverlayWindow(void* screen, std::shared_ptr<MacQtOverlayTextInput> text_input)
+    : impl_(std::make_shared<Impl>()) {
   impl_->native_screen_ = (__bridge NSScreen*)screen;
+  impl_->text_input_ = text_input ? std::move(text_input) : std::make_shared<MacQtOverlayTextInput>();
 }
 MacQtOverlayWindow::~MacQtOverlayWindow() = default;
 void MacQtOverlayWindow::prepare(QWidget& host) {
@@ -195,6 +199,13 @@ void MacQtOverlayWindow::show_for_input(QWidget& host) {
 
 void MacQtOverlayWindow::set_input_interrupted(std::function<void()> callback) {
   impl_->input_interrupted_ = std::move(callback);
+}
+void MacQtOverlayWindow::prepare_text_input(QWidget& host) {
+  if (impl_->watching_input() && impl_->host_ == &host && impl_->input_panel_)
+    impl_->text_input_->prepare(host, *impl_->input_panel_);
+}
+void MacQtOverlayWindow::finish_text_input(bool handoff_to_analyzer) {
+  impl_->text_input_->finish(handoff_to_analyzer);
 }
 void MacQtOverlayWindow::restore_input_focus(QWidget& host) {
   NSView* view = (__bridge NSView*)reinterpret_cast<void*>(host.winId());

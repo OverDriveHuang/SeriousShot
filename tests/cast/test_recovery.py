@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import unittest
 
 from fixture import worker as w
-from test_budget import admitted, train
+from test_budget import admitted, sample, train
 
 
 def partial(n=2, target=1_000_000, device=30, sound=False, *, video_udp=False):
@@ -55,6 +55,98 @@ def host_round(b, tr, replies, now):
 
 
 class Recovery(unittest.TestCase):
+    def pressure_host(self, video_udp, frozen=True):
+        b = partial(n=2 if frozen else 3, target=2_000_000, video_udp=video_udp)
+        if frozen:
+            for t in (.25, .5):
+                sample(b, t, 120000, b.active)
+        self.assertEqual(b.frozen, frozen)
+        b.probe_time = 28.
+        members = {}
+        for k in sorted(b.active):
+            m = SimpleNamespace(active=True, suspended=frozen or k in b.paused,
+                                generation=b.stream[k], playback=w.Playback(), pulse=w.Pulse(),
+                                controls=[], flight=lambda: 0, link=SimpleNamespace(pending=Mock(return_value=0)))
+            m.playback.at = 29.9
+            m.pulse.samples.append((29.9, .002))
+            members[k] = m
+        return SimpleNamespace(budget=b, members=members, receipt=Mock(), reconcile=Mock(), changed=Mock())
+
+    def test_heartbeat_clearance_does_not_starve_a_frozen_viewer(self):
+        # A two-digit heartbeat and echo occupy 109+113 bytes in QUIC until
+        # acknowledged. Only viewer 0 can play; viewer 1 still reports a backlog.
+        for udp in (False, True):
+            with self.subTest(video_udp=udp):
+                host = self.pressure_host(udp)
+                b, a, other = host.budget, host.members[0], host.members[1]
+                other.playback.pending = 60
+                for turn in (1, 2):
+                    due = b.probe_time + 2
+                    a.playback.at = other.playback.at = due-.05
+                    w.Host.probes(host, due-.001)
+                    self.assertIsNone(b.train)
+                    a.link.pending.return_value = 222
+                    w.Host.probes(host, due)
+                    self.assertIsNone(b.train)
+                    self.assertEqual(b.probe_time, due-2)
+                    a.link.pending.return_value = 0
+                    w.Host.probes(host, due+.03125)
+                    tr = b.train
+                    self.assertEqual(tr.keys, (0, 1))
+                    self.assertEqual(tr.at, due+.03125)
+                    self.assertLessEqual(tr.size*len(tr.keys), w.PROBE_TOTAL)
+                    self.assertEqual(tr.token, turn)
+                    for member in host.members.values():
+                        p = member.probe
+                        p.sent = p.acked = tr.size
+                        p.first, p.last = tr.at+.003, tr.at+.005
+                    w.Host.probes(host, tr.at+.01)
+                    self.assertEqual(b.frozen, turn == 1)
+                self.assertEqual(set(b.paused), {1})
+                host.reconcile.assert_called_once()
+
+    def test_heartbeat_clearance_is_bounded_and_only_for_eligible_viewers(self):
+        for udp in (False, True):
+            for case in ('pending', 'controls', 'flight', 'stale_rtt', 'slow_rtt', 'stale_feedback',
+                         'decode', 'epoch', 'inactive', 'unapproved', 'playing', 'partial'):
+                with self.subTest(video_udp=udp, case=case):
+                    host = self.pressure_host(udp, frozen=case != 'partial')
+                    b = host.budget
+                    a = host.members[1 if case == 'partial' else 0]
+                    a.link.pending.return_value = 222
+                    if case == 'controls':
+                        a.link.pending.return_value = 0
+                        a.controls.append(b'heartbeat')
+                    elif case == 'flight':
+                        a.flight = lambda: 1
+                    elif case == 'stale_rtt':
+                        a.pulse.samples.clear()
+                    elif case == 'slow_rtt':
+                        a.pulse.samples.clear()
+                        a.pulse.samples.append((29.9, w.MAX_AGE+.01))
+                    elif case == 'stale_feedback':
+                        a.playback.at = 28.
+                    elif case == 'decode':
+                        a.playback.pending = 60
+                    elif case == 'epoch':
+                        a.generation -= 1
+                    elif case == 'inactive':
+                        a.active = False
+                    elif case == 'unapproved':
+                        b.active.remove(0)
+                    elif case == 'playing':
+                        a.suspended = False
+                    w.Host.probes(host, 30.)
+                    if case in ('pending', 'controls'):
+                        self.assertIsNone(b.train)
+                        w.Host.probes(host, 30.099)
+                        self.assertIsNone(b.train)
+                        w.Host.probes(host, 30.1)
+                        self.assertEqual(b.train.at, 30.1)
+                    else:
+                        self.assertEqual(b.train.at, 30.)
+                    self.assertEqual(b.train.keys, (2,) if case == 'partial' else (1,))
+
     def test_short_round_trip_starts_udp_recovery_but_zero_does_not(self):
         if w.sys.platform == 'win32':
             self.assertIs(w.NOW, w.time.perf_counter)

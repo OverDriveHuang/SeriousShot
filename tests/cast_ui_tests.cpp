@@ -886,7 +886,7 @@ void viewer_toolbar_drag() {
   const auto video = viewer.view_layout().target;
   HDRSHOT_CHECK(!button("pinClose")->isVisible());
   viewer_move(viewer, {100., .75});
-  HDRSHOT_CHECK(button("pinClose")->isVisible());
+  HDRSHOT_CHECK(QTest::qWaitFor([&] { return button("pinClose")->isVisible(); }, 500));
   drag({viewer.width() - 139, 30});
   HDRSHOT_CHECK(viewer.geometry() == full && viewer.view_layout().target == video);
 }
@@ -1006,7 +1006,7 @@ void viewer_fullscreen() {
   QApplication::sendEvent(&viewer, &activate);
   enter({100., .75});  // A focus or layout change without leaving is not a top-edge crossing.
   HDRSHOT_CHECK(bar->isHidden());
-  for (QPointF pos : {QPointF(100., 1.), QPointF(100., -.25), QPointF(-.25, 0.),
+  for (QPointF pos : {QPointF(100., 13.), QPointF(100., -.25), QPointF(-.25, 0.),
                       QPointF(viewer.width(), .5), QPointF(100., 24.)}) {
     viewer_move(viewer, pos);
     HDRSHOT_CHECK(bar->isHidden());
@@ -1024,8 +1024,10 @@ void viewer_fullscreen() {
   viewer_mouse(surface, {150., 0.}, QEvent::MouseButtonRelease);
   const auto panned = video_box(viewer);
   HDRSHOT_CHECK(bar->isHidden() && panned == zoomed.translated(15, -28));
-  viewer_move(viewer, {100., .75});
-  HDRSHOT_CHECK(bar->isVisible() && bar->geometry() == QRect(0, 0, viewer.width(), 52));
+  viewer_move(viewer, {100., 160.});
+  viewer_move(viewer, {100., 0.});  // A fast move may skip every intermediate row.
+  HDRSHOT_CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }, 500));
+  HDRSHOT_CHECK(bar->geometry() == QRect(0, 0, viewer.width(), 52));
   HDRSHOT_CHECK(viewer.childAt(48, 51) == bar && viewer.childAt(48, 52) == surface);
   viewer_wheel(viewer, {48, 30});
   viewer_pinch(viewer, {25, 30});
@@ -1039,13 +1041,79 @@ void viewer_fullscreen() {
   QApplication::sendEvent(&viewer, &leave);
   QApplication::sendEvent(&viewer, &deactivate);
   enter({100., .75});  // Cross-screen entry can arrive without a MouseMove.
-  HDRSHOT_CHECK(bar->isVisible());
+  HDRSHOT_CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }, 500));
   viewer.findChild<QToolButton*>("pinCollapse")->click();
   HDRSHOT_CHECK(!full->isChecked() && bar->isVisible() && viewer.height() == 52);
   viewer.findChild<QToolButton*>("castExpand")->click();
   HDRSHOT_CHECK(viewer.geometry() == viewer.screen()->geometry());
   HDRSHOT_CHECK(viewport->geometry() == viewer.rect().adjusted(0, 52, 0, 0));
   HDRSHOT_CHECK(surface->winId() == handle && surface->parentWidget() == viewport);
+}
+
+void viewer_reveal_deadline() {
+  CastViewer viewer({1920, 1080}, true, true);
+  viewer.show();
+  auto* full = viewer.findChild<QToolButton*>("castFullscreen");
+  auto* bar = full->parentWidget();
+  full->click();
+  QApplication::processEvents();
+  auto* surface = viewer.surface();
+  const auto viewport = surface->geometry();
+  HDRSHOT_CHECK(bar->isHidden() && viewer.childAt(100, 12) == surface);
+
+  // Leaving the half-open strip before 150 ms cancels the pending reveal.
+  // At 1x, 1.5x and 2x the boundary is the same in window-local coordinates.
+  viewer_move(viewer, {100., 12.75});
+  QTest::qWait(60);
+  HDRSHOT_CHECK(bar->isHidden());
+  viewer_move(viewer, {100., 13.});
+  QTest::qWait(200);
+  HDRSHOT_CHECK(bar->isHidden());
+
+  // A press during the delay gives the whole gesture to the canvas.
+  viewer_move(viewer, {100., 8.});
+  viewer_mouse(surface, {100., 8.}, QEvent::MouseButtonPress, Qt::LeftButton);
+  viewer_mouse(surface, {140., 0.}, QEvent::MouseMove, Qt::LeftButton);
+  QTest::qWait(200);
+  HDRSHOT_CHECK(bar->isHidden());
+  viewer_mouse(surface, {140., 0.}, QEvent::MouseButtonRelease);
+  QTest::qWait(200);
+  HDRSHOT_CHECK(bar->isHidden());
+
+  // Horizontal motion inside the strip must not keep restarting the delay.
+  viewer_move(viewer, {100., 150.});
+  QElapsedTimer elapsed;
+  elapsed.start();
+  viewer_move(viewer, {100., 12.75});
+  HDRSHOT_CHECK(bar->isHidden());
+  HDRSHOT_CHECK(QTest::qWaitFor([&] {
+    if (bar->isVisible()) return true;
+    viewer_move(viewer, {100. + elapsed.elapsed() % 40, 12.75});
+    return false;
+  }, 500));
+  HDRSHOT_CHECK(elapsed.elapsed() >= 140);
+  auto* fit = viewer.findChild<QToolButton*>("pinFit");
+  HDRSHOT_CHECK(surface->geometry() == viewport && viewer.childAt(25, 30) == fit);
+
+  // Simulate a reserved top edge by shifting the offscreen window relative to
+  // the virtual work area. This exercises the coordinate conversion without
+  // changing the system cursor or depending on a platform menu bar.
+  if (QGuiApplication::platformName() != "offscreen") return;
+  full->click();
+  full->click();
+  constexpr int offset = 36;
+  viewer.move(viewer.screen()->availableGeometry().topLeft() - QPoint(0, offset));
+  QApplication::processEvents();
+  HDRSHOT_CHECK(viewer.mapToGlobal(QPoint(0, offset)).y() == viewer.screen()->availableGeometry().top());
+  viewer_move(viewer, {100., offset - .25});
+  QTest::qWait(200);
+  HDRSHOT_CHECK(bar->isHidden());
+  viewer_move(viewer, {100., offset + 12.75});
+  HDRSHOT_CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }, 500));
+  HDRSHOT_CHECK(bar->geometry() == QRect(0, offset, viewer.width(), 52));
+  HDRSHOT_CHECK(viewer.childAt(25, offset + 30) == fit && surface->geometry() == viewport);
+  full->click();
+  HDRSHOT_CHECK(bar->y() == 0 && viewer.childAt(25, 30) == fit);
 }
 
 void viewer_hide_deadline() {
@@ -1062,10 +1130,11 @@ void viewer_hide_deadline() {
     viewer->findChild<QToolButton*>("castFullscreen")->click();
   }
   QApplication::processEvents();
-  for (auto* viewer : viewers) {
-    viewer_move(*viewer, {100., 0.});
-    HDRSHOT_CHECK(bar(*viewer)->isVisible());
-  }
+  for (auto* viewer : viewers) viewer_move(*viewer, {100., 0.});
+  HDRSHOT_CHECK(QTest::qWaitFor([&] {
+    for (auto* viewer : viewers) if (!bar(*viewer)->isVisible()) return false;
+    return true;
+  }, 600));
   auto notify = [](QWidget* target, QEvent::Type type) {
     QEvent event(type);
     QApplication::sendEvent(target, &event);
@@ -1279,7 +1348,10 @@ int main(int argc, char** argv) {
         {"native viewer toolbar, pan, thumbnail and media callbacks", video_window},
       });
       if (language == UiLanguage::simplified_chinese && shade == 30)
-        failures += hdrshot::test::run({{"viewer overlay timeout and cancellation", viewer_hide_deadline}});
+        failures += hdrshot::test::run({
+          {"viewer top 13 logical pixels require continuous 150 ms hover", viewer_reveal_deadline},
+          {"viewer overlay stays on hover and hides 650 ms after leaving", viewer_hide_deadline},
+        });
     }
   }
   return failures ? 1 : 0;
